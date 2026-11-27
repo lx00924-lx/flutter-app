@@ -31,11 +31,28 @@ class SyncDebug {
       final dir = await getApplicationDocumentsDirectory();
       final file = File('${dir.path}/LxAI_sync.log');
       if (await file.exists() && await file.length() > _maxBytes) {
-        await file.writeAsString('', flush: true);
+        // 2026-11-23 改：以前是直接清空，一越线历史全没，排查时线索就断了。
+        // 现在改成保留**后半段**（最近的一半），旧的那一半丢掉。
+        await _keepTail(file, _maxBytes ~/ 2);
       }
       await file.writeAsString(line, mode: FileMode.append, flush: true);
     } catch (_) {
       // 记日志失败就算了，绝不能反过来影响同步
     }
+  }
+
+  /// 只保留文件最后 [keepBytes] 字节，并且尽量从**行首**开始
+  /// （不从半行切进去，否则第一条日志是断的）。
+  static Future<void> _keepTail(File file, int keepBytes) async {
+    final bytes = await file.readAsBytes();
+    if (bytes.length <= keepBytes) return;
+    final start = bytes.length - keepBytes;
+    // 往后找第一个换行，从下一行开头算起
+    var cut = start;
+    while (cut < bytes.length && bytes[cut] != 0x0A) {
+      cut++;
+    }
+    if (cut < bytes.length) cut++; // 跳过那个换行
+    await file.writeAsBytes(bytes.sublist(cut), flush: true);
   }
 }

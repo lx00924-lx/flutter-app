@@ -72,6 +72,18 @@ class SyncService {
   /// 比它还久就说明这条占位不会再有下文了。
   static const Duration _generatingStallTimeout = Duration(minutes: 5);
 
+  /// `/api/chat/stream` 那次 POST **根本没建立**时回给上层的错误码。
+  ///
+  /// 它代表"SSE 连接从未建立"，不是"流跑到一半断了" —— 这个区别是**安全线**：
+  /// 中继在 `/api/chat/stream` 里是**先 `res.flushHeaders()`、再去派发任务**的，
+  /// 所以连响应头都没拿到 = 请求没走完它的处理入口 = 没走到派发那一步，
+  /// 这一轮可以安全重发（不会造成第二次执行）。
+  /// 而流一旦建立，之后任何中断都**不能**这么判断：中继那一轮通常还在跑完并落库
+  /// （见 ChatProvider 的 onError 注释），重发就是让 Agent 再执行一遍。
+  ///
+  /// 判据是**传输层事实**，不是错误文案 —— 上层据此给消息打 neverDispatched。
+  static const String errorCodeStreamNotEstablished = 'stream_not_established';
+
   SyncService._() {
     HttpClientHelper.configureProxy(_dio);
   }
@@ -1068,7 +1080,18 @@ class SyncService {
       final dir = await getApplicationDocumentsDirectory();
       final file = File('${dir.path}/LxAI_sync_error.log');
       if (await file.exists() && await file.length() > 256 * 1024) {
-        await file.writeAsString('', flush: true);
+        // 2026-11-23 改：以前直接清空，一越线历史全没。
+        // 现在保留**后半段**（最近的一半），尽量从行首起，不留半行。
+        final bytes = await file.readAsBytes();
+        final keepBytes = 128 * 1024;
+        if (bytes.length > keepBytes) {
+          var cut = bytes.length - keepBytes;
+          while (cut < bytes.length && bytes[cut] != 0x0A) {
+            cut++;
+          }
+          if (cut < bytes.length) cut++;
+          await file.writeAsBytes(bytes.sublist(cut), flush: true);
+        }
       }
       await file.writeAsString(
         '\n===== ${DateTime.now().toIso8601String()} =====\n'
@@ -1101,7 +1124,13 @@ class SyncService {
             // （占位句是"状态"，不是内容）。
             !ChatMessage.isRetrievalPlaceholder(m.content) &&
             (m.content.isNotEmpty || (m.attachments != null && m.attachments!.isNotEmpty)))
-        .map((m) => m.toMap())
+        .map((m) => m.toMap()
+          // `neverDispatched`（"这一轮确认没派发出去，可以安全重试"）**不上云**。
+          //
+          // 它描述的是**本机上一次请求的遭遇**，不是消息内容：一旦同步到另一台设备，
+          // 那台也会给这条消息出「重试」，两台各点一次 = Agent 执行两次 —— 正是这个
+          // 功能要防的事。留在本地即可（本机重启后仍在，因为 Hive 里带着这个键）。
+          ..remove('neverDispatched'))
         .toList();
 
     if (validMessages.isEmpty) return false;
@@ -2364,6 +2393,9 @@ class SyncService {
     } catch (e) {
       yield {
         'error': '无法连接到调度服务器: $e',
+        // 见 errorCodeStreamNotEstablished 的注释：这是"连都没连上"，不是"流断了"。
+        // 上层据此判定「这一轮没派发出去」，允许安全重试。
+        'errorCode': errorCodeStreamNotEstablished,
         'done': true,
       };
       return;

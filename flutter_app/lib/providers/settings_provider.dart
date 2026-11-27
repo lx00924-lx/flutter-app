@@ -175,6 +175,28 @@ class SettingsProvider extends ChangeNotifier {
       _splashImageBytes = _decodeMediaValue(_settings.splashImage);
       if (_splashImageBytes == null) unawaited(_resolveMediaRef('splashImage', _settings.splashImage));
     }
+    // 顺手清孤儿（2026-11-23）：服务端是内容寻址的，换图不会覆盖旧文件，
+    // 所以换几次就堆几个再没人引用的。这里按「当前四个字段还引用着哪些」做标记清除。
+    // 放在最后、异步跑：清理失败不影响任何显示逻辑。
+    unawaited(SettingsMediaCache.prune(_mediaKeepSet()));
+  }
+
+  /// 当前设置里四个图片字段**还引用着的本地文件名**。
+  ///
+  /// 只有 `media:v1:<文件名>` 形态才算引用；内嵌 base64（刚选完图还没上云）
+  /// 和空串都不产生文件名 —— 前者还没落盘，后者本来就该没文件。
+  Set<String> _mediaKeepSet() {
+    const prefix = 'media:v1:';
+    final keep = <String>{};
+    for (final v in <String>[
+      _settings.customBackground,
+      _settings.userAvatar,
+      _settings.aiAvatar,
+      _settings.splashImage,
+    ]) {
+      if (v.startsWith(prefix)) keep.add(v.substring(prefix.length));
+    }
+    return keep;
   }
 
   /// 值 → 字节。只有内嵌 base64 能同步解；引用返回 null（交给异步那一步）。
@@ -1445,6 +1467,8 @@ class SettingsProvider extends ChangeNotifier {
   /// 用途：服务器离线时用户改设置，改动其实只是暂存在本地，必须明确告诉他
   /// 「没保存到云端，稍后自动重试」—— 否则他以为改成功了，换机后就发现没了。
   String? _settingsPushError;
+  /// 让上面那条提示自动过期的定时器（见 `_schedulePushErrorExpiry`）。
+  Timer? _pushErrorExpiryTimer;
   String? get settingsPushError => _settingsPushError;
 
   /// 上一次**确认同步成功**的那份设置（推送成功 / 拉到云端后存一份快照）。
@@ -1625,6 +1649,31 @@ class SettingsProvider extends ChangeNotifier {
     }
     _settingsPushError = snapshot != null ? message : '服务器未连接，设置未能保存';
     notifyListeners();
+    _schedulePushErrorExpiry();
+  }
+
+  /// 让这条错误提示自己过期（2026-11-23）。
+  ///
+  /// 为什么需要：[_rollbackFailedPush] 只在**推送失败**那一刻置错误，
+  /// 而清除它的地方只有「下一次推送成功」。如果用户失败之后就不再改设置，
+  /// 就不会再有下一次推送 —— 中继早就恢复了、横幅还挂着「服务器未连接」。
+  /// 用户 2026-11-21 报的就是这个：05:23 中继重启那次的 502 留下的，
+  /// 之后日志一条新错都没有，横幅还在。
+  ///
+  /// 60 秒后清掉。期间若又失败一次，[_schedulePushErrorExpiry] 会重排，
+  /// 所以连续失败时提示不会闪。
+  ///
+  /// ⚠️ 这里**不是**把失败说成成功：横幅消失只代表「这条过期了」，
+  /// 用户下次改设置仍会实时重推、失败仍会立刻再出现。真正的静默失败是
+  /// 「推失败但界面看着像存上了」，那个问题在 [_rollbackFailedPush] 里解决。
+  void _schedulePushErrorExpiry() {
+    _pushErrorExpiryTimer?.cancel();
+    _pushErrorExpiryTimer = Timer(const Duration(seconds: 60), () {
+      if (_settingsPushError == null) return;
+      _settingsPushError = null;
+      notifyListeners();
+      debugPrint('[Settings] 推送失败提示已自动过期（60 秒）');
+    });
   }
 
   /// 补推"上次没推上去"的设置。由同步循环周期性调用（见 ChatProvider 的周期同步）。

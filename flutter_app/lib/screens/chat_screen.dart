@@ -58,7 +58,13 @@ class _ChatScreenState extends State<ChatScreen> {
   /// 记下当前输入法状态（键盘开着记节点，没开记 null）
   void _rememberImeState() {
     final focus = FocusManager.instance.primaryFocus;
-    final isInput = focus != null && focus != FocusManager.instance.rootScope && focus.hasFocus;
+    // 只认真正的输入框（TextField 自己的 FocusNode）。FocusScopeNode 是「焦点作用域」
+    // 本身拿着焦点 —— 它不代表有输入框在用键盘，记下它再 requestFocus 只会把焦点乱搬
+    // （比如从设置页返回后，记到的就是 Navigator 的 FocusScopeNode）。
+    final isInput = focus != null &&
+        focus is! FocusScopeNode &&
+        focus != FocusManager.instance.rootScope &&
+        focus.hasFocus;
     _imeNodeBeforePanel = isInput ? focus : null;
   }
 
@@ -66,10 +72,22 @@ class _ChatScreenState extends State<ChatScreen> {
   ///
   /// 用 `addPostFrameCallback` 等一帧：面板路由关闭时 Flutter 自己也会做一轮焦点回收，
   /// 抢在它前面恢复会被覆盖掉。
+  ///
+  /// ⚠️ 但**只有在人还留在聊天页时才恢复**（这是 bug #53 的根因）：
+  /// 抽屉里的「系统设置 / 会话管理」是**边关抽屉边导航**的，抽屉关闭时
+  /// `onDrawerChanged(false)` 照样会走到这里。那一刻设置页已经压在聊天页上面，
+  /// `requestFocus` 不会立刻生效，却会把聊天输入框登记成聊天页路由的「当前焦点子节点」；
+  /// 等设置页 pop 回来，Flutter 按这份记录把焦点还给输入框 → 输入法自己弹出来
+  /// （用户实测：进设置页返回后点侧边栏，键盘跟着起）。
   void _restoreImeState() {
     final node = _imeNodeBeforePanel;
+    // 一次性消费：不管这次恢不恢复，都不要把节点留到下一次（它可能已经销毁）
+    _imeNodeBeforePanel = null;
     if (node == null) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || node.context == null) return;
+      // 已经导航去别的页面了（见上面的 ⚠️）：绝不在聊天页背后抢焦点
+      if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
       if (!node.hasFocus) node.requestFocus();
     });
   }
@@ -631,13 +649,14 @@ class _ChatScreenState extends State<ChatScreen> {
                                 itemCount: chat.messages.length,
                                 itemBuilder: (ctx, index) {
                                   final msg = chat.messages[index];
-                                  // 检查是否为整个会话中最后一条 Assistant 消息
+                                  // 「重新生成 / 重试」出不出，规则只在 ChatProvider 里一处：
+                                  // 先按"是不是最后一轮"筛（每行不用都去算一遍），再问它。
                                   final isLatestAssistant = msg.role == MessageRole.assistant &&
                                       index == chat.messages.lastIndexWhere((m) => m.role == MessageRole.assistant);
                                   final prev = index > 0 ? chat.messages[index - 1] : null;
                                   final bubble = MessageBubble(
                                     message: msg,
-                                    isLatestAssistant: isLatestAssistant,
+                                    canRegenerate: isLatestAssistant && chat.canRegenerateMessage(msg),
                                     // 同一发送者的连续消息收紧间距（微信/QQ 那种分组观感），
                                     // 换人时留出更明显的间隔
                                     groupedWithPrev: prev != null && prev.role == msg.role,

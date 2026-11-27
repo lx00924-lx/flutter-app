@@ -1066,7 +1066,11 @@ const startRetentionSweeper = (): void => {
       `（可用 MESSAGE_RETENTION_DAYS / MEDIA_RETENTION_DAYS 调整，0 = 永久）`,
   );
   setTimeout(() => {
-    void runSettingsMediaCleanup(true);
+    // 2026-11-23：dry-run 验过了（引用 3 个 / 候选 4 个孤儿 / 跳过最近新增 0 个，
+    // 数字自洽：目录里 7 个 = 在用的 3 个 + 没人引用的 4 个），用户拍板改成实删。
+    // 判据：只在启动 60 秒后跑一次，不会周期性删；`skippedRecent` 仍会放过刚上传的，
+    // 防止「用户刚换完图、设置还没推上来」这个窗口期内把新图删掉。
+    void runSettingsMediaCleanup(false);
   }, 60_000);
   setTimeout(() => {
     void retentionSweep();
@@ -2044,6 +2048,10 @@ interface ActiveGeneration {
 
 const activeGenerations = new Map<string, ActiveGeneration>();
 
+// 只在当前中继进程内记住 Agent 消息是否已经进入派发点。
+// 必须在真正发送给桥接前写入：发送本身失败时宁可保守地不给重试，不能让客户端误判后双跑。
+const dispatchedAgentMessages = new Map<string, number>();
+
 /**
  * 挂起中的「选择框」（宿主的 ask_user_question）。
  *
@@ -2497,6 +2505,10 @@ async function runServerSideGeneration({
           apiKey: settings?.apiKey || "",
           chatModel: settings?.modelName || ""
         };
+
+        // 在派发动作之前登记消息 id。即使紧接着 send / resolver / queue 失败也保留记录，
+        // 让客户端按“可能已经送达”处理，避免因回程错误而把有副作用的任务跑第二遍。
+        dispatchedAgentMessages.set(assistantMessageId, Date.now());
 
         // Dispatch via WS if available, otherwise deliver to pending long-polling or task queue
         if (agent.ws && agent.ws.readyState === WSWebSocket.OPEN) {
@@ -4451,6 +4463,56 @@ async function startServer() {
       );
     } catch (error) {
       res.status(500).json({ error: "Failed to load messages" });
+    }
+  });
+
+  // 查询一条归属当前账号的消息是否进入过 Agent 派发点。
+  // 凭证只由 verifyUserIdentity() 从 x-client-session-id 校验；路径 userId 仅用于定位资源。
+  app.get("/api/agent/dispatch-status/:userId/:messageId", async (req, res) => {
+    const userId = String(req.params.userId || "").trim();
+    const messageId = String(req.params.messageId || "").trim();
+    if (!(await verifyUserIdentity(req, res, userId, "查询 Agent 派发状态"))) return;
+
+    try {
+      const allMessages = await loadMessages();
+      const ownsMessage = (allMessages[userId] || []).some(
+        (message: any) => message && String(message.id ?? "") === messageId,
+      );
+      const generationKey = `${userId}_${messageId}`;
+      const ownsActiveGeneration = activeGenerations.has(generationKey);
+
+      // 查别人的 id 或不存在的消息都按 false 返回，绝不从全局消息表推断归属。
+      if (!ownsMessage && !ownsActiveGeneration) {
+        return res.json({ dispatched: false });
+      }
+
+      // 失败的 POST 可能在服务端已接收、但尚未走到派发点时触发查询。
+      // 等当前生成收尾或进入派发点；仍未结算就回 503，让客户端 fail closed。
+      //
+      // ⚠️ 这个等待必须明显小于客户端的 receiveTimeout（12 秒），否则超时永远发生在
+      // 客户端、请求根本收不到响应。生产链路是 手机 → frp（美国）→ 本机，
+      // 实测单程约 2 秒，按原来的 10 秒必然超时（2026-11-26 22:52 真机踩到）。
+      // 3 秒足够覆盖「刚接收、还没走到派发点」这个窗口；缩短的代价只是更容易回
+      // 503 → 客户端 fail closed，方向是安全的（宁可少给重试，不能误给）。
+      const deadline = Date.now() + 3_000;
+      while (
+        !dispatchedAgentMessages.has(messageId) &&
+        activeGenerations.has(generationKey) &&
+        Date.now() < deadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      if (
+        !dispatchedAgentMessages.has(messageId) &&
+        activeGenerations.has(generationKey)
+      ) {
+        return res.status(503).json({ error: "Agent dispatch status is still pending" });
+      }
+
+      return res.json({ dispatched: dispatchedAgentMessages.has(messageId) });
+    } catch (error) {
+      console.error("Agent dispatch status lookup error:", error);
+      return res.status(500).json({ error: "Failed to load Agent dispatch status" });
     }
   });
 

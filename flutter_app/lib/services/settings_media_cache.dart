@@ -67,4 +67,43 @@ class SettingsMediaCache {
       return false;
     }
   }
+
+  /// 清掉不再被引用的图片（2026-11-23）。
+  ///
+  /// 换背景/头像时服务端是**内容寻址**的：新图是新文件名，旧文件不会覆盖，
+  /// 于是换几次就堆几个孤儿。这里按「当前设置里还引用着哪些」做标记清除，
+  /// 比服务端那套扫描逻辑简单得多（那边要扫全部用户的设置）。
+  ///
+  /// [keep] 是当前设置里四个图片字段用到的文件名集合
+  /// （customBackground / userAvatar / aiAvatar / splashImage）。
+  ///
+  /// ⚠️ 只删文件、不删目录；`.tmp` 残留也一并清掉（write 中途被杀会留下）。
+  /// ⚠️ **删失败要静默**：清理孤儿是打扫卫生，不该因为某个文件被占用就报错打断启动。
+  /// ⚠️ **`keep` 为空时直接返回 0，一个都不删**（2026-11-23）：
+  ///    调用方在「设置还没加载完」时也会走到这里，那时四个字段都是空的 ——
+  ///    真要照空集删，用户一启动就会把头像和背景全清光。
+  ///    代价是「用户主动清空全部四张图」时孤儿留到下次换图，可以接受。
+  ///
+  /// 返回被删掉的个数，方便调用方打日志。
+  static Future<int> prune(Set<String> keep) async {
+    if (keep.isEmpty) return 0;
+    var removed = 0;
+    try {
+      final d = await _dirOf();
+      if (!await d.exists()) return 0;
+      await for (final entity in d.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = entity.path.split(Platform.pathSeparator).last;
+        // 不在引用集合里 → 孤儿；`.tmp` 是写失败的残留，一律删。
+        if (keep.contains(name) && !name.endsWith('.tmp')) continue;
+        try {
+          await entity.delete();
+          removed++;
+        } catch (_) {
+          // 单个文件删不掉就跳过，别影响其他的
+        }
+      }
+    } catch (_) {}
+    return removed;
+  }
 }

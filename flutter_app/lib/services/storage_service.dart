@@ -524,10 +524,28 @@ class StorageService {
     return loadSettingsFromBox(box);
   }
 
+  /// 往 `auth_box` 里存一份「机器级字段 + 登录态」。
+  ///
+  /// ⚠️ 2026-11-23 改：以前这里存的是**整份设置**（`settings.toMap()`），
+  /// 连四个图片字段的 base64 一起写进去，手机端那一箱能到 9.8 MB。
+  /// 而它唯一的用途是启动时给 [_defaultsForCurrentAccount] 当输入 ——
+  /// 那边只读 customDataPath / harnessServiceUrl / isLoggedIn /
+  /// loginAccount / clientSessionId / sessionVersion 六个字段。
+  /// 所以现在**保留完整 map 结构**（免得别的路径读缺字段），只把四个图片字段清空。
+  ///
+  /// 为什么不清成「只留六个键」：`AppSettings.fromMap` 对每个字段都有默认值，
+  /// 理论上缺了也不会崩；但 `toMap()` 里若有任意一个键被别处直接读取，
+  /// 少键就会走到默认分支，产生「看起来正常、其实悄悄变了」的行为 —— 不值这个险。
   Future<void> saveAuthSettings(AppSettings settings) async {
     try {
       if (Hive.isBoxOpen('auth_box')) {
-        await Hive.box('auth_box').put('app_settings', settings.toMap());
+        final map = settings.toMap();
+        // 图片 base64 是这一箱体积的全部来源；auth_box 永远不需要它们。
+        map['customBackground'] = '';
+        map['userAvatar'] = '';
+        map['aiAvatar'] = '';
+        map['splashImage'] = '';
+        await Hive.box('auth_box').put('app_settings', map);
       }
     } catch (_) {}
   }

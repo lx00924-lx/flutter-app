@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:dio/dio.dart';
 import 'package:uuid/uuid.dart';
+import '../config/app_config.dart';
 import '../models/chat_message.dart';
 import '../models/chat_session.dart';
 import '../services/api_service.dart';
@@ -44,8 +45,19 @@ class QueuedMessage {
 class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   final SettingsProvider settingsProvider;
   final ApiService _apiService = ApiService();
+  final Dio _dispatchStatusDio = Dio(
+    BaseOptions(
+      connectTimeout: const Duration(seconds: 8),
+      receiveTimeout: const Duration(seconds: 12),
+    ),
+  );
   final StorageService _storage = StorageService.instance;
   String _loadedAccountScope = '';
+  // 本地失败证据只触发中继核对；它本身不等于 neverDispatched 的最终结论。
+  final Set<String> _dispatchStatusEvidence = <String>{};
+  final Set<String> _dispatchStatusChecksStarted = <String>{};
+  final Set<String> _dispatchStatusChecksCompleted = <String>{};
+  bool _isDisposed = false;
 
   List<ChatSession> _sessions = [];
   ChatSession? _currentSession;
@@ -447,7 +459,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
     final local = _storage.getMessageById(messageId);
     if (local != null && ChatMessage.isRetrievalPlaceholder(local.content)) {
-      local.content = ChatMessage.interruptedTimeoutNote;
+      // Agent 模式下**不给**「重新生成」（那一轮可能已经在电脑上跑过了），所以那句
+      // "也可以长按选重新生成"不能照抄 —— 否则用户按提示去长按，菜单里根本没有这一项。
+      local.content = local.isAgentMode
+          ? ChatMessage.interruptedTimeoutNoteAgent
+          : ChatMessage.interruptedTimeoutNote;
       _storage.saveMessage(local);
       _reloadCurrentSession();
     }
@@ -805,6 +821,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _isDisposed = true;
     _periodicSyncTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -2006,7 +2023,20 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
             if (chunk['error'] != null) {
               _flushUiNow();   // 收尾：把缓冲区里最后一段刷出来
               assistantMsg.isStreaming = false;
+              // 「连都没连上中继」和「跑起来之后出错」必须分开（判据见
+              // SyncService.errorCodeStreamNotEstablished）：前者任务压根没派发出去，
+              // 可以安全重试；后者可能已经在电脑上跑过了，**绝不能**重发。
+              final neverSent =
+                  chunk['errorCode'] == SyncService.errorCodeStreamNotEstablished;
               assistantMsg.content += '\n\n*(智能体执行异常: ${chunk['error']})*';
+              if (neverSent) {
+                _dispatchStatusEvidence.add(_dispatchStatusCheckKey(
+                  settingsProvider.syncUserId.trim(),
+                  assistantMsg.id,
+                ));
+                assistantMsg.content +=
+                    '\n\n*（只有中继确认未派发时才会提供重试；状态未知或已派发时不会重试。）*';
+              }
               _storage.saveMessage(assistantMsg);
               _isGenerating = false;
               _cancelToken = null;
@@ -2125,6 +2155,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
               } else if (_stepLog.isNotEmpty) {
                 assistantMsg.agentExecution = _composeExecution(status: 'completed');
               }
+              // 中继明确回报「本地桥接不在线」：它在派发任务**之前**就 return 了
+              // （server.ts 的 !isAgentOnline 分支），所以这一轮绝对没有执行过 ——
+              // Agent Offline 是启动派发状态查询的正向证据；最终仍要等中继确认未派发。
 
               // 回答气泡收尾：即使整轮一个 chunk 都没收到（断线/切换设备），
               // 服务端给的 answerContent 也能把内容补齐
@@ -2479,6 +2512,229 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     return true;
   }
 
+  /// 中继是否明确回报「本地桥接不在线」—— 也就是任务在派发前就被挡下了。
+  ///
+  /// 为什么只认这个字段：`server.ts` 的 `!isAgentOnline` 分支在**下发任务之前**就
+  /// return，并把 `rawOutput: 'Agent Offline'` 写进 agentExecution —— 这是"确定没
+  /// 执行过"的正向证据。反过来，执行超时 / 工具报错 / 流中断 的 agentExecution 也是
+  /// `status: 'failed'`，但那些任务**真在电脑上跑过**，绝不能因为"也是 failed"就放行。
+  static bool _isAgentOfflineResult(AgentExecutionRecord? rec) =>
+      rec != null && rec.status == 'failed' && rec.rawOutput == 'Agent Offline';
+
+  /// 下标 [idx] 这条 assistant 消息，是不是 Agent 轮次里的「润色回答」气泡。
+  ///
+  /// 回答气泡的 `isAgentMode` 是 **false**（它不挂过程卡片，见 _absorbAnswerDelta），
+  /// 但紧挨在它前面的 assistant 就是那一轮的过程消息。这个区别很关键：对回答气泡
+  /// 点「重新生成」，等于把整轮 Agent 任务再跑一遍 —— 正是要防的重复执行。
+  bool _isAgentPolishAnswer(int idx) {
+    for (var i = idx - 1; i >= 0; i--) {
+      final m = _messages[i];
+      if (m.role != MessageRole.assistant) continue;
+      return m.isAgentMode;
+    }
+    return false;
+  }
+
+  /// 下标 [idx] 之前最近的那条用户消息（重试"没派发出去"的一轮时要用它的原文和图片）。
+  ChatMessage? _userMessageBefore(int idx) {
+    for (var i = idx - 1; i >= 0; i--) {
+      final m = _messages[i];
+      if (m.role == MessageRole.user) return m;
+    }
+    return null;
+  }
+
+  String _dispatchStatusCheckKey(String userId, String messageId) =>
+      '$userId::$messageId';
+
+  /// 仅对已经有「未建立 SSE」或「Agent Offline」正向证据的失败消息查中继。
+  ///
+  /// 请求在渲染时启动，完成前 `canRegenerateMessage` 一律返回 false；查询失败也会
+  /// 清掉本地候选标记，按 fail closed 处理，避免用户点了重试后才发现没有权限。
+  void _startAgentDispatchStatusCheck(ChatMessage message, String userId) {
+    final key = _dispatchStatusCheckKey(userId, message.id);
+    if (!_dispatchStatusChecksStarted.add(key)) return;
+    unawaited(_confirmAgentDispatchStatus(
+      key: key,
+      userId: userId,
+      messageId: message.id,
+      clientSessionId: settingsProvider.clientSessionId.trim(),
+    ));
+  }
+
+  Future<void> _confirmAgentDispatchStatus({
+    required String key,
+    required String userId,
+    required String messageId,
+    required String clientSessionId,
+  }) async {
+    bool? dispatched;
+    final url = '${AppConfig.normalizedServerBaseUrl}'
+        '/api/agent/dispatch-status/${Uri.encodeComponent(userId)}'
+        '/${Uri.encodeComponent(messageId)}';
+    debugPrint(
+      '[Dispatch] 查询开始 messageId=$messageId URL=$url '
+      'userIdEmpty=${userId.isEmpty} clientSessionIdEmpty=${clientSessionId.isEmpty}',
+    );
+    try {
+      if (userId.isEmpty || clientSessionId.isEmpty) {
+        throw StateError('缺少中继查询所需的登录身份');
+      }
+      final response = await _dispatchStatusDio.get<dynamic>(
+        url,
+        options: Options(
+          headers: {'x-client-session-id': clientSessionId},
+        ),
+      );
+      final payload = response.data;
+      debugPrint(
+        '[Dispatch] 查询返回 messageId=$messageId HTTP=${response.statusCode} body=$payload',
+      );
+      if (payload is! Map || payload['dispatched'] is! bool) {
+        throw const FormatException('中继派发状态响应格式无效');
+      }
+      dispatched = payload['dispatched'] as bool;
+      debugPrint('[Dispatch] 解析完成 messageId=$messageId dispatched=$dispatched');
+    } catch (error) {
+      // 不把网络 / 5xx / 格式错误折算成「未派发」；结果保持 null，下面按不许重试处理。
+      final failedResponse = error is DioException ? error.response : null;
+      final errorMessage = error is DioException ? error.message : error.toString();
+      debugPrint(
+        '[Dispatch] 查询异常 messageId=$messageId type=${error.runtimeType} '
+        'message=$errorMessage HTTP=${failedResponse?.statusCode} '
+        'body=${failedResponse?.data}',
+      );
+    }
+
+    if (_isDisposed) return;
+    if (settingsProvider.syncUserId.trim() != userId ||
+        settingsProvider.clientSessionId.trim() != clientSessionId) {
+      // 查询期间账号或登录槽位切换了：丢弃旧响应，账号切回来时允许用新凭证再查。
+      _dispatchStatusChecksStarted.remove(key);
+      return;
+    }
+
+    // 查询本身失败（超时 / 5xx / 格式错）时 dispatched 保持 null，结果**未知**。
+    //
+    // ⚠️ 绝不能把「未知」当成「没派发过」写进数据库 —— 否则一次网络抖动就把这条
+    // 消息永久钉成「不许重试」，用户等多久、重进多少次都不会出现按钮
+    // （2026-11-26 22:52 真机实测踩到：12 秒超时 → 落库 false → 按钮永不出现）。
+    // 正确做法是保持未知、清掉「已开始」标记，下次长按菜单时重新查一次。
+    if (dispatched == null) {
+      _dispatchStatusChecksStarted.remove(key);
+      debugPrint(
+        '[Dispatch] 结果未定 messageId=$messageId 保持未知，不落库，下次再查',
+      );
+      return;
+    }
+
+    final currentIndex = _messages.indexWhere((candidate) => candidate.id == messageId);
+    debugPrint(
+      '[Dispatch] 落库定位 messageId=$messageId currentIndex=$currentIndex '
+      'hit=${currentIndex >= 0}',
+    );
+    if (currentIndex >= 0) {
+      final currentMessage = _messages[currentIndex];
+      // 只有中继明确回答 false 才保留安全重试资格；true、异常和解析失败一律关闭。
+      currentMessage.neverDispatched = dispatched == false;
+      debugPrint(
+        '[Dispatch] 落库赋值 messageId=$messageId currentIndex=$currentIndex '
+        'neverDispatched=${currentMessage.neverDispatched}',
+      );
+      try {
+        await _storage.saveMessage(currentMessage);
+      } catch (error) {
+        debugPrint(
+          '[Dispatch] 落库异常 messageId=$messageId type=${error.runtimeType} '
+          'message=$error',
+        );
+      }
+    }
+    _dispatchStatusChecksCompleted.add(key);
+    if (!_isDisposed) notifyListeners();
+  }
+
+  /// 长按菜单用：这条消息能不能「重新生成 / 重试」。
+  ///
+  /// 规则和 [regenerateLatestAssistantMessage] 的守卫**必须完全一致** —— 菜单里
+  /// 看得见的，点下去一定执行；看不见的，就算绕过界面调用也进不去。
+  ///
+  /// 为什么不再看 `settings.defaultAgentMode`：那是**新消息**的默认模式，跟一条历史
+  /// 消息属于哪种模式毫无关系。以前带着它，只要默认模式设成 agent，连普通对话的回答
+  /// 都长按不出「重新生成」。
+  bool canRegenerateMessage(ChatMessage msg) {
+    if (msg.role != MessageRole.assistant) return false;
+    final lastIdx = _messages.lastIndexWhere((m) => m.role == MessageRole.assistant);
+    if (lastIdx < 0 || _messages[lastIdx].id != msg.id) return false; // 只对最后一轮
+
+    if (msg.isAgentMode) {
+      final userId = settingsProvider.syncUserId.trim();
+      final key = _dispatchStatusCheckKey(userId, msg.id);
+      // 本地标记（SSE 未建立）与 Agent Offline 结构化结果都只是启动查询的正向证据，
+      // 最终能否重试仍以中继对这条消息的派发记录为准。
+      final hasDispatchStatusEvidence = _dispatchStatusEvidence.contains(key);
+      final hasPositiveEvidence =
+          msg.neverDispatched ||
+          _dispatchStatusEvidence.contains(key) ||
+          _isAgentOfflineResult(msg.agentExecution);
+      debugPrint(
+        '[Dispatch] canRegenerate messageId=${msg.id} '
+        'agentExecutionNull=${msg.agentExecution == null} '
+        'status=${msg.agentExecution?.status} rawOutput=${msg.agentExecution?.rawOutput} '
+        'neverDispatched=${msg.neverDispatched} '
+        'dispatchStatusEvidence=$hasDispatchStatusEvidence '
+        'hasPositiveEvidence=$hasPositiveEvidence',
+      );
+      if (!hasPositiveEvidence) return false;
+
+      if (!_dispatchStatusChecksStarted.contains(key)) {
+        _startAgentDispatchStatusCheck(msg, userId);
+        return false;
+      }
+      if (!_dispatchStatusChecksCompleted.contains(key)) return false;
+      if (!msg.neverDispatched) return false;
+
+      // 纯图片消息没有可重发的 prompt，空 prompt 会被插件拒收。
+      final userMsg = _userMessageBefore(lastIdx);
+      return userMsg != null && userMsg.content.trim().isNotEmpty;
+    }
+
+    if (msg.neverDispatched) {
+      // 确认没派发出去 → 普通 / Agent 都安全。但得有一条能重发的用户消息：纯图片
+      // 消息的正文是空的（图在附件里、不会跟着重试请求重发），空 prompt 会被插件
+      // 以"缺少 prompt"拒收，所以干脆不给这个入口。
+      final userMsg = _userMessageBefore(lastIdx);
+      return userMsg != null && userMsg.content.trim().isNotEmpty;
+    }
+    if (msg.isAgentMode) return false;               // Agent 真跑过 → 不许（防重复执行）
+    if (_isAgentPolishAnswer(lastIdx)) return false; // Agent 轮次的润色回答 → 同样不许
+    return true;                                     // 普通模式的回答：跟以前一样
+  }
+
+  /// 把某条用户消息上的图片重新拼成 DSH 要的 `{data, mediaType}`。
+  ///
+  /// 为什么重试要自己拼：`sendMessage` 里的 `dshImages` 是"发完即弃"（刻意不落库，
+  /// 否则云端消息会被高清原图撑爆），所以重试时手上没有那份。这里复用普通模式发图的
+  /// 同一条取值路径（[ChatMessage.toAiPayloadMap]：本地有原图读原图、没有就退缩略图），
+  /// 再把 data URI 拆成宿主认的裸 base64 —— **只切分、不重新编码**（宿主会逐字节校验）。
+  static List<Map<String, dynamic>>? _dshImagesForRetry(ChatMessage userMsg) {
+    if (userMsg.attachments == null || userMsg.attachments!.isEmpty) return null;
+    final out = <Map<String, dynamic>>[];
+    final parts = (userMsg.toAiPayloadMap()['attachments'] as List?) ?? const [];
+    for (final raw in parts) {
+      final s = raw?.toString() ?? '';
+      if (!s.startsWith('data:image/')) continue;
+      final comma = s.indexOf(',');
+      if (comma < 0) continue;
+      final mime = s.substring(5, comma).split(';').first.trim().toLowerCase();
+      if (mime != 'image/png' && mime != 'image/jpeg' && mime != 'image/webp') continue;
+      final data = s.substring(comma + 1);
+      if (data.isEmpty) continue;
+      out.add({'data': data, 'mediaType': mime});
+    }
+    return out.isEmpty ? null : out;
+  }
+
   /// 重新生成指定的最新助理回复消息
   Future<bool> regenerateLatestAssistantMessage(String assistantMsgId) async {
     if (_isGenerating) {
@@ -2492,9 +2748,19 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     // 同 resendMessage：空列表是合法状态，没有会话就没有"重新生成"。
     if (_currentSession == null) return false;
 
-    // 🛡️ Agent 模式双重防护：避免重复调用本地 Agent 执行具有副作用的真实任务
-    if (targetMsg.isAgentMode || settingsProvider.settings.defaultAgentMode) {
-      return false;
+    // 🛡️ Agent 模式必须通过与长按菜单相同的裁决：只有渲染时已经向中继核对完成、
+    // 并确认没有派发，才允许进入重试。直接调用也不能绕过 pending / 查询失败状态。
+    if (targetMsg.isAgentMode && !canRegenerateMessage(targetMsg)) return false;
+    // ⚠️ 不看 `settings.defaultAgentMode`：那是新消息的默认值，跟历史消息的模式无关。
+    // Agent 轮次的「润色回答」气泡 isAgentMode=false，但重发会把整轮任务再跑一遍。
+    if (!targetMsg.isAgentMode && _isAgentPolishAnswer(idx)) return false;
+
+    // 重试「没派发出去」的 Agent 任务时要把上一轮的图重新带上 —— 必须在下面把这条
+    // 失败消息从 _messages 里摘掉**之前**取（摘掉之后下标就变了）。
+    List<Map<String, dynamic>>? retryImages;
+    if (targetMsg.isAgentMode && targetMsg.neverDispatched) {
+      final prevUser = _userMessageBefore(idx);
+      if (prevUser != null) retryImages = _dshImagesForRetry(prevUser);
     }
 
     // 1. 清除该条 AI 消息。
@@ -2517,7 +2783,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     // 3. 构建新的流式助理消息
-    final isAgentMode = settingsProvider.settings.defaultAgentMode;
+    //
+    // 模式跟着**这条消息自己**走，不跟当前默认设置：重试一条普通模式的回答时，
+    // 默认模式就算已经切成 agent，也不能突然把任务送去本地执行（那是新的副作用）；
+    // 反过来重试一条没派发出去的 Agent 任务，也必须还是走 Agent。
+    final isAgentMode = targetMsg.isAgentMode;
     // 开新一轮：清空上一轮的思考/步骤缓冲（也含被插话打断的半截）
     _resetTurnTrace();
     final assistantMsg = ChatMessage(
@@ -2585,6 +2855,8 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
           assistantMessageId: assistantMsg.id,
           messages: _messages.where((m) => !m.isStreaming).toList(),
           settings: agentSettings,
+          // 重试"没派发出去"的那一轮：把用户原来带的图重新送过去（见 retryImages 注释）
+          images: retryImages,
           cancelToken: cancelToken,
         );
 
@@ -2595,7 +2867,20 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
             if (chunk['error'] != null) {
               _flushUiNow();   // 收尾：把缓冲区里最后一段刷出来
               assistantMsg.isStreaming = false;
+              // 「连都没连上中继」和「跑起来之后出错」必须分开（判据见
+              // SyncService.errorCodeStreamNotEstablished）：前者任务压根没派发出去，
+              // 可以安全重试；后者可能已经在电脑上跑过了，**绝不能**重发。
+              final neverSent =
+                  chunk['errorCode'] == SyncService.errorCodeStreamNotEstablished;
               assistantMsg.content += '\n\n*(智能体执行异常: ${chunk['error']})*';
+              if (neverSent) {
+                _dispatchStatusEvidence.add(_dispatchStatusCheckKey(
+                  settingsProvider.syncUserId.trim(),
+                  assistantMsg.id,
+                ));
+                assistantMsg.content +=
+                    '\n\n*（只有中继确认未派发时才会提供重试；状态未知或已派发时不会重试。）*';
+              }
               _storage.saveMessage(assistantMsg);
               _isGenerating = false;
               _cancelToken = null;
@@ -2714,6 +2999,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
               } else if (_stepLog.isNotEmpty) {
                 assistantMsg.agentExecution = _composeExecution(status: 'completed');
               }
+              // 中继明确回报「本地桥接不在线」：它在派发任务**之前**就 return 了
+              // （server.ts 的 !isAgentOnline 分支），所以这一轮绝对没有执行过 ——
+              // Agent Offline 是启动派发状态查询的正向证据；最终仍要等中继确认未派发。
 
               // 回答气泡收尾：即使整轮一个 chunk 都没收到（断线/切换设备），
               // 服务端给的 answerContent 也能把内容补齐

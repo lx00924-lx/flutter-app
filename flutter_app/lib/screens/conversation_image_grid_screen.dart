@@ -1,0 +1,428 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:provider/provider.dart';
+
+import '../providers/chat_provider.dart';
+import '../utils/image_picker_helper.dart';
+import '../widgets/image_viewer_dialog.dart';
+
+/// 当前会话的本地图片缩略图；不读取服务端，也不解码整批原图。
+class ConversationImageGridScreen extends StatefulWidget {
+  const ConversationImageGridScreen({super.key});
+
+  @override
+  State<ConversationImageGridScreen> createState() =>
+      _ConversationImageGridScreenState();
+}
+
+class _ConversationImageGridScreenState
+    extends State<ConversationImageGridScreen> {
+  bool _loaded = false;
+  List<_ConversationImage> _images = const <_ConversationImage>[];
+  List<_GalleryCell> _cells = const <_GalleryCell>[];
+  List<_GalleryRowSpec> _rows = const <_GalleryRowSpec>[];
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_loaded) return;
+    _loaded = true;
+    _loadConversationImages();
+  }
+
+  void _loadConversationImages() {
+    final chat = context.read<ChatProvider>();
+    final currentSessionId = chat.currentSession?.id;
+    final images = <_ConversationImage>[];
+
+    for (final message in chat.messages) {
+      if (currentSessionId != null && message.sessionId != currentSessionId) {
+        continue;
+      }
+
+      for (final attachment in message.attachments ?? const <String>[]) {
+        if (attachment.startsWith('data:audio/') ||
+            attachment.startsWith('data:application/octet-stream')) {
+          continue;
+        }
+
+        // 附件主体在 #localPath= 之前是轻量缩略图；只把这些字节交给网格。
+        final Uint8List? thumbnailBytes =
+            ImagePickerHelper.decodeBase64Image(attachment);
+        final localPath =
+            ImagePickerHelper.extractLocalPathFromAttachment(attachment);
+        final localFile = localPath == null || localPath.isEmpty
+            ? null
+            : File(localPath);
+        final hasLocalOriginal =
+            localFile != null && localFile.existsSync();
+
+        if (thumbnailBytes == null && !hasLocalOriginal) continue;
+
+        // 用分支赋值而不是三元表达式：MemoryImage 是 ImageProvider<MemoryImage>、
+        // FileImage 是 ImageProvider<FileImage>，三元表达式对这两个不同类型的
+        // provider 推不出 ImageProvider<Object>（会退化成 Object，赋值直接报错）。
+        final ImageProvider<Object> thumbnailProvider;
+        if (thumbnailBytes != null) {
+          thumbnailProvider = MemoryImage(thumbnailBytes);
+        } else {
+          thumbnailProvider = FileImage(localFile!);
+        }
+        final ImageProvider<Object> viewerProvider = hasLocalOriginal
+            ? FileImage(localFile!)
+            : thumbnailProvider;
+
+        images.add(
+          _ConversationImage(
+            createdAt: message.createdAt,
+            thumbnailProvider: thumbnailProvider,
+            viewerProvider: viewerProvider,
+            isLocalOriginal: hasLocalOriginal,
+          ),
+        );
+      }
+    }
+
+    images.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    _images = List<_ConversationImage>.unmodifiable(images);
+    _buildGridRows();
+  }
+
+  void _buildGridRows() {
+    final today = DateUtils.dateOnly(DateTime.now());
+    final yesterday = today.subtract(const Duration(days: 1));
+    final imagesByDay = <DateTime, List<_IndexedConversationImage>>{};
+
+    for (var index = 0; index < _images.length; index++) {
+      final image = _images[index];
+      final day = DateUtils.dateOnly(image.createdAt.toLocal());
+      imagesByDay.putIfAbsent(day, () => <_IndexedConversationImage>[]).add(
+            _IndexedConversationImage(index: index, image: image),
+          );
+    }
+
+    final days = imagesByDay.keys.toList()..sort((a, b) => b.compareTo(a));
+    final cells = <_GalleryCell>[];
+    final rows = <_GalleryRowSpec>[];
+
+    for (final day in days) {
+      final images = imagesByDay[day]!;
+      final headerIndex = cells.length;
+      cells.add(_GalleryCell.header(_dateGroupTitle(day, today, yesterday)));
+      rows.add(
+        _GalleryRowSpec(
+          firstChildIndex: headerIndex,
+          childCount: 1,
+          isHeader: true,
+        ),
+      );
+
+      for (var start = 0; start < images.length; start += 4) {
+        final end = (start + 4 < images.length) ? start + 4 : images.length;
+        final firstChildIndex = cells.length;
+        for (final image in images.sublist(start, end)) {
+          cells.add(_GalleryCell.image(image));
+        }
+        rows.add(
+          _GalleryRowSpec(
+            firstChildIndex: firstChildIndex,
+            childCount: end - start,
+            isHeader: false,
+          ),
+        );
+      }
+    }
+
+    _cells = List<_GalleryCell>.unmodifiable(cells);
+    _rows = List<_GalleryRowSpec>.unmodifiable(rows);
+  }
+
+  String _dateGroupTitle(DateTime day, DateTime today, DateTime yesterday) {
+    if (day == today) return '今天';
+    if (day == yesterday) return '昨天';
+    if (day.year == today.year) return '${day.month}月${day.day}日';
+    return '${day.year}年${day.month}月${day.day}日';
+  }
+
+  void _openImage(int imageIndex) {
+    final images = _images;
+    ImageViewerDialog.show(
+      context,
+      imageProviders: images.map((image) => image.viewerProvider).toList(),
+      initialIndex: imageIndex,
+      isLocalOriginalByPage:
+          images.map((image) => image.isLocalOriginal).toList(),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+        title: const Text('图片'),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 16),
+            child: Center(
+              child: Text(
+                '${_images.length} 张',
+                style: const TextStyle(color: Colors.white70, fontSize: 14),
+              ),
+            ),
+          ),
+        ],
+      ),
+      body: _images.isEmpty
+          ? const Center(
+              child: Text(
+                '这个对话还没有图片',
+                style: TextStyle(color: Colors.white70, fontSize: 15),
+              ),
+            )
+          : GridView.builder(
+              padding: const EdgeInsets.fromLTRB(2, 8, 2, 20),
+              itemCount: _cells.length,
+              gridDelegate: _SectionedGalleryGridDelegate(rows: _rows),
+              itemBuilder: (context, index) {
+                final cell = _cells[index];
+                if (cell.title != null) {
+                  return Align(
+                    alignment: Alignment.centerLeft,
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 2, top: 4),
+                      child: Text(
+                        cell.title!,
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                  );
+                }
+
+                final indexedImage = cell.image!;
+                return GestureDetector(
+                  onTap: () => _openImage(indexedImage.index),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(2),
+                    child: Image(
+                      image: indexedImage.image.thumbnailProvider,
+                      fit: BoxFit.cover,
+                      gaplessPlayback: true,
+                      errorBuilder: (context, error, stackTrace) =>
+                          const ColoredBox(
+                        color: Color(0xFF202020),
+                        child: Center(
+                          child: Icon(
+                            Icons.broken_image_outlined,
+                            color: Colors.white38,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
+
+class _ConversationImage {
+  const _ConversationImage({
+    required this.createdAt,
+    required this.thumbnailProvider,
+    required this.viewerProvider,
+    required this.isLocalOriginal,
+  });
+
+  final DateTime createdAt;
+  final ImageProvider thumbnailProvider;
+  final ImageProvider viewerProvider;
+  final bool isLocalOriginal;
+}
+
+class _IndexedConversationImage {
+  const _IndexedConversationImage({required this.index, required this.image});
+
+  final int index;
+  final _ConversationImage image;
+}
+
+class _GalleryCell {
+  const _GalleryCell.header(this.title) : image = null;
+  const _GalleryCell.image(this.image) : title = null;
+
+  final String? title;
+  final _IndexedConversationImage? image;
+}
+
+class _GalleryRowSpec {
+  const _GalleryRowSpec({
+    required this.firstChildIndex,
+    required this.childCount,
+    required this.isHeader,
+  });
+
+  final int firstChildIndex;
+  final int childCount;
+  final bool isHeader;
+}
+
+class _PositionedGalleryRow {
+  const _PositionedGalleryRow({
+    required this.firstChildIndex,
+    required this.childCount,
+    required this.isHeader,
+    required this.scrollOffset,
+    required this.mainAxisExtent,
+  });
+
+  final int firstChildIndex;
+  final int childCount;
+  final bool isHeader;
+  final double scrollOffset;
+  final double mainAxisExtent;
+}
+
+class _SectionedGalleryGridDelegate extends SliverGridDelegate {
+  const _SectionedGalleryGridDelegate({required this.rows});
+
+  final List<_GalleryRowSpec> rows;
+  static const int _crossAxisCount = 4;
+  static const double _spacing = 2;
+  static const double _headerExtent = 30;
+
+  @override
+  SliverGridLayout getLayout(SliverConstraints constraints) {
+    final cellExtent =
+        (constraints.crossAxisExtent - _spacing * (_crossAxisCount - 1)) /
+            _crossAxisCount;
+    var scrollOffset = 0.0;
+    final positionedRows = <_PositionedGalleryRow>[];
+
+    for (final row in rows) {
+      final mainAxisExtent = row.isHeader ? _headerExtent : cellExtent;
+      positionedRows.add(
+        _PositionedGalleryRow(
+          firstChildIndex: row.firstChildIndex,
+          childCount: row.childCount,
+          isHeader: row.isHeader,
+          scrollOffset: scrollOffset,
+          mainAxisExtent: mainAxisExtent,
+        ),
+      );
+      scrollOffset += mainAxisExtent + _spacing;
+    }
+
+    return _SectionedGalleryGridLayout(
+      rows: positionedRows,
+      crossAxisExtent: constraints.crossAxisExtent,
+      cellExtent: cellExtent,
+      spacing: _spacing,
+    );
+  }
+
+  @override
+  bool shouldRelayout(covariant _SectionedGalleryGridDelegate oldDelegate) =>
+      !identical(rows, oldDelegate.rows);
+}
+
+class _SectionedGalleryGridLayout extends SliverGridLayout {
+  const _SectionedGalleryGridLayout({
+    required this.rows,
+    required this.crossAxisExtent,
+    required this.cellExtent,
+    required this.spacing,
+  });
+
+  final List<_PositionedGalleryRow> rows;
+  final double crossAxisExtent;
+  final double cellExtent;
+  final double spacing;
+
+  _PositionedGalleryRow _rowForChild(int index) {
+    var low = 0;
+    var high = rows.length - 1;
+    while (low <= high) {
+      final middle = (low + high) ~/ 2;
+      final row = rows[middle];
+      if (index < row.firstChildIndex) {
+        high = middle - 1;
+      } else if (index >= row.firstChildIndex + row.childCount) {
+        low = middle + 1;
+      } else {
+        return row;
+      }
+    }
+    throw RangeError.index(index, rows, 'index');
+  }
+
+  int _rowAtOrAfter(double scrollOffset) {
+    var low = 0;
+    var high = rows.length;
+    while (low < high) {
+      final middle = (low + high) ~/ 2;
+      final row = rows[middle];
+      if (row.scrollOffset + row.mainAxisExtent <= scrollOffset) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    return low.clamp(0, rows.length - 1).toInt();
+  }
+
+  int _rowAtOrBefore(double scrollOffset) {
+    var low = 0;
+    var high = rows.length;
+    while (low < high) {
+      final middle = (low + high) ~/ 2;
+      if (rows[middle].scrollOffset <= scrollOffset) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    return (low - 1).clamp(0, rows.length - 1).toInt();
+  }
+
+  @override
+  int getMinChildIndexForScrollOffset(double scrollOffset) {
+    if (rows.isEmpty) return 0;
+    return rows[_rowAtOrAfter(scrollOffset)].firstChildIndex;
+  }
+
+  @override
+  int getMaxChildIndexForScrollOffset(double scrollOffset) {
+    if (rows.isEmpty) return 0;
+    final row = rows[_rowAtOrBefore(scrollOffset)];
+    return row.firstChildIndex + row.childCount - 1;
+  }
+
+  @override
+  SliverGridGeometry getGeometryForChildIndex(int index) {
+    final row = _rowForChild(index);
+    final offsetInRow = index - row.firstChildIndex;
+    return SliverGridGeometry(
+      scrollOffset: row.scrollOffset,
+      crossAxisOffset: row.isHeader ? 0 : offsetInRow * (cellExtent + spacing),
+      mainAxisExtent: row.mainAxisExtent,
+      crossAxisExtent: row.isHeader ? crossAxisExtent : cellExtent,
+    );
+  }
+
+  @override
+  double computeMaxScrollOffset(int childCount) {
+    if (childCount <= 0 || rows.isEmpty) return 0;
+    final lastRow = rows.last;
+    return lastRow.scrollOffset + lastRow.mainAxisExtent;
+  }
+}

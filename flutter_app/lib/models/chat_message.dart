@@ -81,9 +81,19 @@ class ChatMessage {
   static const String interruptedTimeoutNote =
       '（连接中断：电脑端那一轮可能还在跑，结果到了会自动补上；也可以长按这条消息选「重新生成」）';
 
+  /// Agent 模式专用的超时说明。
+  ///
+  /// 为什么不能照抄上面那句：Agent 模式**刻意不给「重新生成」**（任务真执行过了，
+  /// 重发会造成第二次执行）。原来那句话让用户按提示去长按，而菜单里根本没有这一项 ——
+  /// 等于告诉用户去做一件做不到的事。这里如实说明"不会自动重发"。
+  static const String interruptedTimeoutNoteAgent =
+      '（连接中断：电脑端那一轮可能还在跑，结果到了会自动补上。这一轮不会自动重发 —— 重复发送可能让 Agent 再执行一次。）';
+
   static bool isRetrievalPlaceholder(String? text) {
     final t = text?.trim() ?? '';
-    return t == interruptedPlaceholder || t == interruptedTimeoutNote;
+    return t == interruptedPlaceholder ||
+        t == interruptedTimeoutNote ||
+        t == interruptedTimeoutNoteAgent;
   }
   String? reasoningContent; // 思考链过程
   final DateTime createdAt;
@@ -92,6 +102,17 @@ class ChatMessage {
   List<String>? attachments;
   String status; // 'completed' | 'error' | 'sending'
   bool isAgentMode;
+
+  /// 中继已核对并确认这条消息没有派发到 Agent 时为 true。
+  ///
+  /// 本地的「SSE 未建立」或「Agent Offline」只用于触发中继查询，不能单独开放重试；
+  /// 渲染失败消息时查询 `/api/agent/dispatch-status/...`，只有成功返回
+  /// `{dispatched: false}` 才保留 true。查询失败、已派发或响应无法解析都必须是 false。
+  ///
+  /// `SyncService.pushMessages` 会移除此字段，不上传云端：否则两台设备都可能显示重试，
+  /// 各点一次就会让有副作用的 Agent 任务执行两遍。
+  bool neverDispatched;
+
   AgentExecutionRecord? agentExecution;
 
   ChatMessage({
@@ -106,6 +127,7 @@ class ChatMessage {
     this.attachments,
     this.status = 'completed',
     this.isAgentMode = false,
+    this.neverDispatched = false,
     this.agentExecution,
   }) : createdAt = createdAt ?? DateTime.now();
 
@@ -132,6 +154,8 @@ class ChatMessage {
       'attachments': attachments,
       'status': status,
       'isAgentMode': isAgentMode,
+      // 只在 true 时本地落库；SyncService.pushMessages 会移除此键，不上传云端。
+      if (neverDispatched) 'neverDispatched': true,
       'agentExecution': agentExecution?.toMap(),
     };
   }
@@ -242,6 +266,7 @@ class ChatMessage {
       attachments: (map['attachments'] as List<dynamic>?)?.map((e) => e.toString()).toList(),
       status: map['status']?.toString() ?? 'completed',
       isAgentMode: map['isAgentMode'] == true,
+      neverDispatched: map['neverDispatched'] == true,
       agentExecution: agentExec,
     );
   }

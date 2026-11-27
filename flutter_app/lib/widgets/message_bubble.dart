@@ -13,6 +13,7 @@ import '../providers/settings_provider.dart';
 import '../services/tts_service.dart';
 import '../utils/image_picker_helper.dart';
 import 'app_avatar.dart';
+import 'image_viewer_dialog.dart';
 import '../screens/agent_execution_detail_screen.dart';
 import 'reasoning_view.dart';
 import 'text_selection_modal.dart';
@@ -33,7 +34,14 @@ class MessageBubble extends StatelessWidget {
       _voiceKeys.putIfAbsent(id, () => GlobalKey<VoiceMessageBubbleState>());
 
   final ChatMessage message;
-  final bool isLatestAssistant;
+
+  /// 长按菜单里出不出「重新生成 / 重试」。
+  ///
+  /// 判断**不在这里做**：它取决于「这条是不是最后一轮」「这一轮是普通模式直连、
+  /// 还是 Agent 真在电脑上执行过」「失败是不是确认没派发出去」。规则只放在
+  /// `ChatProvider.canRegenerateMessage` 一处，界面只负责显示 —— 免得菜单和真正的
+  /// 守卫各写一套、越走越偏。
+  final bool canRegenerate;
 
   /// 是否与上一条同属一个"发送者分组"（同角色连续消息）：
   /// 用来收紧行间距，做出微信/QQ 那种一段一段的观感。
@@ -91,7 +99,7 @@ class MessageBubble extends StatelessWidget {
   const MessageBubble({
     super.key,
     required this.message,
-    this.isLatestAssistant = false,
+    this.canRegenerate = false,
     this.groupedWithPrev = false,
   });
 
@@ -105,7 +113,6 @@ class MessageBubble extends StatelessWidget {
     final isDark = theme.brightness == Brightness.dark;
     final chat = context.read<ChatProvider>();
     final settings = context.read<SettingsProvider>().settings;
-    final isAgent = message.isAgentMode || settings.defaultAgentMode;
 
     // 这条消息里有没有语音附件 —— 决定菜单要不要出「重新播放」。
     final hasVoice =
@@ -201,7 +208,12 @@ class MessageBubble extends StatelessWidget {
             ],
           ),
         ),
-        if (isLatestAssistant && !isAgent)
+        // 「重新生成 / 重试」由 ChatProvider.canRegenerateMessage 统一裁决（见字段注释）。
+        //   · 普通模式的回答 → 跟以前一样，最后一轮才有「重新生成」；
+        //   · Agent 模式 → 默认没有（任务真在电脑上执行过，重发 = 再执行一次），
+        //     只有「确认没派发出去」的失败才有，文案换成「重试」—— 语义是"把一条根本
+        //     没送到的任务重发一次"，不是"重新生成答案"。
+        if (canRegenerate)
           PopupMenuItem<String>(
             value: 'regenerate',
             height: 40,
@@ -209,7 +221,10 @@ class MessageBubble extends StatelessWidget {
               children: [
                 Icon(Icons.refresh_rounded, size: 18, color: isDark ? Colors.cyanAccent : const Color(0xFF0284C7)),
                 const SizedBox(width: 10),
-                const Text('重新生成', style: TextStyle(fontSize: 14)),
+                Text(
+                  message.neverDispatched ? '重试' : '重新生成',
+                  style: const TextStyle(fontSize: 14),
+                ),
               ],
             ),
           ),
@@ -283,7 +298,17 @@ class MessageBubble extends StatelessWidget {
           Clipboard.setData(ClipboardData(text: message.content));
           break;
         case 'regenerate':
-          chat.regenerateLatestAssistantMessage(message.id);
+          chat.regenerateLatestAssistantMessage(message.id).then((ok) {
+            // 点了没反应是最糟的沉默：连不上服务器 / 守卫判定不能重发，都要说一声。
+            if (!ok && context.mounted) {
+              ScaffoldMessenger.of(context)..clearSnackBars()..showSnackBar(
+                const SnackBar(
+                  content: Text('没能重发：检查网络是否连通（这一轮也可能已经在电脑上执行过，不能再发一次）'),
+                  duration: Duration(seconds: 3),
+                ),
+              );
+            }
+          });
           break;
         case 'delete':
           _confirmDeleteMessage(context, chat);
@@ -386,55 +411,37 @@ class MessageBubble extends StatelessWidget {
 
     return GestureDetector(
       onTap: () {
-        showDialog(
-          context: context,
-          builder: (ctx) => Dialog(
-            backgroundColor: Colors.transparent,
-            insetPadding: const EdgeInsets.all(12),
-            child: Stack(
-              alignment: Alignment.topRight,
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(16),
-                  child: Image(
-                    image: imgProvider,
-                    fit: BoxFit.contain,
-                    gaplessPlayback: true,
-                  ),
-                ),
-                Positioned(
-                  top: 10,
-                  left: 10,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withOpacity(0.65),
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          isLocalFilePresent ? Icons.hd_outlined : Icons.photo_outlined,
-                          color: Colors.white,
-                          size: 14,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          isLocalFilePresent ? '本地超清原图' : '缩略图 (原图已清理)',
-                          style: const TextStyle(color: Colors.white, fontSize: 12),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                IconButton(
-                  icon: const Icon(Icons.close, color: Colors.white, size: 28),
-                  onPressed: () => Navigator.pop(ctx),
-                ),
-              ],
-            ),
-          ),
+        // 连发图片要按附件顺序浏览，来源角标也要随当前页变化，所以同时收集图片和原图状态。
+        final imageProviders = <ImageProvider>[];
+        final localOriginalFlags = <bool>[];
+        var initialIndex = 0;
+        for (final candidate in message.attachments ?? const <String>[]) {
+          if (isAudioAttachment(candidate) || isFileAttachment(candidate)) {
+            continue;
+          }
+          final candidateProvider = _getImageProvider(candidate);
+          if (candidateProvider == null) continue;
+
+          if (candidate == att) initialIndex = imageProviders.length;
+          imageProviders.add(candidateProvider);
+          final candidatePath = ImagePickerHelper.extractLocalPathFromAttachment(candidate);
+          localOriginalFlags.add(
+            candidatePath != null &&
+                candidatePath.isNotEmpty &&
+                File(candidatePath).existsSync(),
+          );
+        }
+        if (imageProviders.isEmpty) {
+          imageProviders.add(imgProvider);
+          localOriginalFlags.add(isLocalFilePresent);
+        }
+
+        ImageViewerDialog.show(
+          context,
+          imageProviders: imageProviders,
+          initialIndex: initialIndex,
+          isLocalOriginal: isLocalFilePresent,
+          isLocalOriginalByPage: localOriginalFlags,
         );
       },
       child: Stack(
@@ -631,29 +638,40 @@ class MessageBubble extends StatelessWidget {
                 alignment: Alignment.topLeft,
                 // ⚠️ 纯图片消息**不套气泡底**（2026-11-03 用户实测：图片底部露出一条
                 //    气泡蓝边，上/左/右都没有 —— 气泡比图片高了约 6dp，露的是 #0284C7）。
-                //    与其去追那 6dp 从哪算出来的，不如让纯图消息根本没有"底色"可露：
-                //    直接 ClipRRect 裁圆角、里面只放图片，圆角仍由这一层统一提供
-                //    （子级 _buildImageAttachmentWidget 在 hasImagesOnly 时圆角为 0）。
+                //    与其去追那 6dp 从哪算出来的，不如让纯图消息根本没有"底色"可露。
+                //    ⚠️ 2026-11-23 起圆角不再由「整条消息一层」提供，而是**每张图各自一层**
+                //    （见下面 hasImagesOnly 分支的注释：多图要能分开看）。
+                //    子级 _buildImageAttachmentWidget 在 hasImagesOnly 时自己的圆角仍是 0，
+                //    所以圆角始终只有一份来源，不会双重裁切。
                 child: hasImagesOnly
-                    ? ClipRRect(
-                        borderRadius: BorderRadius.only(
-                          topLeft: const Radius.circular(16),
-                          topRight: const Radius.circular(16),
-                          bottomLeft: Radius.circular(isUser ? 16 : 4),
-                          bottomRight: Radius.circular(isUser ? 4 : 16),
-                        ),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: message.attachments!
-                              .map((att) => _buildImageAttachmentWidget(
-                                    context,
-                                    att,
-                                    hasImagesOnly,
-                                    isUser,
-                                  ))
-                              .toList(),
-                        ),
+                    // ⚠️ 2026-11-23 改：以前整条消息只套**一个** ClipRRect（圆角 16/4），
+                    //    多张图直接塞进 Column、没有任何间距 —— 用户实测「一次连发两张
+                    //    会拼接到一起，一次发一张不会」。两张图上下贴死、中间接缝是直角，
+                    //    只有一个「原图」按钮，看着就是一整块。
+                    //    现在改成**每张图各自一层圆角 + 中间 4dp 缝**，它们才是两条独立的图。
+                    //    ⚠️ 不能用 Column 的 `spacing:` —— 那是 Flutter 3.27+ 才有的参数，
+                    //    这里用 Padding 插缝，任何版本都能跑。
+                    ? Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: message.attachments!
+                            .asMap()
+                            .entries
+                            .map((e) => Padding(
+                                  padding: EdgeInsets.only(top: e.key == 0 ? 0 : 4),
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(12),
+                                    // 子级在 hasImagesOnly 时自己的圆角是 0，
+                                    // 所以圆角只有这一份来源，不会双重裁切。
+                                    child: _buildImageAttachmentWidget(
+                                      context,
+                                      e.value,
+                                      hasImagesOnly,
+                                      isUser,
+                                    ),
+                                  ),
+                                ))
+                            .toList(),
                       )
                     : hasVoiceOnly
                         ? ClipRRect(
@@ -1021,7 +1039,9 @@ class _CollapsibleMarkdownBody extends StatefulWidget {
 }
 
 class _CollapsibleMarkdownBodyState extends State<_CollapsibleMarkdownBody>
-    with SingleTickerProviderStateMixin {
+    with
+        SingleTickerProviderStateMixin,
+        AutomaticKeepAliveClientMixin<_CollapsibleMarkdownBody> {
   /// 默认**展开**。
   ///
   /// ⚠️ 曾经是 false —— 超过 1200 字的长回复一生成完就自动折成 340 高，
@@ -1171,8 +1191,24 @@ class _CollapsibleMarkdownBodyState extends State<_CollapsibleMarkdownBody>
       !widget.streaming &&
       widget.data.length > _CollapsibleMarkdownBody.threshold;
 
+  /// **只有「用户主动收起」这一种状态需要跨越回收继续存在。**
+  ///
+  /// ⚠️ 2026-11-25 真因：`_expanded` 原本只活在本 State 里，而 `ListView.builder`
+  ///    会把滚出缓存区的项**回收重建**。于是「点收起 → 高度骤减 → 列表重排 →
+  ///    这一项被回收 → 重建时 `_expanded` 回到默认的 true」，看起来就是
+  ///    「点了没收起」。用户给的判据精确印证了这一点：**最新那条消息不犯，
+  ///    只有列表中间的老消息才犯** —— 因为最后一项始终在缓存区里，不会被回收。
+  ///
+  /// 为什么条件是 `!_expanded` 而不是恒为 true：默认就是展开的，展开态丢了也无所谓
+  /// （重建后还是展开，视觉一致）；只有折叠态丢了才出 bug。所以只在折叠时保活，
+  /// 内存只花在「用户真的收起来的那些消息」上，不会把一个长会话的全部长回复都钉在
+  /// 内存里。
+  @override
+  bool get wantKeepAlive => !_expanded;
+
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     // 流式（或收尾吐字中）：**整段一个 Text**，内容由 ticker 匀速喂进来。
     // ⚠️ 不吃 Markdown：半截语法会闪，而且每帧整段重解析是 O(n²)。
     if (widget.streaming || _draining) {
@@ -1223,9 +1259,18 @@ class _CollapsibleMarkdownBodyState extends State<_CollapsibleMarkdownBody>
       children: [
         Stack(
           children: [
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: _CollapsibleMarkdownBody.collapsedHeight),
-              child: ClipRect(child: body),
+            SizedBox(
+              height: _CollapsibleMarkdownBody.collapsedHeight,
+              child: ClipRect(
+                // MarkdownBody 默认 shrinkWrap；maxHeight 只提供上限，不会固定裁切
+                // 视口。让正文按自然高度排版，再由这个 340px 视口统一裁掉下半段。
+                child: OverflowBox(
+                  alignment: Alignment.topLeft,
+                  minHeight: 0,
+                  maxHeight: double.infinity,
+                  child: body,
+                ),
+              ),
             ),
             Positioned(
               left: 0,
@@ -1260,7 +1305,20 @@ class _CollapsibleMarkdownBodyState extends State<_CollapsibleMarkdownBody>
           minimumSize: const Size(0, 30),
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         ),
-        onPressed: () => setState(() => _expanded = expand),
+        onPressed: () {
+          setState(() => _expanded = expand);
+          // ListView 可能因消息高度收缩而把滚动范围夹到新边界；切换后保持正文
+          // 起始处可见，展开时也从正文开头进入。无需改父级 ListView。
+          WidgetsBinding.instance.addPostFrameCallback((_) async {
+            if (!mounted) return;
+            await Scrollable.ensureVisible(
+              context,
+              alignment: 0,
+              alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+              duration: Duration.zero,
+            );
+          });
+        },
         icon: Icon(expand ? Icons.expand_more : Icons.expand_less, size: 16),
         label: Text(expand ? '展开全文' : '收起', style: const TextStyle(fontSize: 12.5)),
       ),
