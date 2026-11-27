@@ -18,6 +18,24 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
 
+    <!-- ===== 音乐播放 / 桌面歌词 / 悬浮窗 ===== -->
+    <!-- 后台播放：Android 14+ 起，前台服务必须声明与自己类型对应的这条权限，缺了会在启动播放服务时崩 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+    <!-- 读本地音乐文件（Android 13+ 的细分媒体权限） -->
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
+    <!-- 悬浮窗：迷你播放器和桌面歌词都靠它浮在别的 App 上面。
+         ⚠️ 特殊权限：加这一行不等于拿到，必须在运行时跳系统设置页由用户手动打开 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+
+    <!-- ===== 定位（让 DSH 能取设备位置）===== -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+    <!-- 后台定位：App 不在前台也能取位置时才需要。
+         ⚠️ 同样是特殊权限，Android 11+ 必须单独跳设置页选「始终允许」，不能和前台定位一起弹窗 -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
+    <!-- 用前台服务持续取位置时要声明这个类型（Android 14+） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION"/>
+
     <application
         android:label="LxAI"
         android:name="${applicationName}"

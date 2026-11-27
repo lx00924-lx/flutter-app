@@ -37,3 +37,17 @@ https://github.com/lx00924-lx/flutter-app
   2.0 第 6 条亦明确：本许可不授予任何商标权。
 * 其余第三方组件（Flutter / Dart pub 生态、Node npm 生态等）的版权与许可归
   各自作者所有，完整清单见 App 内「关于 → 开源许可」页。
+
+------------------------------------------------------------------------------
+第三方作品署名
+
+按各自许可条款要求，列出需要保留署名的第三方作品：
+
+* Geist 字体（npm 包 @fontsource-variable/geist，用于官网介绍页）
+  Copyright (c) Vercel Inc.
+  依 SIL Open Font License 1.1 授权，许可全文：https://scripts.sil.org/OFL
+
+* caniuse-lite 数据集（npm 包，构建期使用，不随 App 或安装包分发）
+  Copyright (c) caniuse-lite contributors
+  依 Creative Commons Attribution 4.0 International（CC BY 4.0）授权，
+  许可全文：https://creativecommons.org/licenses/by/4.0/
