@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../screens/conversation_image_grid_screen.dart';
+import '../utils/gallery_saver.dart';
 
 /// 聊天图片全屏查看器（#58：双指缩放 + 放大后拖动平移 + 双击带动画缩放）。
 ///
@@ -96,7 +97,13 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
     _currentIndex = widget.initialIndex;
     // 沉浸模式扩大看图区域；弹窗销毁时恢复系统栏，避免状态留给聊天页面。
     if (defaultTargetPlatform == TargetPlatform.android) {
-      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      // ⚠️ 用 manual + 空 overlays，**不要用 immersiveSticky**（2026-11-27 修，
+      // 用户实测「第一次返回只弹出状态栏，第二次才真返回」）：沉浸模式会让
+      // Android 把第一次返回当成"退出沉浸"，那一下被系统吃掉，页面还在。
+      SystemChrome.setEnabledSystemUIMode(
+        SystemUiMode.manual,
+        overlays: const <SystemUiOverlay>[],
+      );
     }
   }
 
@@ -133,11 +140,30 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
       index < widget.isLocalOriginalByPage.length &&
       widget.isLocalOriginalByPage[index];
 
+  /// 一次返回就关：**先恢复系统栏、再 pop**。
+  ///
+  /// 反着来会把"恢复系统栏"变成一次独立的返回动作 —— 用户实测就是第一次只弹出
+  /// 状态栏、第二次才关。这里用 pop() 而不是 maybePop()，免得再走一遍 PopScope
+  /// 的回调造成递归。
+  void _closeNow() {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
+    Navigator.of(context).pop();
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Dialog.fullscreen(
-      backgroundColor: Colors.black,
-      child: Stack(
+    return PopScope(
+      // 返回键自己处理，换一次按键就关掉（见 _closeNow）。
+      canPop: false,
+      onPopInvokedWithResult: (bool didPop, Object? result) {
+        if (didPop) return;
+        _closeNow();
+      },
+      child: Dialog.fullscreen(
+        backgroundColor: Colors.black,
+        child: Stack(
         fit: StackFit.expand,
         children: [
           // 每页各自持有变换控制器，切图时缩放和平移状态不会串到下一张。
@@ -152,6 +178,12 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
               itemBuilder: (context, index) => _ImageViewerPage(
                 key: ValueKey<int>(index),
                 imageProvider: widget.imageProviders[index],
+                // 长按保存当前这一张（2026-11-27）：保存动作挂在页面自己身上，
+                // 手势归属清楚，不会和单击关闭 / 双击缩放打架。
+                onLongPress: () => GallerySaver.saveAndReport(
+                  context,
+                  GallerySaveSource.fromProvider(widget.imageProviders[index]),
+                ),
                 onZoomChanged: (isZoomed) =>
                     _handlePageZoomChanged(index, isZoomed),
                 onScaleChanged: (scale) =>
@@ -182,6 +214,7 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
             ),
           ),
         ],
+        ),
       ),
     );
   }
@@ -260,7 +293,10 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
   Widget _buildConversationImagesButton() {
     return TextButton.icon(
       onPressed: () {
-        Navigator.of(context).push(
+        // ⚠️ 用 pushReplacement，不是 push（用户 2026-11-27 定的）。
+        // 原来是「聊天 → 查看器 → 网格」，从网格返回只会退回查看器，要再按一次
+        // 才回聊天。替换掉查看器这一层后栈里只剩「聊天 → 网格」，返回直接回聊天。
+        Navigator.of(context).pushReplacement(
           MaterialPageRoute<void>(
             fullscreenDialog: true,
             builder: (_) => const ConversationImageGridScreen(),
@@ -284,11 +320,13 @@ class _ImageViewerPage extends StatefulWidget {
   const _ImageViewerPage({
     super.key,
     required this.imageProvider,
+    required this.onLongPress,
     required this.onZoomChanged,
     required this.onScaleChanged,
   });
 
   final ImageProvider imageProvider;
+  final VoidCallback onLongPress;
   final ValueChanged<bool> onZoomChanged;
   final ValueChanged<double> onScaleChanged;
 
@@ -411,10 +449,19 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
       return;
     }
 
-    final double maxTx = _viewport.width * (scale - 1) / 2;
-    final double maxTy = _viewport.height * (scale - 1) / 2;
-    final double clampedX = t.x.clamp(-maxTx, maxTx).toDouble();
-    final double clampedY = t.y.clamp(-maxTy, maxTy).toDouble();
+    // ⚠️ 平移量的中心点是 **-W(s-1)/2，不是 0**（2026-11-27 修，用户实测
+    // 「拖出黑边松手不回弹」）。InteractiveViewer 缩 s 倍后 child 宽变成 W*s，
+    // 不露背景要求 t.x ∈ [-W(s-1), 0]，居中恰好落在区间中点 -W(s-1)/2。
+    // 之前按 [-half, +half] 夹，整个区间偏了半个行程 —— 往右拖出的黑边正好
+    // 落进「代码以为合法」的那段，于是松手什么都不做，黑边留着。
+    final double halfW = _viewport.width * (scale - 1) / 2;
+    final double halfH = _viewport.height * (scale - 1) / 2;
+    final double centerX = -halfW;
+    final double centerY = -halfH;
+    final double clampedX =
+        ((t.x - centerX).clamp(-halfW, halfW) as num).toDouble() + centerX;
+    final double clampedY =
+        ((t.y - centerY).clamp(-halfH, halfH) as num).toDouble() + centerY;
 
     // 已经在合法范围内，不动（避免每次松手都触发一次动画）
     if ((clampedX - t.x).abs() < 0.5 && (clampedY - t.y).abs() < 0.5) return;
@@ -439,6 +486,9 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: _handleTap,
+          // 长按存图。它和 onTap / onDoubleTap 是不同手势，长按不会先触发一次
+          // "点一下关闭" —— GestureDetector 的点击识别要等手指抬起才成立。
+          onLongPress: widget.onLongPress,
           onDoubleTapDown: _handleDoubleTapDown,
           onDoubleTap: _handleDoubleTap,
           child: InteractiveViewer(

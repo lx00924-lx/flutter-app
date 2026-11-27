@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 
 import '../providers/chat_provider.dart';
 import '../utils/image_picker_helper.dart';
+import '../utils/gallery_saver.dart';
 import '../widgets/image_viewer_dialog.dart';
 
 /// 当前会话的本地图片缩略图；不读取服务端，也不解码整批原图。
@@ -81,6 +82,11 @@ class _ConversationImageGridScreenState
             thumbnailProvider: thumbnailProvider,
             viewerProvider: viewerProvider,
             isLocalOriginal: hasLocalOriginal,
+            // 长按保存用：有原图给路径、没有就给手里这份缩略图字节。
+            saveSource: GallerySaveSource(
+              localPath: hasLocalOriginal ? localPath : null,
+              bytes: hasLocalOriginal ? null : thumbnailBytes,
+            ),
           ),
         );
       }
@@ -160,11 +166,16 @@ class _ConversationImageGridScreenState
 
   @override
   Widget build(BuildContext context) {
+    // 背景跟主题走（用户 2026-11-27 定）：亮色模式白、暗色模式黑。
+    // 之前两处都写死 Colors.black，白天打开像掉进另一个 App。
+    final bool isDark = Theme.of(context).brightness == Brightness.dark;
+    final Color bg = isDark ? Colors.black : Colors.white;
+    final Color fg = isDark ? Colors.white : Colors.black87;
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: bg,
       appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
+        backgroundColor: bg,
+        foregroundColor: fg,
         title: const Text('图片'),
         actions: [
           Padding(
@@ -172,7 +183,10 @@ class _ConversationImageGridScreenState
             child: Center(
               child: Text(
                 '${_images.length} 张',
-                style: const TextStyle(color: Colors.white70, fontSize: 14),
+                style: TextStyle(
+                  color: isDark ? Colors.white70 : Colors.black54,
+                  fontSize: 14,
+                ),
               ),
             ),
           ),
@@ -210,6 +224,12 @@ class _ConversationImageGridScreenState
                 final indexedImage = cell.image!;
                 return GestureDetector(
                   onTap: () => _openImage(indexedImage.index),
+                  // 长按保存到相册（2026-11-27）：网格里一次能看到一整屏，
+                  // 这里长按比先点开大图再长按快得多。
+                  onLongPress: () => GallerySaver.saveAndReport(
+                    context,
+                    indexedImage.image.saveSource,
+                  ),
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(2),
                     child: Image(
@@ -241,12 +261,16 @@ class _ConversationImage {
     required this.thumbnailProvider,
     required this.viewerProvider,
     required this.isLocalOriginal,
+    required this.saveSource,
   });
 
   final DateTime createdAt;
   final ImageProvider thumbnailProvider;
   final ImageProvider viewerProvider;
   final bool isLocalOriginal;
+
+  /// 长按保存用的原料（原图路径或缩略图字节）。
+  final GallerySaveSource saveSource;
 }
 
 class _IndexedConversationImage {

@@ -3,11 +3,14 @@ package com.lx.app
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
@@ -23,6 +26,7 @@ class MainActivity: FlutterActivity() {
     private val NOTIFICATION_CHANNEL_ID = "lx_app_update_channel"
     private val NOTIFICATION_ID = 2026
     private val NOTIFICATION_PERMISSION_REQUEST_CODE = 1002
+    private val STORAGE_PERMISSION_REQUEST_CODE = 1003
 
     /**
      * 提供【缓存复用的】FlutterEngine：
@@ -155,9 +159,154 @@ class MainActivity: FlutterActivity() {
                         result.error("OPEN_FAILED", e.localizedMessage, null)
                     }
                 }
+                "saveImageToGallery" -> {
+                    // 长按图片「保存到相册」（2026-11-27）。
+                    // 优先用 path（本地原图，画质无损）；没有原图时用 bytes
+                    // （App 里那份缩略图 base64 解出来的字节）—— 有总比没有好，
+                    // 但一定要如实告诉调用方存的是哪一种。
+                    val path = call.argument<String>("path")
+                    val bytes = call.argument<ByteArray>("bytes")
+                    val fileName = call.argument<String>("fileName")
+                    // Android 9 及以下写公共目录要存储权限。申请必须发生在 UI 线程
+                    // （ActivityCompat.requestPermissions 不能从工作线程调），
+                    // 所以先在这里挡一道，缺权限就直接如实返回、不起后台线程。
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                        checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                            STORAGE_PERMISSION_REQUEST_CODE
+                        )
+                        result.error(
+                            "NEED_PERMISSION",
+                            "需要存储权限：已弹出授权请求，允许后再长按保存一次",
+                            null
+                        )
+                    } else {
+                        Thread {
+                            try {
+                                val saved = saveImageToGallery(path, bytes, fileName)
+                                runOnUiThread { result.success(saved) }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error("SAVE_FAILED", e.localizedMessage ?: "保存失败", null)
+                                }
+                            }
+                        }.start()
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
+    }
+
+    /**
+     * 把一张图片写进系统相册（Pictures/LxAI/），返回相册里看到的文件名。
+     *
+     * 为什么不落一个临时文件再让相册去扫：Android 10 起有 [MediaStore] 的
+     * IS_PENDING 机制，能保证"写一半就被相册看到"的坏图不会出现在相册里，
+     * 而且不需要任何存储权限。所以优先走这条路。
+     *
+     * 传进来的东西有两种：
+     * - [path]：本机原图（`cache/images/gallery_*.jpg`）—— 直接搬字节，画质无损；
+     * - [bytes]：没有原图时 App 手里那份缩略图字节。
+     * 两者都没有才报错，绝不静默返回成功。
+     */
+    private fun saveImageToGallery(path: String?, bytes: ByteArray?, fileName: String?): String {
+        val data: ByteArray
+        if (!path.isNullOrEmpty()) {
+            val file = File(path)
+            if (!file.exists()) {
+                throw IllegalStateException("原图文件已经不在了，可能被系统清理过")
+            }
+            data = file.readBytes()
+        } else if (bytes != null && bytes.isNotEmpty()) {
+            data = bytes
+        } else {
+            throw IllegalArgumentException("没有可保存的图片数据")
+        }
+
+        // 相册靠扩展名和 MIME 决定能不能显示，所以要按真实文件头判断，
+        // 不能一律当 jpg —— 用户存的图里 PNG 占相当一部分。
+        val (ext, mime) = guessImageType(data)
+        val baseName = if (fileName.isNullOrEmpty()) {
+            "LxAI_${System.currentTimeMillis()}"
+        } else {
+            fileName
+        }
+        val displayName = if (baseName.endsWith(".$ext")) baseName else "$baseName.$ext"
+
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Images.Media.MIME_TYPE, mime)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(
+                    MediaStore.Images.Media.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_PICTURES}/LxAI"
+                )
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+
+        val resolver = contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("相册拒绝了写入（可能是空间不足）")
+
+        try {
+            val out = resolver.openOutputStream(uri)
+                ?: throw IllegalStateException("打不开相册里的目标文件")
+            out.use { stream ->
+                stream.write(data)
+                stream.flush()
+            }
+        } catch (e: Exception) {
+            // 写失败就把半成品从相册里撤掉，不留一个 0 字节的坏图。
+            try {
+                resolver.delete(uri, null, null)
+            } catch (ignored: Exception) {
+            }
+            throw e
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val done = ContentValues().apply {
+                put(MediaStore.Images.Media.IS_PENDING, 0)
+            }
+            resolver.update(uri, done, null, null)
+        }
+
+        return displayName
+    }
+
+    /** 按文件头猜图片类型，返回 (扩展名, MIME)。认不出就当 jpg —— 相册多半也能显示。 */
+    private fun guessImageType(data: ByteArray): Pair<String, String> {
+        if (data.size >= 3 &&
+            data[0] == 0xFF.toByte() &&
+            data[1] == 0xD8.toByte() &&
+            data[2] == 0xFF.toByte()
+        ) {
+            return "jpg" to "image/jpeg"
+        }
+        if (data.size >= 8 &&
+            data[0] == 0x89.toByte() &&
+            data[1] == 0x50.toByte() &&
+            data[2] == 0x4E.toByte() &&
+            data[3] == 0x47.toByte()
+        ) {
+            return "png" to "image/png"
+        }
+        if (data.size >= 12 &&
+            data[0] == 'R'.code.toByte() &&
+            data[8] == 'W'.code.toByte() &&
+            data[9] == 'E'.code.toByte() &&
+            data[10] == 'B'.code.toByte() &&
+            data[11] == 'P'.code.toByte()
+        ) {
+            return "webp" to "image/webp"
+        }
+        return "jpg" to "image/jpeg"
     }
 
     private fun isNotificationPermissionGranted(): Boolean {

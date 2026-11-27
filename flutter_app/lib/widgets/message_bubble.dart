@@ -19,6 +19,7 @@ import 'reasoning_view.dart';
 import 'text_selection_modal.dart';
 import 'voice_message_bubble.dart';
 import '../utils/app_colors.dart';
+import '../utils/gallery_saver.dart';
 
 class MessageBubble extends StatelessWidget {
   /// 语音气泡的 GlobalKey 表，按「消息id#第几条」索引。
@@ -410,6 +411,20 @@ class MessageBubble extends StatelessWidget {
     }
 
     return GestureDetector(
+      // 长按保存到相册（2026-11-27 用户要的，气泡/网格/查看器三处都要）。
+      // 原料优先本机原图；原图被清理过就退回内嵌缩略图字节 —— 存下去的是哪一种
+      // 会如实说出来，不拿"已保存"糊过去。
+      onLongPress: () {
+        final saveBytes =
+            isLocalFilePresent ? null : _getAttachmentBytes(att);
+        GallerySaver.saveAndReport(
+          context,
+          GallerySaveSource(
+            localPath: isLocalFilePresent ? localPath : null,
+            bytes: saveBytes,
+          ),
+        );
+      },
       onTap: () {
         // 连发图片要按附件顺序浏览，来源角标也要随当前页变化，所以同时收集图片和原图状态。
         final imageProviders = <ImageProvider>[];
@@ -470,8 +485,12 @@ class MessageBubble extends StatelessWidget {
               ),
             ),
           ),
-          // 状态标签
-          Positioned(
+          // 状态标签：**只在手里真有原图时**显示（2026-11-27 改）。
+          // 之前一律显示，收到的图本地本来就没有原图文件，于是每张都挂一个
+          // 「缩略图」——用户反馈"图片怎么都变缩略图了"，其实是满屏噪声。
+          // 「原图」这三个字有价值（说明本机有高清副本），「缩略图」不值得到处贴。
+          if (isLocalFilePresent)
+            Positioned(
             bottom: 6,
             right: 6,
             child: Container(
