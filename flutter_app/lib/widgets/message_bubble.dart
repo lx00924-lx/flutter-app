@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -12,6 +13,7 @@ import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
 import '../services/tts_service.dart';
 import '../utils/image_picker_helper.dart';
+import '../utils/image_size_probe.dart';
 import 'app_avatar.dart';
 import 'image_viewer_dialog.dart';
 import '../screens/agent_execution_detail_screen.dart';
@@ -400,6 +402,23 @@ class MessageBubble extends StatelessWidget {
     }
   }
 
+  /// 把「原始像素宽高」换算成气泡里实际要占的尺寸。
+  ///
+  /// 规则必须和 `ConstrainedBox(maxWidth: 240, maxHeight: 220)` + `BoxFit.contain`
+  /// 在宽松约束下的表现**完全一致**，否则占位框和真帧尺寸对不上，等于白占：
+  /// 按比例缩到框内、小图保持原始尺寸不放大。
+  static Size? _reserveSize(Size? intrinsic) {
+    if (intrinsic == null) return null;
+    final w = intrinsic.width;
+    final h = intrinsic.height;
+    if (w <= 0 || h <= 0) return null;
+    const maxW = 240.0;
+    const maxH = 220.0;
+    final scale = math.min(1.0, math.min(maxW / w, maxH / h));
+    // 至少 1 像素：极端长条（如 4000x20）缩完会不到 1 像素，交给框架量会得到 0
+    return Size(math.max(1.0, w * scale), math.max(1.0, h * scale));
+  }
+
   /// 渲染单张图片附件（优先加载本地原图，原图被清理或不存在时优雅回显缩略图并标注状态）
   Widget _buildImageAttachmentWidget(BuildContext context, String att, bool hasImagesOnly, bool isUser) {
     final localPath = ImagePickerHelper.extractLocalPathFromAttachment(att);
@@ -408,6 +427,55 @@ class MessageBubble extends StatelessWidget {
 
     if (imgProvider == null) {
       return const SizedBox.shrink();
+    }
+
+    // ⚠️ **先把位置占好，再等帧**（2026-11-27 修「翻历史时图片像刚发出来一样弹一下」）。
+    //
+    // 根因：`Image` 解码是异步的。帧没到之前 `RenderImage` 量出来是 0 高，帧一到
+    // 高度才变成按比例算出来的值 —— 在懒加载列表里，这一下高度突变同时造成两件事：
+    //   ① 往上翻时每张图都「先空一块、再弹出来」，观感像刚发出去；
+    //   ② `maxScrollExtent` 跟着变，首屏那套「跳到底→量差距→再跳」跑完 6 次之后
+    //      图片还在陆续撑开，最后就停在离底部差一点的位置（用户说的「没正常拉到底」）。
+    // 现在先只读文件头拿原始像素宽高（不解码、不占内存，见 `ImageSizeProbe`），
+    // 按同一套「最大 240×220、小图不放大」的规则算出最终尺寸，**帧到达之前就占位**。
+    // 探测不出来（格式认不得 / 头被截断）就退回旧行为：宁可偶发跳一次，也不要为了
+    // 「一定拿到尺寸」去解码整张图。
+    final intrinsic = localPath != null && localPath.isNotEmpty
+        ? ImageSizeProbe.fromFile(localPath)
+        : ImageSizeProbe.fromBytes(att, _getAttachmentBytes(att));
+    final reservedSize = _reserveSize(intrinsic);
+
+    Widget image = Image(
+      image: imgProvider,
+      fit: BoxFit.contain,
+      gaplessPlayback: true,
+      // 尺寸已知时框已经占好，这里只补一层淡入 —— 图从无到有不该是硬切。
+      // ⚠️ 别在 `frame != null` 时提前 return child：那一帧正好是「图刚出现」，
+      //    直接给最终态等于没有淡入。必须让它一直是 AnimatedOpacity，
+      //    由 opacity 从 0 走到 1 才有过渡。
+      //    同步命中缓存（wasSynchronouslyLoaded）例外：那种情况本来就该立刻可见。
+      frameBuilder: (ctx, child, frame, wasSynchronouslyLoaded) {
+        if (wasSynchronouslyLoaded) return child;
+        return AnimatedOpacity(
+          opacity: frame == null ? 0 : 1,
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOut,
+          child: child,
+        );
+      },
+      errorBuilder: (ctx, err, stack) => Container(
+        height: 120,
+        alignment: Alignment.center,
+        child: Icon(Icons.broken_image_outlined, color: AppColors.faint(context), size: 36),
+      ),
+    );
+
+    if (reservedSize != null) {
+      image = SizedBox(
+        width: reservedSize.width,
+        height: reservedSize.height,
+        child: image,
+      );
     }
 
     return GestureDetector(
@@ -470,19 +538,11 @@ class MessageBubble extends StatelessWidget {
             // 最大 240 x 220，比这更小的图保持原始尺寸、不放大。
             // 不再用 `width: double.infinity` + `BoxFit.cover` —— 那会把横图裁成一条长条；
             // 也不给容器底色 —— 留白处会露出气泡色、看着像一圈蓝边。
-            // RenderImage 在宽松约束下会自动保持宽高比并裁到上限内，所以这里不需要预先算尺寸。
+            // ⚠️ 2026-11-27 起尺寸不再「等 RenderImage 量出来」：上面 `_reserveSize`
+            //    已经按同一套规则算好并写进 SizedBox，这里只是给同一组上限兜底。
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 240, maxHeight: 220),
-              child: Image(
-                image: imgProvider,
-                fit: BoxFit.contain,
-                gaplessPlayback: true,
-                errorBuilder: (ctx, err, stack) => Container(
-                  height: 120,
-                  alignment: Alignment.center,
-                  child: Icon(Icons.broken_image_outlined, color: AppColors.faint(context), size: 36),
-                ),
-              ),
+              child: image,
             ),
           ),
           // 状态标签：**只在手里真有原图时**显示（2026-11-27 改）。

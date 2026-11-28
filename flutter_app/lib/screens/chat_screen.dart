@@ -338,16 +338,31 @@ class _ChatScreenState extends State<ChatScreen> {
     // （用户 2026-11-16 实测：「不是最低，但差的很少」，正是这个）。
     // 所以每次跳完等一帧再量差距，还差就再跳，最多 6 次；
     // **一旦用户动手（触摸 / 上翻）立刻停手**，绝不跟用户抢位置。
+    //
+    // ⚠️ 2026-11-27 补两条（用户反馈「对话没有正常拉到底」）：
+    //   ① 这里**只认 `_isUserInteracting`（真的手指在屏上）**，不再看 `_userScrolledUp`。
+    //      原因是校正过程本身是程序化跳转，跳完到下一次量差距之间只要 extent 又长了一点，
+    //      距离就会 > 30px，被 ScrollUpdateNotification 判成「用户上翻」——
+    //      于是校正自己把自己掐死，停在差一截的地方。而图片那边现在会提前占位
+    //      （见 `MessageBubble._reserveSize`），撑开幅度的不确定性已经小很多。
+    //   ② 收尾时把 `_userScrolledUp` 复位：这一轮结束的位置就是底部，
+    //      不该留一个「用户在翻历史」的假状态挡住后续的自动吸底。
     if (!_didInitialScroll && chat.messages.isNotEmpty) {
       _didInitialScroll = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         void settle(int attempt) {
-          if (!mounted || attempt > 6) return;
-          if (_isUserInteracting || _userScrolledUp) return;
+          if (!mounted || attempt > 6) {
+            // 收尾：确实已经在底部了，把假的上翻状态清掉
+            if (mounted && _userScrolledUp) {
+              setState(() => _userScrolledUp = false);
+            }
+            return;
+          }
+          if (_isUserInteracting) return;
           _scrollToBottom(animate: false, force: true);
           Future.delayed(const Duration(milliseconds: 140), () {
             if (!mounted || !_scrollController.hasClients) return;
-            if (_isUserInteracting || _userScrolledUp) return;
+            if (_isUserInteracting) return;
             final dist = _scrollController.position.maxScrollExtent -
                 _scrollController.offset;
             if (dist > 4) settle(attempt + 1);
