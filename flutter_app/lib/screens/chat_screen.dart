@@ -6,6 +6,8 @@ import '../models/chat_session.dart';
 import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
 import '../services/tts_service.dart';
+import '../widgets/music_mini_player.dart';
+import 'music_screen.dart';
 import '../widgets/chat_input_bar.dart';
 import '../widgets/message_bubble.dart';
 import 'log_console_screen.dart';
@@ -552,6 +554,20 @@ class _ChatScreenState extends State<ChatScreen> {
                 },
               ),
               ListTile(
+                leading: const Icon(Icons.library_music_outlined, size: 20),
+                title: const Text('音乐播放器', style: TextStyle(fontSize: 13)),
+                trailing: const Icon(Icons.chevron_right, size: 18),
+                onTap: () async {
+                  FocusManager.instance.primaryFocus?.unfocus();
+                  Navigator.pop(context);
+                  await Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const MusicScreen()),
+                  );
+                  FocusManager.instance.primaryFocus?.unfocus();
+                },
+              ),
+              ListTile(
                 leading: const Icon(Icons.settings_outlined, size: 20),
                 title: const Text('系统设置', style: TextStyle(fontSize: 13)),
                 trailing: const Icon(Icons.chevron_right, size: 18),
@@ -764,6 +780,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           ),
                         ),
                 ),
+                const MusicMiniPlayer(),
                 ChatInputBar(
                   // ⚠️ 必须包 try/catch：`sendMessage` 会在"语音没转成文字"时抛 StateError
                   //    主动中止发送（那样才拦得住空 prompt 打到宿主）。这里负责把它翻成

@@ -8,6 +8,7 @@ import 'dart:async';
 import 'dart:io' show Platform;
 import 'providers/chat_provider.dart';
 import 'providers/settings_provider.dart';
+import 'providers/music_player_provider.dart';
 import 'screens/log_console_screen.dart';
 import 'screens/splash_screen.dart';
 import 'services/notification_service.dart';
@@ -91,6 +92,9 @@ void main() async {
     MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => SettingsProvider()),
+        ChangeNotifierProvider(
+          create: (_) => MusicPlayerProvider()..init(),
+        ),
         ChangeNotifierProxyProvider<SettingsProvider, ChatProvider>(
           create: (ctx) => ChatProvider(ctx.read<SettingsProvider>()),
           update: (ctx, settings, previous) =>
