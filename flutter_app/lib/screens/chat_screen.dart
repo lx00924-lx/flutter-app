@@ -44,6 +44,15 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _userScrolledUp = false;
   bool _isUserInteracting = false;
 
+  /// 「贴底校正」这一轮的世代号。
+  ///
+  /// 每开一轮 `settle()` 就 +1；正在跑的那一轮发现世代号变了就**自己退出**。
+  /// 为什么需要：以前校正循环只有「首屏」会跑一次（`_didInitialScroll` 是个一次性闸）。
+  /// 换会话时只 `jumpTo(maxScrollExtent)` 一次，而那一刻列表还是懒加载的估算高度、
+  /// 图片也还在占位 —— 跳完实际又长高了，于是**有时到底、有时差一点**，
+  /// 这正是用户说的「切换会话有时候不在最底部」。
+  int _settleGeneration = 0;
+
   /// 打开「选择模型」底部面板 / 会话抽屉之前，输入焦点在哪个节点上（null = 当时键盘没开）。
   ///
   /// 为什么需要：这两个入口都会让 Flutter 把焦点挪走（抽屉抢焦点、bottom sheet 是新 route），
@@ -174,6 +183,46 @@ class _ChatScreenState extends State<ChatScreen> {
 
   bool _isSameDay(DateTime a, DateTime b) =>
       a.year == b.year && a.month == b.month && a.day == b.day;
+
+  /// 开一轮「跳到底 → 量差距 → 还差就再跳」，最多 8 次，间隔 140ms。
+  ///
+  /// 首屏和**换会话**都走它。以前只有首屏跑（`_didInitialScroll` 一次性闸），
+  /// 换会话只跳一次 —— 那一下列表还是估算高度，图片也还在占位，所以
+  /// 「有时候到底、有时候不在最底部」。现在换会话也校正。
+  ///
+  /// 三条约束：
+  /// 1. **手指在屏上（`_isUserInteracting`）就停手**，绝不跟用户抢位置；
+  /// 2. 每轮带一个世代号，新一轮开跑时旧的那轮自己退出 —— 否则连续换两次会话，
+  ///    两条循环会同时往不同方向跳，最后停在哪取决于谁后跑；
+  /// 3. 收尾时清掉 `_userScrolledUp` 那个假状态（程序化跳转会被误判成用户上翻）。
+  void _startSettleLoop() {
+    final int generation = ++_settleGeneration;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      void settle(int attempt) {
+        // 被更新的一轮顶掉了 / 页面没了 → 静默退出
+        if (!mounted || generation != _settleGeneration) return;
+        if (attempt > 8) {
+          // 收尾：确实已经在底部了，把假的上翻状态清掉
+          if (_userScrolledUp) {
+            setState(() => _userScrolledUp = false);
+          }
+          return;
+        }
+        if (_isUserInteracting) return;
+        _scrollToBottom(animate: false, force: true);
+        Future.delayed(const Duration(milliseconds: 140), () {
+          if (!mounted || !_scrollController.hasClients) return;
+          if (generation != _settleGeneration) return;
+          if (_isUserInteracting) return;
+          final dist =
+              _scrollController.position.maxScrollExtent - _scrollController.offset;
+          if (dist > 4) settle(attempt + 1);
+        });
+      }
+
+      settle(0);
+    });
+  }
 
   void _showRenameSessionDialog(BuildContext context, ChatSession session) {    final controller = TextEditingController(text: session.title);
     showDialog(
@@ -320,8 +369,12 @@ class _ChatScreenState extends State<ChatScreen> {
       _userScrolledUp = false;
       _isUserInteracting = false;
       if (isSessionSwitched) {
-        // 换会话 → 直接看最新的
+        // 换会话 → 直接看最新的。
+        // ⚠️ 不能只跳一次：换会话那一刻列表是懒加载的估算高度、图片还在占位，
+        //    跳完实际又长高，于是有时到底、有时差一点（用户实测「切换会话有时候不在最底部」）。
+        //    所以换会话也要走一遍「跳→量→再跳」的校正循环（`_startSettleLoop`）。
         _scrollToBottom(animate: false, force: true);
+        _startSettleLoop();
       } else if (chat.isGenerating) {
         // 本机刚发了消息 → 把用户那条钉到顶部，回答往下长
         _scrollToLastUserMessage();
@@ -336,11 +389,9 @@ class _ChatScreenState extends State<ChatScreen> {
     // 为什么不能只跳一次：列表懒加载，`maxScrollExtent` 一开始是估算值（偏小），
     // 数据排完、图片量出高度之后实际更高 —— 跳一次就停在了「差一点点」的位置
     // （用户 2026-11-16 实测：「不是最低，但差的很少」，正是这个）。
-    // 所以每次跳完等一帧再量差距，还差就再跳，最多 6 次；
-    // **一旦用户动手（触摸 / 上翻）立刻停手**，绝不跟用户抢位置。
     //
     // ⚠️ 2026-11-27 补两条（用户反馈「对话没有正常拉到底」）：
-    //   ① 这里**只认 `_isUserInteracting`（真的手指在屏上）**，不再看 `_userScrolledUp`。
+    //   ① 校正里**只认 `_isUserInteracting`（真的手指在屏上）**，不再看 `_userScrolledUp`。
     //      原因是校正过程本身是程序化跳转，跳完到下一次量差距之间只要 extent 又长了一点，
     //      距离就会 > 30px，被 ScrollUpdateNotification 判成「用户上翻」——
     //      于是校正自己把自己掐死，停在差一截的地方。而图片那边现在会提前占位
@@ -349,28 +400,7 @@ class _ChatScreenState extends State<ChatScreen> {
     //      不该留一个「用户在翻历史」的假状态挡住后续的自动吸底。
     if (!_didInitialScroll && chat.messages.isNotEmpty) {
       _didInitialScroll = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        void settle(int attempt) {
-          if (!mounted || attempt > 6) {
-            // 收尾：确实已经在底部了，把假的上翻状态清掉
-            if (mounted && _userScrolledUp) {
-              setState(() => _userScrolledUp = false);
-            }
-            return;
-          }
-          if (_isUserInteracting) return;
-          _scrollToBottom(animate: false, force: true);
-          Future.delayed(const Duration(milliseconds: 140), () {
-            if (!mounted || !_scrollController.hasClients) return;
-            if (_isUserInteracting) return;
-            final dist = _scrollController.position.maxScrollExtent -
-                _scrollController.offset;
-            if (dist > 4) settle(attempt + 1);
-          });
-        }
-
-        settle(0);
-      });
+      _startSettleLoop();
     }
 
     final displayName = settings.aiName.isNotEmpty

@@ -479,13 +479,13 @@ class MessageBubble extends StatelessWidget {
     }
 
     return GestureDetector(
-      // 长按保存到相册（2026-11-27 用户要的，气泡/网格/查看器三处都要）。
-      // 原料优先本机原图；原图被清理过就退回内嵌缩略图字节 —— 存下去的是哪一种
-      // 会如实说出来，不拿"已保存"糊过去。
+      // 长按弹出图片操作菜单（2026-11-28 用户改的：长按不再直接存相册）。
+      // 长按很容易误触，直接写相册等于把一次手滑变成一次副作用 —— 现在只弹菜单，
+      // 真正落盘要再点一下「保存到相册」。
       onLongPress: () {
         final saveBytes =
             isLocalFilePresent ? null : _getAttachmentBytes(att);
-        GallerySaver.saveAndReport(
+        GallerySaver.showActions(
           context,
           GallerySaveSource(
             localPath: isLocalFilePresent ? localPath : null,

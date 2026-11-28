@@ -148,4 +148,75 @@ class GallerySaver {
       SnackBar(content: Text(text), duration: const Duration(seconds: 3)),
     );
   }
+
+  /// 长按图片时弹出的操作菜单（2026-11-28 用户要的）。
+  ///
+  /// ⚠️ 以前是**长按直接存**。用户反馈「现在直接长按小图也要弹出选项而不是直接保存」——
+  /// 长按是个容易误触的手势，直接写相册等于把「手滑」变成一次副作用。
+  /// 现在长按只弹菜单，真正落盘要再点一下。
+  ///
+  /// 三个入口（气泡 / 网格 / 查看器）共用这一个菜单，选项文案一致。
+  /// 目前只有「保存到相册」一项 —— 故意做成列表而不是直接执行，
+  /// 以后要加「复制图片」「分享」这类动作时，加一行就行，不用改三个调用点。
+  static Future<void> showActions(
+    BuildContext context,
+    GallerySaveSource? source,
+  ) async {
+    if (source == null) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(content: Text('这张图没有可保存的数据'), duration: Duration(seconds: 2)),
+      );
+      return;
+    }
+
+    final bool isDark = Theme.of(context).brightness == Brightness.dark;
+    final bool hasOriginal = source.hasLocalPath;
+
+    final selected = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: isDark ? const Color(0xFF1E293B) : Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            // 画质提示：原图还在就说原图，只剩缩略图就当场说清楚 ——
+            // 别让用户点完才发现存下来是糊的。
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 6),
+              child: Row(
+                children: [
+                  Icon(
+                    hasOriginal ? Icons.hd_outlined : Icons.photo_outlined,
+                    size: 16,
+                    color: isDark ? Colors.white54 : Colors.black45,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    hasOriginal ? '这张图存的是本机原图' : '原图已被清理，只能存缩略图',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: isDark ? Colors.white54 : Colors.black45,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.download_rounded, color: Color(0xFF0284C7)),
+              title: const Text('保存到相册'),
+              onTap: () => Navigator.pop(ctx, 'save'),
+            ),
+            const SizedBox(height: 4),
+          ],
+        ),
+      ),
+    );
+
+    if (selected != 'save') return;
+    if (!context.mounted) return;
+    await saveAndReport(context, source);
+  }
 }

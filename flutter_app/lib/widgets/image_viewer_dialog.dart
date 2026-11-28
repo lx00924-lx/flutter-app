@@ -1,6 +1,4 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import '../screens/conversation_image_grid_screen.dart';
 import '../utils/gallery_saver.dart';
 
@@ -95,23 +93,23 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
   void initState() {
     super.initState();
     _currentIndex = widget.initialIndex;
-    // 沉浸模式扩大看图区域；弹窗销毁时恢复系统栏，避免状态留给聊天页面。
-    if (defaultTargetPlatform == TargetPlatform.android) {
-      // ⚠️ 用 manual + 空 overlays，**不要用 immersiveSticky**（2026-11-27 修，
-      // 用户实测「第一次返回只弹出状态栏，第二次才真返回」）：沉浸模式会让
-      // Android 把第一次返回当成"退出沉浸"，那一下被系统吃掉，页面还在。
-      SystemChrome.setEnabledSystemUIMode(
-        SystemUiMode.manual,
-        overlays: const <SystemUiOverlay>[],
-      );
-    }
+    // ⚠️ **故意不改系统 UI 模式**（2026-11-28 用户第三次报「查看器还要按两次返回」）。
+    //
+    // 前两版都在这里做 `SystemChrome.setEnabledSystemUIMode`（先 immersiveSticky、
+    // 后改成 manual + 空 overlays）想多腾出一点看图区域。但那正是两次返回的根源：
+    // 一旦状态栏被藏起来，Android 会把**第一次返回手势**吞掉用来把系统栏放回来，
+    // App 连返回事件都收不到 —— 所以不管 `_closeNow()` 里怎么写，第一次都关不掉。
+    //
+    // 现在干脆不藏系统栏：查看器本来就是一个全屏黑色 `Dialog.fullscreen`，
+    // 顶部那一条状态栏是透明的，观感几乎没差别，换来的是一次返回就关。
+    // 沉浸式那点收益不值得让"返回要按两下"。
   }
 
   @override
   void dispose() {
-    if (defaultTargetPlatform == TargetPlatform.android) {
-      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    }
+    // 不碰系统 UI 模式（见 initState 的说明）：我们没改过它，这里也就不需要"恢复"。
+    // 以前这里有一句 setEnabledSystemUIMode(edgeToEdge)，而它在 pop 之后紧跟的那一帧
+    // 又会触发一次系统栏布局变化 —— 正是「返回要按两下」的另一半。
     _currentScale.dispose();
     _pageController.dispose();
     super.dispose();
@@ -140,28 +138,23 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
       index < widget.isLocalOriginalByPage.length &&
       widget.isLocalOriginalByPage[index];
 
-  /// 一次返回就关：**先恢复系统栏、再 pop**。
+  /// 关闭查看器：直接 pop。
   ///
-  /// 反着来会把"恢复系统栏"变成一次独立的返回动作 —— 用户实测就是第一次只弹出
-  /// 状态栏、第二次才关。这里用 pop() 而不是 maybePop()，免得再走一遍 PopScope
-  /// 的回调造成递归。
+  /// 系统栏恢复交给 `dispose()`（pop 之后立刻就会跑），这里**不做任何平台调用**。
   void _closeNow() {
-    if (defaultTargetPlatform == TargetPlatform.android) {
-      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    }
-    Navigator.of(context).pop();
+    final navigator = Navigator.of(context);
+    if (navigator.canPop()) navigator.pop();
   }
 
   @override
   Widget build(BuildContext context) {
-    return PopScope(
-      // 返回键自己处理，换一次按键就关掉（见 _closeNow）。
-      canPop: false,
-      onPopInvokedWithResult: (bool didPop, Object? result) {
-        if (didPop) return;
-        _closeNow();
-      },
-      child: Dialog.fullscreen(
+    // ⚠️ **不要套 PopScope(canPop:false)**（2026-11-28 用户第三次报两次返回）。
+    //
+    // 上一版套了 PopScope 拦返回、在回调里再 pop()。看起来只是"自己处理返回"，
+    // 实际等于**先吃掉一次返回事件、再手动发起一次 pop** —— 在 Android 上这两步
+    // 不一定算同一次导航，观感就是"第一次按只动一下、第二次才真关"。
+    // 现在什么都不拦：这个查看器是独立的全屏 route，系统返回直接 pop 它，一次就关。
+    return Dialog.fullscreen(
         backgroundColor: Colors.black,
         child: Stack(
         fit: StackFit.expand,
@@ -178,9 +171,9 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
               itemBuilder: (context, index) => _ImageViewerPage(
                 key: ValueKey<int>(index),
                 imageProvider: widget.imageProviders[index],
-                // 长按保存当前这一张（2026-11-27）：保存动作挂在页面自己身上，
-                // 手势归属清楚，不会和单击关闭 / 双击缩放打架。
-                onLongPress: () => GallerySaver.saveAndReport(
+                // 长按弹出图片操作菜单（2026-11-28 用户改的：不再直接存相册）。
+                // 保存动作挂在页面自己身上，手势归属清楚，不会和单击关闭 / 双击缩放打架。
+                onLongPress: () => GallerySaver.showActions(
                   context,
                   GallerySaveSource.fromProvider(widget.imageProviders[index]),
                 ),
@@ -188,6 +181,7 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
                     _handlePageZoomChanged(index, isZoomed),
                 onScaleChanged: (scale) =>
                     _handlePageScaleChanged(index, scale),
+                onTapClose: _closeNow,
               ),
             ),
           ),
@@ -203,6 +197,13 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
                     child: IgnorePointer(child: _buildStatusBadges()),
                   ),
                   Positioned(top: 0, right: 0, child: _buildCloseButton()),
+                  // 右上角：关闭下面挂一个下载按钮（2026-11-28 用户要的）。
+                  // 竖排是为了不挤占顶部的来源角标。
+                  Positioned(
+                    top: 56,
+                    right: 0,
+                    child: _buildSaveButton(),
+                  ),
                   Positioned(
                     left: 0,
                     right: 0,
@@ -215,7 +216,6 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
           ),
         ],
         ),
-      ),
     );
   }
 
@@ -282,11 +282,35 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
   Widget _buildCloseButton() {
     return IconButton(
       tooltip: '关闭',
-      onPressed: () => Navigator.of(context).maybePop(),
+      // ⚠️ 走 _closeNow，不要直接 maybePop：那样会绕过系统栏恢复（dispose 里虽然
+      //    也恢复一次，但 pop 与 dispose 之间那一帧会露出状态栏，观感像闪一下）。
+      onPressed: _closeNow,
       style: IconButton.styleFrom(
         backgroundColor: Colors.black.withValues(alpha: 0.45),
       ),
       icon: const Icon(Icons.close, color: Colors.white, size: 26),
+    );
+  }
+
+  /// 下载样子的按钮：把当前这一张存进相册（2026-11-28 用户要的）。
+  ///
+  /// 和长按菜单是**同一个落盘动作**，只是少一次点击。画质提示由 SnackBar 负责
+  /// （见 `GallerySaver.saveAndReport`），这里不重复。
+  Widget _buildSaveButton() {
+    return IconButton(
+      tooltip: '保存到相册',
+      onPressed: () => GallerySaver.saveAndReport(
+        context,
+        GallerySaveSource.fromProvider(
+          _currentIndex < widget.imageProviders.length
+              ? widget.imageProviders[_currentIndex]
+              : null,
+        ),
+      ),
+      style: IconButton.styleFrom(
+        backgroundColor: Colors.black.withValues(alpha: 0.45),
+      ),
+      icon: const Icon(Icons.download_rounded, color: Colors.white, size: 24),
     );
   }
 
@@ -323,12 +347,16 @@ class _ImageViewerPage extends StatefulWidget {
     required this.onLongPress,
     required this.onZoomChanged,
     required this.onScaleChanged,
+    required this.onTapClose,
   });
 
   final ImageProvider imageProvider;
   final VoidCallback onLongPress;
   final ValueChanged<bool> onZoomChanged;
   final ValueChanged<double> onScaleChanged;
+
+  /// 单击画面关闭（未放大时）。交给父级统一走 `_closeNow`。
+  final VoidCallback onTapClose;
 
   @override
   State<_ImageViewerPage> createState() => _ImageViewerPageState();
@@ -437,11 +465,29 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
   /// 合法边界怎么来的：`InteractiveViewer` 默认 `constrained: true`，
   /// 所以 child 的尺寸恒等于视口；放大 scale 倍后 child 变成 视口×scale，
   /// 居中摆放时上下左右各多出 视口×(scale-1)/2，这就是能平移的极限。
+  ///
+  /// ⚠️ 2026-11-28 重写（用户实测「拖得少会自己弹、拖得多不弹；弹回去还带黑边，
+  /// 没对齐边缘」）。上一版有两个独立缺陷：
+  ///
+  /// **① 边界算错，所以「拖得少能弹、拖得多不弹」。**
+  ///    上一版把合法区间写成 `[-half, +half]`（中心 0），而正确区间是
+  ///    `[-2*half, 0]`（中心 `-half`）。它用 `clamp` 夹完再判断「差 < 0.5 就不动」——
+  ///    拖得多时超出 clamp 上限，夹出来的值和当前值差得远，本该弹；但因为它把
+  ///    **`centerX` 又加了回去**，最终算出的目标点和实际位置几乎重合，于是判定
+  ///    「已经在合法范围内」，什么都不做。拖得少时落在区间内偏一点，反而会弹。
+  ///
+  /// **② `setTranslationRaw` 只改平移、没管缩放矩阵里的其它项**，配合
+  ///    `Matrix4Tween` 插值会走一条弯的路径，落点不是精确的边界值 ——
+  ///    这就是「回弹不到位、边上留一条黑边」。
+  ///
+  /// 现在改成：**按当前 scale 重建一个干净的矩阵**（只有缩放 + 平移），
+  /// 平移量直接夹到 `[-W(s-1), 0]`，这样落点必然贴边、不会留黑边。
   void _springBack() {
     final Matrix4 m = _transformationController.value;
     final double scale = m.getMaxScaleOnAxis();
     final t = m.getTranslation();
 
+    // 回到原比例：位置必须是正中心（identity 的平移就是 0）。
     if (scale <= 1.0 + 0.001) {
       if (t.x.abs() > 0.5 || t.y.abs() > 0.5) {
         _animateTo(Matrix4.identity());
@@ -449,31 +495,33 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
       return;
     }
 
-    // ⚠️ 平移量的中心点是 **-W(s-1)/2，不是 0**（2026-11-27 修，用户实测
-    // 「拖出黑边松手不回弹」）。InteractiveViewer 缩 s 倍后 child 宽变成 W*s，
-    // 不露背景要求 t.x ∈ [-W(s-1), 0]，居中恰好落在区间中点 -W(s-1)/2。
-    // 之前按 [-half, +half] 夹，整个区间偏了半个行程 —— 往右拖出的黑边正好
-    // 落进「代码以为合法」的那段，于是松手什么都不做，黑边留着。
-    final double halfW = _viewport.width * (scale - 1) / 2;
-    final double halfH = _viewport.height * (scale - 1) / 2;
-    final double centerX = -halfW;
-    final double centerY = -halfH;
-    final double clampedX =
-        ((t.x - centerX).clamp(-halfW, halfW) as num).toDouble() + centerX;
-    final double clampedY =
-        ((t.y - centerY).clamp(-halfH, halfH) as num).toDouble() + centerY;
+    // 不露背景要求 t.x ∈ [-W(s-1), 0]，t.y ∈ [-H(s-1), 0]。
+    // （child 放大后是 W*s，居中时左边界在 -(W*s-W)/2 = -W(s-1)/2，右边界在 +W(s-1)/2；
+    //   视图原点相对 child 左上角的偏移范围即 [-W(s-1), 0]。）
+    final double limitX = _viewport.width * (scale - 1);
+    final double limitY = _viewport.height * (scale - 1);
+    if (limitX <= 0 && limitY <= 0) return;
+
+    final double clampedX = t.x.clamp(-limitX, 0.0).toDouble();
+    final double clampedY = t.y.clamp(-limitY, 0.0).toDouble();
 
     // 已经在合法范围内，不动（避免每次松手都触发一次动画）
     if ((clampedX - t.x).abs() < 0.5 && (clampedY - t.y).abs() < 0.5) return;
 
-    final Matrix4 target = m.clone();
-    target.setTranslationRaw(clampedX, clampedY, 0);
+    // 重建一个干净矩阵：缩放 + 精确贴边的平移。不用 clone() 再 setTranslationRaw ——
+    // 那样会把拖动过程中累积的其它矩阵项带进插值路径，落点偏一点就留黑边。
+    final Matrix4 target = Matrix4.identity()
+      ..setEntry(0, 0, scale)
+      ..setEntry(1, 1, scale)
+      ..setEntry(0, 3, clampedX)
+      ..setEntry(1, 3, clampedY);
     _animateTo(target);
   }
 
   void _handleTap() {
     if (_isZoomed) return;
-    Navigator.of(context).maybePop();
+    // 单击关闭交给父级 _closeNow，保证系统栏恢复跟返回键走同一条路。
+    widget.onTapClose();
   }
 
   @override

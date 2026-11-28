@@ -164,6 +164,54 @@ class _ConversationImageGridScreenState
     );
   }
 
+  /// 把当前会话的图片全部存进相册（AppBar 那个下载按钮）。
+  ///
+  /// 逐张存、每张都走 `GallerySaver.save`，**不弹 N 个 SnackBar** ——
+  /// 中途用一条「正在保存 x/N」的进度提示，结束再给一句汇总。
+  /// 画质也要如实分开报：有几张是缩略图就说几张，不混成一句"全部成功"。
+  Future<void> _saveAllToGallery(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final total = _images.length;
+    if (total == 0) return;
+
+    int okOriginal = 0;
+    int okThumbnail = 0;
+    final List<String> failures = <String>[];
+
+    for (var i = 0; i < total; i++) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('正在保存 ${i + 1}/$total …'),
+          duration: const Duration(seconds: 1),
+        ),
+      );
+      final result = await GallerySaver.save(_images[i].saveSource);
+      if (result.ok) {
+        if (result.fromOriginal) {
+          okOriginal++;
+        } else {
+          okThumbnail++;
+        }
+      } else {
+        failures.add(result.message ?? '未知原因');
+      }
+    }
+
+    final String text;
+    if (failures.isEmpty) {
+      // 全成功：如果里面有缩略图，必须单独说一句，不能笼统说"全部已保存"。
+      text = okThumbnail == 0
+          ? '已保存 $okOriginal 张到相册（原图）'
+          : '已保存 $total 张到相册：$okOriginal 张原图、$okThumbnail 张缩略图（原图已清理）';
+    } else {
+      text = '保存完成：成功 ${okOriginal + okThumbnail} 张、失败 ${failures.length} 张'
+          '（${failures.first}）';
+    }
+    messenger.showSnackBar(
+      SnackBar(content: Text(text), duration: const Duration(seconds: 4)),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     // 背景跟主题走（用户 2026-11-27 定）：亮色模式白、暗色模式黑。
@@ -178,6 +226,14 @@ class _ConversationImageGridScreenState
         foregroundColor: fg,
         title: const Text('图片'),
         actions: [
+          // 下载样子的按钮（2026-11-28 用户要的）：把当前会话所有图片存进相册。
+          // 放在「N 张」左边，语义是「这一批都存下来」。
+          if (_images.isNotEmpty)
+            IconButton(
+              tooltip: '保存全部到相册',
+              icon: const Icon(Icons.download_rounded),
+              onPressed: () => _saveAllToGallery(context),
+            ),
           Padding(
             padding: const EdgeInsets.only(right: 16),
             child: Center(
@@ -224,9 +280,9 @@ class _ConversationImageGridScreenState
                 final indexedImage = cell.image!;
                 return GestureDetector(
                   onTap: () => _openImage(indexedImage.index),
-                  // 长按保存到相册（2026-11-27）：网格里一次能看到一整屏，
-                  // 这里长按比先点开大图再长按快得多。
-                  onLongPress: () => GallerySaver.saveAndReport(
+                  // 长按弹操作菜单（2026-11-28 用户改的：不再直接存相册）。
+                  // 网格里一格很小、长按更容易误触，所以更要先问一句再落盘。
+                  onLongPress: () => GallerySaver.showActions(
                     context,
                     indexedImage.image.saveSource,
                   ),
