@@ -46,6 +46,16 @@ class MusicNotificationService {
   bool get available => _available;
 
   /// 绑定通道。只调用一次；重复调用安全。
+  ///
+  /// ⚠️ Windows 上这个服务整条是空转（那边走托盘 + SMTC，是另一条链路），
+  /// 但 `setMethodCallHandler` 这一句**仍然会执行** —— 它本身不会抛（通道
+  /// 没注册只是永远收不到消息），所以没有平台守卫的必要。真正的门是
+  /// [_available]：`isSupported` 在非 Android 上会抛 `MissingPluginException`，
+  /// 于是 `_available` 保持 false，后面每个方法都第一行就 return。
+  ///
+  /// 换句话说：**别在这里加 `if (!Platform.isAndroid) return;`** —— 那会让
+  /// Windows 上 `_wired` 提前置 true 却没绑 handler，将来某天 Windows 真要接
+  /// 媒体键时会出现「服务说初始化了、其实没绑上」的静默失败。
   Future<void> init() async {
     if (_wired) return;
     _wired = true;
