@@ -561,6 +561,19 @@ class MusicPlayerProvider extends ChangeNotifier {
     await _loadLyrics(track);
   }
 
+  /// 立刻按当前播放位置把桌面歌词推一次。
+  ///
+  /// 用在「用户刚从系统设置页开完悬浮窗权限、切回 App」那一刻：那时 position
+  /// 没变，`_onPosition` 不会被触发，浮窗就一直不出现。服务内部有判重，
+  /// 同一句重复调是安全的。
+  Future<void> pushDesktopLyricsNow() async {
+    await DesktopLyricsService.instance.sync(
+      lyrics: _lyrics,
+      position: _position,
+      settings: _settings.settings,
+    );
+  }
+
   /// 让用户挑一个 `.lrc` 并导入给当前曲目。
   ///
   /// 返回导入后的行数；用户取消返回 null，导入失败返回 -1。

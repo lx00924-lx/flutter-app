@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../models/app_settings.dart';
 import '../providers/settings_provider.dart';
+import '../providers/music_player_provider.dart';
 import '../services/sync_service.dart';
 import '../services/desktop_lyrics_service.dart';
 import '../services/update_service.dart';
@@ -32,7 +33,8 @@ class SettingsScreen extends StatefulWidget {
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
 
-class _SettingsScreenState extends State<SettingsScreen> {
+class _SettingsScreenState extends State<SettingsScreen>
+    with WidgetsBindingObserver {
   /// 获取设置编辑锁的状态，区分其他设备占用与服务器不可达。
   ///
   /// 为什么要有这块：设置是整份推送的（54 个字段一次），两端同时改会互相覆盖 ——
@@ -59,12 +61,40 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void initState() {
     super.initState();
     _settingsProv = context.read<SettingsProvider>();
+    // 桌面歌词的悬浮窗权限要跳系统页去开，回来时 App 会走一次 resume。
+    // 不加这一行的话，用户开完权限切回来，开关是开着的、但浮窗**不出现** ——
+    // 他只能再去点一次别的设置或切一次歌才生效，看起来就是「权限开了没用」。
+    WidgetsBinding.instance.addObserver(this);
     _acquireSettingsLock();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state != AppLifecycleState.resumed) return;
+    // 从系统设置页回来：重新问一次有没有权限，有就立刻把歌词浮窗推上去。
+    unawaited(_resumeDesktopLyricsIfGranted());
+  }
+
+  /// 用户可能刚在系统页给了悬浮窗权限 —— 补一次显示。
+  ///
+  /// 三条前提缺一不可：开关是开的、现在有权限、当前有歌且有歌词。
+  /// 任何一条不满足就什么都不做（不要弹提示，用户没问）。
+  Future<void> _resumeDesktopLyricsIfGranted() async {
+    final s = _settingsProv.settings;
+    if (!s.desktopLyricsEnabled) return;
+    final granted = await DesktopLyricsService.instance.refreshAvailability();
+    if (!granted || !mounted) return;
+    // 让 provider 按当前播放位置重推一次（它会自己判重，同句不会重复发）。
+    unawaited(context.read<MusicPlayerProvider>().pushDesktopLyricsNow());
   }
 
   @override
   void dispose() {
     _lockWatchTimer?.cancel();
+    // 和 initState 里的 addObserver 成对；漏了会在这个页面销毁后
+    // 继续收到生命周期回调，而那时 context 已失效。
+    WidgetsBinding.instance.removeObserver(this);
     // 离开设置页就放锁。注意 push 进子页面（API/语音/个性化…）时本页不会
     // dispose，锁会一直握着 —— 这是想要的：那些子页面也在改同一份设置。
     _releaseSettingsLock();
