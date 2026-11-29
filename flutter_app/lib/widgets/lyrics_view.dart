@@ -73,13 +73,56 @@ class _LyricsViewState extends State<LyricsView> {
   double get _extent => widget.compact ? _compactLineExtent : _lineExtent;
 
   @override
+  void initState() {
+    super.initState();
+    // 首帧就得定位到「正在唱的那一句」。
+    //
+    // ⚠️ 这是个真 bug 的修法（2026-11-30 复查时发现）：之前只有
+    // `didUpdateWidget` 里会滚，而**打开面板那一刻 position 并没有变化**，
+    // 所以第一次打开歌词面板永远停在第一句 —— 唱到副歌时点开歌词，
+    // 看到的是「第一句」，得像翻页一样自己往下滑。而播放到下一句之后
+    // 才突然跳过去，看起来像「歌词延迟了一句」。
+    //
+    // 用 postFrameCallback 是因为 initState 里 `_controller.hasClients`
+    // 还是 false（ListView 还没布局），那时滚是空操作。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _jumpToActive(animate: false);
+    });
+  }
+
+  @override
   void didUpdateWidget(covariant LyricsView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.lyrics != widget.lyrics) {
       _lastScrolledIndex = -1;
       _userScrolling = false;
+      // 换了歌词（切歌）也要立刻定位，理由同上。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _jumpToActive(animate: false);
+      });
+      return;
     }
     _followIfNeeded();
+  }
+
+  /// 立刻跳到当前行（不带动画）。首帧/切歌用 —— 那时候动画反而像卡了一下。
+  void _jumpToActive({required bool animate}) {
+    final idx = _activeIndex;
+    if (idx < 0 || !_controller.hasClients) return;
+    _lastScrolledIndex = idx;
+    final viewport = _controller.position.viewportDimension;
+    final target = idx * _extent - viewport / 2 + _extent / 2;
+    final max = _controller.position.maxScrollExtent;
+    final clamped = target.clamp(0.0, max <= 0 ? 0.0 : max);
+    if (animate) {
+      _controller.animateTo(clamped,
+          duration: const Duration(milliseconds: 320),
+          curve: Curves.easeOutCubic);
+    } else {
+      _controller.jumpTo(clamped);
+    }
   }
 
   int get _activeIndex {
@@ -113,14 +156,7 @@ class _LyricsViewState extends State<LyricsView> {
     if (!_controller.hasClients) return;
     // 把当前行滚到视口中线附近，而不是顶端 —— 唱着的那句在中间，
     // 上下都有照应，比贴顶好看，也不用每行都跳一屏。
-    final viewport = _controller.position.viewportDimension;
-    final target = idx * _extent - viewport / 2 + _extent / 2;
-    final max = _controller.position.maxScrollExtent;
-    _controller.animateTo(
-      target.clamp(0.0, max <= 0 ? 0.0 : max),
-      duration: const Duration(milliseconds: 320),
-      curve: Curves.easeOutCubic,
-    );
+    _jumpToActive(animate: true);
   }
 
   @override
