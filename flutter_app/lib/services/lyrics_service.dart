@@ -357,9 +357,18 @@ Duration? _durationFromMatch(RegExpMatch m) {
   final fracRaw = m.group(3);
   var millis = 0;
   if (fracRaw != null && fracRaw.isNotEmpty) {
-    // 两位 = 百分秒，三位 = 毫秒。
+    // 小数部分按「位数」换算成毫秒，不能一律乘 10 ——
+    // `.5` 是一位（0.5 秒 = 500ms），`.50` 是两位（百分秒 = 500ms），
+    // `.500` 是三位（毫秒 = 500ms）。之前只分了「>=3 位」和「其他」两支，
+    // 于是 `.5` 被算成 50ms，整首歌的歌词会**偏前半秒**，
+    // 而且这种错很难看出来（人耳对半秒的错位只感觉「有点不对」）。
+    // 单元测试抓到了这一条（2026-11-30）。
     final value = int.tryParse(fracRaw) ?? 0;
-    millis = fracRaw.length >= 3 ? value : value * 10;
+    millis = switch (fracRaw.length) {
+      1 => value * 100,
+      2 => value * 10,
+      _ => value,
+    };
   }
   return Duration(minutes: minutes, seconds: seconds, milliseconds: millis);
 }
