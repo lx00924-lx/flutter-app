@@ -132,21 +132,9 @@ class _LyricsViewState extends State<LyricsView> {
     }
   }
 
-  int get _activeIndex {
-    final lines = widget.lyrics.lines;
-    if (lines.isEmpty) return -1;
-    final ms = widget.position.inMilliseconds;
-    // 线性扫到头。歌词最多几百行，每帧 O(n) 比维护二分状态安全得多。
-    var idx = -1;
-    for (var i = 0; i < lines.length; i++) {
-      if (lines[i].start.inMilliseconds <= ms) {
-        idx = i;
-      } else {
-        break;
-      }
-    }
-    return idx;
-  }
+  /// 当前唱到第几行。**算法在 `activeLyricIndex` 里，只有那一份** ——
+  /// 桌面歌词浮窗用的是同一条。这里只负责把位置传进去。
+  int get _activeIndex => activeLyricIndex(widget.lyrics, widget.position);
 
   void _followIfNeeded() {
     final idx = _activeIndex;

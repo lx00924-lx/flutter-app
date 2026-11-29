@@ -379,3 +379,37 @@ class _RawLine {
   final String text;
   final List<LyricWord> words;
 }
+
+/// 给定播放位置，算出「现在唱到第几行」。
+///
+/// ## 为什么必须只有一份
+///
+/// 这段逻辑原本在三处各写了一遍：`LyricsView._activeIndex`（App 内歌词的高亮）、
+/// `DesktopLyricsService.sync`（浮窗显示哪两行）、`currentLyricLine`（给调用方的
+/// 便捷入口）。三份拷贝长得一模一样，但**改一处不会带动另两处** ——
+/// 那正是「App 里唱到第三句、桌面上是第二句」这类问题的来源：两边都没错，
+/// 只是算法漂了。
+///
+/// ## 边界规则的约定（别改，改了三个调用方一起变）
+///
+/// - 返回 `-1` 表示「还没唱到第一句」（位置早于所有行的时间）；
+/// - 否则返回**最后一个** `start <= position` 的行下标；
+/// - 空歌词返回 `-1`。
+///
+/// 调用方想「还没开始时显示第一句」就自己把 `-1` 折叠成 `0` —— 这个折叠
+/// 是**展示决定**，不是查找结果，不该塞进这里（浮窗要预览、高亮不要）。
+int activeLyricIndex(Lyrics lyrics, Duration position) {
+  final lines = lyrics.lines;
+  if (lines.isEmpty) return -1;
+  final ms = position.inMilliseconds;
+  // 线性扫到头。歌词最多几百行，每帧 O(n) 比维护二分状态安全得多。
+  var idx = -1;
+  for (var i = 0; i < lines.length; i++) {
+    if (lines[i].start.inMilliseconds <= ms) {
+      idx = i;
+    } else {
+      break;
+    }
+  }
+  return idx;
+}

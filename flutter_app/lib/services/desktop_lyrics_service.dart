@@ -107,19 +107,14 @@ class DesktopLyricsService {
       text = '';
       next = '';
     } else {
-      var idx = -1;
-      final ms = position.inMilliseconds;
-      for (var i = 0; i < lines.length; i++) {
-        if (lines[i].start.inMilliseconds <= ms) {
-          idx = i;
-        } else {
-          break;
-        }
-      }
+      // 用唯一的 `activeLyricIndex`，不要在这里再写一遍扫描 ——
+      // 这份和 `LyricsView` 里那份漂开之后，就会出现「App 里第三句、
+      // 桌面上第二句」，而两边单看都没错。
+      final found = activeLyricIndex(lyrics, position);
       // 还没唱到第一句时显示第一句（预览），不是空 —— 空着用户会以为没生效。
-      final cur = lines[idx < 0 ? 0 : idx];
-      text = cur.text;
-      next = idx >= 0 && idx + 1 < lines.length ? lines[idx + 1].text : '';
+      final cur = found < 0 ? 0 : found;
+      text = lines[cur].text;
+      next = cur + 1 < lines.length ? lines[cur + 1].text : '';
     }
 
     // 判重：同一行同一句不重复过通道。
@@ -180,21 +175,14 @@ class DesktopLyricsService {
 
 /// 给调用方用的便捷入口：给定曲目 + 播放位置，算好该显示的歌词。
 ///
-/// 单独抽出来是因为**桌面歌词和 App 内歌词必须用同一套算法**，
-/// 各写一遍迟早会出现「App 里唱到第三句、桌面上是第二句」。
+/// 内部用 `activeLyricIndex`（唯一那份「找当前行」的实现），语义是
+/// **还没唱到第一句时预览第一句** —— 浮窗空着用户会以为没生效。
 LyricsLineView? currentLyricLine(Lyrics lyrics, Duration position) {
   final lines = lyrics.lines;
   if (lines.isEmpty) return null;
-  final ms = position.inMilliseconds;
-  var idx = -1;
-  for (var i = 0; i < lines.length; i++) {
-    if (lines[i].start.inMilliseconds <= ms) {
-      idx = i;
-    } else {
-      break;
-    }
-  }
-  final cur = idx < 0 ? 0 : idx;
+  final found = activeLyricIndex(lyrics, position);
+  // 这里是**展示决定**（预览第一句），不是查找语义，所以折叠放在这一层。
+  final cur = found < 0 ? 0 : found;
   return LyricsLineView(
     index: cur,
     text: lines[cur].text,
