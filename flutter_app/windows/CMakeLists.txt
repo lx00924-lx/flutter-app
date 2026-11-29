@@ -40,6 +40,14 @@ add_definitions(-DUNICODE -D_UNICODE)
 function(APPLY_STANDARD_SETTINGS TARGET)
   target_compile_features(${TARGET} PUBLIC cxx_std_17)
   target_compile_options(${TARGET} PRIVATE /W4 /WX /wd"4100")
+  # 所有 C++ 源按 UTF-8 解析。
+  #
+  # 为什么必须加：本机控制台/默认代码页是 936（GBK），而 just_audio_windows
+  # 的 .cpp/.hpp 是 UTF-8 存的（里面有非 ASCII 字符）。不加这个参数，
+  # MSVC 按 936 解 UTF-8 就报 C4819「该文件包含不能在当前代码页中表示的字符」，
+  # 而上面那条 /WX 把警告当错误 → C2220 → 整个 Windows 构建失败。
+  # 加 /utf-8 是把它按它本来的编码读，不是压警告。
+  target_compile_options(${TARGET} PRIVATE /utf-8)
   target_compile_options(${TARGET} PRIVATE /EHsc)
   target_compile_definitions(${TARGET} PRIVATE "_HAS_EXCEPTIONS=0")
   target_compile_definitions(${TARGET} PRIVATE "$<$<CONFIG:Debug>:_DEBUG>")
