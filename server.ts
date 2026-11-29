@@ -2,7 +2,7 @@ import "dotenv/config";
 import express from "express";
 import bcrypt from "bcryptjs";
 import nodemailer, { type Transporter } from "nodemailer";
-import { randomBytes, randomUUID, randomInt, createCipheriv, createDecipheriv, createHash, timingSafeEqual } from "crypto";
+import { randomBytes, randomUUID, randomInt, createCipheriv, createDecipheriv, createHash, createHmac, timingSafeEqual } from "crypto";
 import FormData from "form-data";
 import { createServer, request as httpRequest } from "http";
 import { request as httpsRequest } from "https";
@@ -177,6 +177,126 @@ const ACTIVE_SESSIONS_FILE = path.join(DATA_DIR, "active_sessions.json");
 const MODEL_LIMITS_FILE = path.join(DATA_DIR, "model_limits.json");
 const MODEL_LIMITS_EXAMPLE = path.join(process.cwd(), "model_limits.example.json");
 const UPLOADS_DIR = path.join(process.cwd(), "messages_media");
+/**
+ * 音乐曲库目录（2026-11-29）。
+ *
+ * 与 `messages_media/` **刻意分开**，不是图省事：
+ *   ① `messages_media/` 有 90 天保留期清理，而**用户明确要求音乐永久保存**；
+ *      混在一起就得在清理逻辑里加例外，例外迟早会被后人删掉。
+ *   ② `messages_media/` 的文件名是随机串、不含用户信息，所以注销时**不删**
+ *      （见 AGENTS.md §3，宁可少删也不误删别人）。音乐反过来 —— 下面按
+ *      `music/<userId>/` 建子目录，归属是确定的，注销时能干净删掉。
+ *
+ * 目录结构：`messages_data/music/<userId>/<trackId>.<ext>`
+ *   · `<userId>` 直接用账号名（与库里其它表一致）；
+ *   · `<trackId>` 是随机 hex，**不用原名** —— 原始文件名只存进库里当标题，
+ *     避免中文名、空格、超长名在 Windows/Android 之间来回折腾。
+ */
+const MUSIC_DIR = path.join(DATA_DIR, "music");
+
+/** 允许上传的音频扩展名 → MIME。白名单，不认的一律拒收。 */
+const MUSIC_EXT_MIME: Record<string, string> = {
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".wav": "audio/wav",
+  ".flac": "audio/flac",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/opus",
+};
+
+/**
+ * 流式播放用的签名票据（HMAC-SHA256，无状态）。
+ *
+ * 为什么需要它：`/api/music/stream/:id` 是给播放器（Android MediaPlayer / Windows
+ * MediaPlayer）直接拉的 URL，**这两处都没法带自定义头**（`x-client-session-id`）。
+ * 若把 `clientSessionId` 塞进查询串，它会出现在播放器日志、代理日志、崩溃报告里 ——
+ * 那是一个能读改全部数据的登录凭证，不能进 URL。
+ *
+ * 所以：列表接口下发一条**短期、只能读这一首歌**的票据，签名密钥用主密钥
+ * （`master.key`，与设置加密同一把）。票据内容 = `id|userId|过期时间`，
+ * 服务端验签 + 验过期 + 验 id 对得上，三者都对才发文件。
+ *
+ * 过期时间给 6 小时：足够一整晚连续播放（播放器会在列表刷新时拿到新票据），
+ * 又不会长到"票据泄露了还能一直用"。
+ */
+const MUSIC_TICKET_TTL_MS = 6 * 60 * 60 * 1000;
+
+function musicTicketKey(): Buffer {
+  // 复用主密钥；拿不到主密钥时退化成一个固定串 —— 这会**降低**票据的保密性，
+  // 但不会让功能不可用。主密钥缺失本身就是部署问题，日志里另有告警。
+  const master = loadMasterKey();
+  if (master) return master;
+  return createHash("sha256").update("lxai-music-ticket-fallback").digest();
+}
+
+function signMusicTicket(trackId: string, userId: string, expiresAt: number): string {
+  const payload = `${trackId}|${userId}|${expiresAt}`;
+  const sig = createHmac("sha256", musicTicketKey()).update(payload).digest("base64url");
+  return `${Buffer.from(payload, "utf-8").toString("base64url")}.${sig}`;
+}
+
+/**
+ * 验票据。返回 `{ trackId, userId }` 或 null。
+ *
+ * ⚠️ 用户的 id 从**票据里**取，不从 URL 里取：`/api/music/stream/:id` 只有一个 id，
+ * 若再信查询串里的 userId，等于让任何拿到自己票据的人改一个字就能读别人的歌。
+ */
+function verifyMusicTicket(ticket: string): { trackId: string; userId: string } | null {
+  const raw = String(ticket || "").trim();
+  const dot = raw.lastIndexOf(".");
+  if (dot <= 0) return null;
+  const bodyPart = raw.slice(0, dot);
+  const sigPart = raw.slice(dot + 1);
+  let payload = "";
+  try {
+    payload = Buffer.from(bodyPart, "base64url").toString("utf-8");
+  } catch {
+    return null;
+  }
+  const parts = payload.split("|");
+  if (parts.length !== 3) return null;
+  const [trackId, userId, expRaw] = parts;
+  const expiresAt = Number(expRaw);
+  if (!trackId || !userId || !Number.isFinite(expiresAt)) return null;
+  const expect = createHmac("sha256", musicTicketKey())
+    .update(`${trackId}|${userId}|${expiresAt}`)
+    .digest("base64url");
+  // 长度不等时 timingSafeEqual 会抛异常，必须先挡一下
+  if (sigPart.length !== expect.length) return null;
+  if (!timingSafeEqual(Buffer.from(sigPart), Buffer.from(expect))) return null;
+  if (Date.now() > expiresAt) return null;
+  return { trackId, userId };
+}
+
+/** 该用户的曲库目录（顺带建好）。`userId` 已由身份校验确认过，这里只做文件名级别的兜底。 */
+function musicUserDir(userId: string): string {
+  const safe = userId.replace(/[^A-Za-z0-9._-]/g, "_");
+  const dir = path.join(MUSIC_DIR, safe);
+  fsSync.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/**
+ * 还原上传时的原始文件名。
+ *
+ * ⚠️ multer（底层 busboy）把 multipart 头里的文件名按 **latin1** 解出来，
+ * 中文名直接拿会变成 `æµè¯é³` 这种乱码（实测）。浏览器/客户端发的其实是
+ * UTF-8 字节，所以按 latin1 取回字节、再按 UTF-8 解一遍就对了。
+ * 纯 ASCII 名字走这条路不变形（latin1 与 UTF-8 在 0-127 完全一致）。
+ */
+function decodeUploadName(raw: string): string {
+  const s = String(raw || "");
+  if (!s) return "";
+  try {
+    const utf8 = Buffer.from(s, "latin1").toString("utf-8");
+    // 如果按 UTF-8 解出来含替换字符，说明原本就不是「被 latin1 曲解的 UTF-8」，
+    // 那就保留原值，别把本来正常的名字弄坏。
+    return utf8.includes("\uFFFD") ? s : utf8;
+  } catch {
+    return s;
+  }
+}
 
 // ==================== 密钥加密（settings.json 里的敏感字段） ====================
 //
@@ -375,6 +495,30 @@ const getDb = (): DatabaseSync => {
       data       TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     );
+
+    -- 音乐曲库（2026-11-29）。
+    --
+    -- 只存**元数据**，音频本体在 messages_data/music/<user_id>/<id>.<ext>。
+    -- 为什么不把路径存进来：路径可以由 (user_id, id, ext) 三个字段完全推出来，
+    -- 多存一份就等于多一个会漂移的真相（改名、换盘、迁移都要同步改它）。
+    --
+    -- sha256 用来去重：同一首歌重复上传只占一份磁盘，客户端缓存也按它做键
+    -- （换设备、重装 App 都能命中同一份缓存）。
+    CREATE TABLE IF NOT EXISTS music_tracks (
+      id          TEXT PRIMARY KEY,
+      user_id     TEXT NOT NULL,
+      title       TEXT,
+      artist      TEXT,
+      album       TEXT,
+      duration_ms INTEGER,
+      size        INTEGER NOT NULL,
+      mime        TEXT,
+      ext         TEXT NOT NULL,
+      sha256      TEXT NOT NULL,
+      created_at  INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_music_user ON music_tracks(user_id, created_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_music_user_sha ON music_tracks(user_id, sha256);
   `);
   settingsDb = db;
   return db;
@@ -3024,6 +3168,17 @@ async function ensureDirs() {
   try {
     await fs.mkdir(path.dirname(MESSAGES_FILE), { recursive: true });
     await fs.mkdir(UPLOADS_DIR, { recursive: true });
+    // 曲库根目录（各用户子目录在首次上传/列流时按需建）
+    await fs.mkdir(MUSIC_DIR, { recursive: true });
+    // 清掉上次异常退出留下的半截上传（.tmp 里的 *.part 没有对应库行，纯垃圾）
+    try {
+      const tmpDir = path.join(MUSIC_DIR, ".tmp");
+      const leftovers = await fs.readdir(tmpDir).catch(() => [] as string[]);
+      for (const name of leftovers) {
+        if (!name.endsWith(".part")) continue;
+        await fs.unlink(path.join(tmpDir, name)).catch(() => {});
+      }
+    } catch { /* 目录都不存在就没什么可清 */ }
     
     const checkFile = async (filePath: string, defaultContent: any) => {
       await safeReadJSON(filePath, defaultContent);
@@ -3675,6 +3830,36 @@ async function startServer() {
         } catch (err: any) {
           console.warn("[DeleteAccount] 清理设置图片失败:", err?.message ?? err);
         }
+      }
+
+      /**
+       * 2f) 音乐曲库（2026-11-29）
+       *
+       * 与 `messages_media/` 的处理**正好相反**：那边的文件名不含用户信息、
+       * 无法可靠判归属，所以刻意不删；这里的归属是确定的
+       * （库里有 `user_id`、目录就叫 `music/<userId>/`），注销时必须一起清掉，
+       * 否则"注销了但上传过的歌还躺在服务器上"就是明确的隐私问题。
+       *
+       * 顺序：先删库行，再删目录 —— 万一目录删到一半失败，剩下的文件属于
+       * 一个已经没有行的账号，下次启动的孤儿清理也认得出来（反过来会留一堆
+       * 指向空文件的库行，界面上就是一堆"点了播不了"的歌）。
+       */
+      try {
+        const db = getDb();
+        const n = db.prepare("SELECT COUNT(*) AS n FROM music_tracks WHERE user_id = ?").get(username) as { n: number } | undefined;
+        const musicCount = n?.n ?? 0;
+        if (musicCount > 0) {
+          db.prepare("DELETE FROM music_tracks WHERE user_id = ?").run(username);
+          removed.musicTracks = musicCount;
+        }
+        const userMusicDir = path.join(MUSIC_DIR, username.replace(/[^A-Za-z0-9._-]/g, "_"));
+        if (fsSync.existsSync(userMusicDir)) {
+          fsSync.rmSync(userMusicDir, { recursive: true, force: true });
+          removed.musicFiles = musicCount > 0 ? musicCount : 1;
+        }
+      } catch (err: any) {
+        // 不阻断注销主流程：账号本体已删，音乐清理失败要说出来，但不能让整个注销失败
+        console.warn("[DeleteAccount] 清理音乐曲库失败（可能有残留）:", err?.message ?? err);
       }
 
       /**
@@ -5645,6 +5830,296 @@ async function startServer() {
       }
       console.error("[upload] 失败:", err?.message ?? err);
       res.status(500).json({ error: "上传失败" });
+    }
+  });
+
+  /**
+   * ── 音乐曲库（2026-11-29）─────────────────────────────────────────
+   *
+   * 设计口径（用户 2026-11-29 拍板，改之前先读这里）：
+   *   · **一个曲库、多个来源**：歌可以存在服务器上，App 和 Windows 端也可以播本地文件。
+   *     服务端这份是"我自己传上去的"，不是公开曲库、不提供搜索。
+   *   · **不加配额、不做保留期**：用户明确说「不加配额，不做90天保留期限，长久保存就好」。
+   *     所以这里**没有**单文件大小上限、没有单用户总量上限、也没有清理任务。
+   *     （`messages_media/` 的 90 天清理扫不到这里 —— 两者是不同目录，见 MUSIC_DIR 注释。）
+   *   · **单用户私有**：每条 SQL 都带 `user_id = ?`，票据里也带 userId，
+   *     跨用户拿到 id 也读不到（下面第 5 条会再验一次）。
+   *
+   * 四个端点：
+   *   POST   /api/music/upload        上传一首（multipart，字段名 file）
+   *   GET    /api/music/list          列表（只回元数据 + 票据）
+   *   GET    /api/music/stream/:id    播放（HTTP Range + ETag，靠票据鉴权）
+   *   DELETE /api/music/:id           删除（删行 + 删文件）
+   */
+  const musicUpload = multer({
+    storage: multer.diskStorage({
+      // 先落到临时目录，算完 sha256 再挪进正式位置 —— 否则"半截文件"会被列表接口看见。
+      destination: (_req, _file, cb) => {
+        try {
+          const tmp = path.join(MUSIC_DIR, ".tmp");
+          fsSync.mkdirSync(tmp, { recursive: true });
+          cb(null, tmp);
+        } catch (err: any) {
+          cb(err, "");
+        }
+      },
+      filename: (_req, _file, cb) => cb(null, `${randomUUID()}.part`),
+    }),
+    // 刻意不给 fileSize：用户明确要求不做大小限制。若要防空转，
+    // 将来只该加"总时长/总量"这类业务约束，而不是偷偷塞一个 100 MB。
+    fileFilter: (_req, file, cb) => {
+      const ext = path.extname(String(file.originalname || "")).toLowerCase();
+      // 与 imageOnlyUpload 同样的理由：`cb(null,false)` 让请求继续走到 handler，
+      // 由 handler 统一回 400+JSON，而不是 500+一页 HTML。
+      if (!MUSIC_EXT_MIME[ext]) return cb(null, false);
+      return cb(null, true);
+    },
+  });
+
+  app.post("/api/music/upload", musicUpload.single("file"), async (req: any, res: any) => {
+    const tmpPath: string | null = req.file?.path ?? null;
+    const cleanupTmp = () => {
+      if (!tmpPath) return;
+      try { fsSync.unlinkSync(tmpPath); } catch { /* 已经不在了 */ }
+    };
+    try {
+      const claimed = String(req.headers["x-user-id"] || req.body?.userId || "").trim();
+      if (!claimed) {
+        cleanupTmp();
+        return res.status(401).json({ error: "缺少 x-user-id" });
+      }
+      if (!(await verifyUserIdentity(req, res, claimed, "上传音乐"))) {
+        cleanupTmp();
+        return;
+      }
+      if (!req.file) {
+        return res.status(400).json({
+          error: "未收到文件，或格式不在允许范围内（mp3/m4a/aac/wav/flac/ogg/opus）",
+          code: "NO_VALID_FILE",
+        });
+      }
+
+      const ext = path.extname(String(req.file.originalname || "")).toLowerCase();
+      const mime = MUSIC_EXT_MIME[ext];
+      if (!mime) {
+        cleanupTmp();
+        return res.status(400).json({ error: "不支持的音频格式", code: "BAD_EXT" });
+      }
+
+      const buf = await fs.readFile(tmpPath!);
+      if (buf.length === 0) {
+        cleanupTmp();
+        return res.status(400).json({ error: "文件是空的", code: "EMPTY_FILE" });
+      }
+      const sha256 = createHash("sha256").update(buf).digest("hex");
+
+      const db = getDb();
+      // 同一账号重复上传同一首歌 → 直接复用已有那一行（去重，不占第二份磁盘）
+      const dup = db
+        .prepare("SELECT id, title, artist, album, duration_ms, size, mime, ext, sha256, created_at FROM music_tracks WHERE user_id = ? AND sha256 = ?")
+        .get(claimed, sha256) as any;
+      if (dup) {
+        // 顺带修一种可能：行在、文件不在（手工清理过目录）。重建文件。
+        const dupFile = path.join(musicUserDir(claimed), `${dup.id}.${dup.ext}`);
+        if (!fsSync.existsSync(dupFile)) {
+          fsSync.renameSync(tmpPath!, dupFile);
+        } else {
+          cleanupTmp();
+        }
+        return res.json({ ok: true, deduped: true, track: publicTrack(claimed, dup) });
+      }
+
+      const id = randomUUID().replace(/-/g, "");
+      const dir = musicUserDir(claimed);
+      const finalPath = path.join(dir, `${id}.${ext.slice(1)}`);
+      fsSync.renameSync(tmpPath!, finalPath);
+
+      // 标题默认取原始文件名（去扩展名）。前端可以再改。
+      const rawName = path.basename(decodeUploadName(String(req.file.originalname || "")) || "未命名");
+      const title = (req.body?.title ? String(req.body.title) : rawName.replace(/\.[^.]+$/, "")).trim() || "未命名";
+      const artist = req.body?.artist ? String(req.body.artist).trim() : "";
+      const album = req.body?.album ? String(req.body.album).trim() : "";
+      const durationRaw = Number(req.body?.durationMs);
+      const durationMs = Number.isFinite(durationRaw) && durationRaw > 0 ? Math.round(durationRaw) : null;
+      const createdAt = Date.now();
+
+      db.prepare(
+        `INSERT INTO music_tracks (id, user_id, title, artist, album, duration_ms, size, mime, ext, sha256, created_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+      ).run(id, claimed, title, artist, album, durationMs, buf.length, mime, ext.slice(1), sha256, createdAt);
+
+      console.log(`[Music] ${claimed} 上传《${title}》 ${(buf.length / 1048576).toFixed(2)} MB (${ext})`);
+      return res.json({
+        ok: true,
+        track: publicTrack(claimed, {
+          id, title, artist, album, duration_ms: durationMs, size: buf.length, mime, ext: ext.slice(1), sha256, created_at: createdAt,
+        }),
+      });
+    } catch (err: any) {
+      cleanupTmp();
+      console.error("[Music] 上传失败:", err?.message ?? err);
+      res.status(500).json({ error: "上传失败" });
+    }
+  });
+
+  /** 把库里的行变成给客户端看的形状（补上播放 URL 的票据）。 */
+  function publicTrack(userId: string, row: any) {
+    const expiresAt = Date.now() + MUSIC_TICKET_TTL_MS;
+    const ticket = signMusicTicket(row.id, userId, expiresAt);
+    return {
+      id: row.id,
+      title: row.title ?? "",
+      artist: row.artist ?? "",
+      album: row.album ?? "",
+      durationMs: row.duration_ms ?? null,
+      size: row.size ?? 0,
+      mime: row.mime ?? "",
+      sha256: row.sha256 ?? "",
+      createdAt: row.created_at ?? 0,
+      ext: row.ext ?? "",
+      streamUrl: `/api/music/stream/${row.id}?t=${encodeURIComponent(ticket)}`,
+      ticketExpiresAt: expiresAt,
+    };
+  }
+
+  app.get("/api/music/list", async (req: any, res: any) => {
+    const userId = String(req.query?.userId ?? req.headers["x-user-id"] ?? "").trim();
+    if (!userId) return res.status(401).json({ error: "缺少 userId" });
+    if (!(await verifyUserIdentity(req, res, userId, "读取音乐列表"))) return;
+    try {
+      const rows = getDb()
+        .prepare(
+          `SELECT id, title, artist, album, duration_ms, size, mime, ext, sha256, created_at
+           FROM music_tracks WHERE user_id = ? ORDER BY created_at DESC`,
+        )
+        .all(userId) as any[];
+      res.json({ ok: true, tracks: rows.map((r) => publicTrack(userId, r)) });
+    } catch (err: any) {
+      console.error("[Music] 列表读取失败:", err?.message ?? err);
+      res.status(500).json({ error: "读取曲库失败" });
+    }
+  });
+
+  /**
+   * 播放。⚠️ 这个端点**只认票据**，不认 `x-client-session-id` ——
+   * 播放器（Android MediaPlayer / Windows MediaPlayer）不会带自定义头。
+   * 票据里带 userId，所以下面那句 `row.user_id !== owner` 是「票据与行归属」的
+   * 二次核对：万一有人拿 A 的票据猜 B 的 id，这里会拦下。
+   *
+   * Range 必须支持：否则播放器无法拖动进度条（Android 会直接拒绝播放 mp3）。
+   */
+  app.get("/api/music/stream/:id", async (req: any, res: any) => {
+    const trackId = String(req.params.id || "").trim();
+    const ticket = String(req.query?.t || "").trim();
+    if (!trackId || !ticket) return res.status(403).json({ error: "缺少播放票据" });
+    const claim = verifyMusicTicket(ticket);
+    if (!claim || claim.trackId !== trackId) {
+      return res.status(403).json({ error: "播放票据无效或已过期，请刷新曲库", code: "BAD_TICKET" });
+    }
+    let row: any;
+    try {
+      row = getDb()
+        .prepare("SELECT id, user_id, ext, mime, size FROM music_tracks WHERE id = ?")
+        .get(trackId) as any;
+    } catch (err: any) {
+      console.error("[Music] 读取曲目失败:", err?.message ?? err);
+      return res.status(500).json({ error: "读取曲目失败" });
+    }
+    if (!row) return res.status(404).json({ error: "曲目不存在" });
+    if (row.user_id !== claim.userId) {
+      // 票据是真的，但那张票不是这个账号的 —— 明确拒绝，别假装 404 糊弄
+      console.warn(`[Music] 拒绝跨账号取流：票据属于 ${claim.userId}，曲目属于 ${row.user_id}`);
+      return res.status(403).json({ error: "无权访问该曲目", code: "CROSS_USER" });
+    }
+
+    const ext = String(row.ext || "");
+    if (!/^[a-z0-9]+$/i.test(ext)) return res.status(500).json({ error: "曲目记录异常" });
+    const full = path.join(musicUserDir(row.user_id), `${row.id}.${ext}`);
+    let stat: ReturnType<typeof fsSync.statSync>;
+    try {
+      stat = fsSync.statSync(full);
+    } catch {
+      // 行在、文件没了 —— 说清楚，别让播放器只看到一句 "source error"
+      return res.status(410).json({ error: "音频文件已不存在，请重新上传", code: "FILE_GONE" });
+    }
+
+    const total = stat.size;
+    const etag = `"${row.id}-${total}"`;
+    res.setHeader("Content-Type", row.mime || MUSIC_EXT_MIME[`.${ext}`] || "application/octet-stream");
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("ETag", etag);
+    // private：票据是短期的，不该被任何中间缓存长期留存
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    // 逐字节比对用 head；命中就让播放器用本地缓存
+    const inm = String(req.headers["if-none-match"] || "");
+    if (inm && inm === etag) return res.status(304).end();
+
+    const range = String(req.headers.range || "");
+    if (!range) {
+      res.setHeader("Content-Length", String(total));
+      if (req.method === "HEAD") return res.status(200).end();
+      return fsSync.createReadStream(full).pipe(res);
+    }
+
+    // `bytes=start-end` / `bytes=start-`
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    if (!m) {
+      res.setHeader("Content-Range", `bytes */${total}`);
+      return res.status(416).end();
+    }
+    let start: number;
+    let end: number;
+    if (m[1] === "" && m[2] === "") {
+      res.setHeader("Content-Range", `bytes */${total}`);
+      return res.status(416).end();
+    } else if (m[1] === "") {
+      // 尾部 N 字节（Windows MediaPlayer 有时会这么探）
+      const suffix = Number(m[2]);
+      if (!Number.isFinite(suffix) || suffix <= 0) {
+        res.setHeader("Content-Range", `bytes */${total}`);
+        return res.status(416).end();
+      }
+      start = Math.max(0, total - suffix);
+      end = total - 1;
+    } else {
+      start = Number(m[1]);
+      end = m[2] === "" ? total - 1 : Math.min(Number(m[2]), total - 1);
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+      res.setHeader("Content-Range", `bytes */${total}`);
+      return res.status(416).end();
+    }
+    res.status(206);
+    res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
+    res.setHeader("Content-Length", String(end - start + 1));
+    if (req.method === "HEAD") return res.end();
+    fsSync.createReadStream(full, { start, end }).pipe(res);
+  });
+
+  app.delete("/api/music/:id", async (req: any, res: any) => {
+    const trackId = String(req.params.id || "").trim();
+    const userId = String(req.query?.userId ?? req.headers["x-user-id"] ?? "").trim();
+    if (!userId) return res.status(401).json({ error: "缺少 userId" });
+    if (!(await verifyUserIdentity(req, res, userId, "删除音乐"))) return;
+    try {
+      const db = getDb();
+      // 带 user_id 条件：拿别人的 id 来删只会得到"不存在"，不会删掉别人的歌
+      const row = db
+        .prepare("SELECT id, user_id, ext, title FROM music_tracks WHERE id = ? AND user_id = ?")
+        .get(trackId, userId) as any;
+      if (!row) return res.status(404).json({ error: "曲目不存在" });
+      db.prepare("DELETE FROM music_tracks WHERE id = ? AND user_id = ?").run(trackId, userId);
+      try {
+        const ext = String(row.ext || "");
+        if (/^[a-z0-9]+$/i.test(ext)) {
+          fsSync.unlinkSync(path.join(musicUserDir(userId), `${row.id}.${ext}`));
+        }
+      } catch { /* 文件本来就不在 */ }
+      console.log(`[Music] ${userId} 删除《${row.title ?? row.id}》`);
+      res.json({ ok: true });
+    } catch (err: any) {
+      console.error("[Music] 删除失败:", err?.message ?? err);
+      res.status(500).json({ error: "删除失败" });
     }
   });
 
