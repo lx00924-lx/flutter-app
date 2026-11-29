@@ -113,7 +113,14 @@ class _LyricsViewState extends State<LyricsView> {
     if (idx < 0 || !_controller.hasClients) return;
     _lastScrolledIndex = idx;
     final viewport = _controller.position.viewportDimension;
-    final target = idx * _extent - viewport / 2 + _extent / 2;
+    // ⚠️ 必须加上 ListView 顶部的 padding（= _extent * 3，见 build 里的
+    // `padding: EdgeInsets.symmetric(vertical: _extent * 3)`）。
+    //
+    // 漏掉它的话，滚动目标会**整体偏低三行的位置**：唱到第 N 句时，屏幕中线
+    // 落在第 N+3 句上 —— 看起来像「歌词比声音慢三句」，而实际上时钟是对的，
+    // 是滚动的基准点错了。这个偏差在列表前部还因为 `clamp(0)` 被藏住，
+    // 越往后越明显（2026-11-30 复查发现的）。
+    final target = _extent * 3 + idx * _extent - viewport / 2 + _extent / 2;
     final max = _controller.position.maxScrollExtent;
     final clamped = target.clamp(0.0, max <= 0 ? 0.0 : max);
     if (animate) {
