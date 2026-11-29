@@ -1,12 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../modules/module_registry.dart';
 import '../providers/music_player_provider.dart';
-import '../screens/music_screen.dart';
 
-/// 聊天页底部的紧凑播放条。
+/// 主界面 / 聊天页底部的紧凑播放条。
 ///
-/// 只负责展示和快捷控制；完整播放列表由 MusicScreen 负责。
+/// 只负责展示和快捷控制；完整播放列表由音乐模块负责。
+///
+/// ⚠️ 跳转走 [openModule] 而不是 `import 'music_screen.dart'` ——
+/// 这个组件在聊天页里也用，直接 import 会把「聊天」和「音乐」重新焊在一起
+/// （用户 2026-11-29 定的：模块之间不互相 import）。
 class MusicMiniPlayer extends StatelessWidget {
   const MusicMiniPlayer({super.key});
 
@@ -26,8 +30,7 @@ class MusicMiniPlayer extends StatelessWidget {
     return Material(
       color: isDark ? const Color(0xFF164E63) : const Color(0xFFE0F2FE),
       child: InkWell(
-        onTap: () => Navigator.push(
-            context, MaterialPageRoute(builder: (_) => const MusicScreen())),
+        onTap: () => openModule(context, 'music'),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [

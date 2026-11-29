@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../home/home_screen.dart';
 import '../providers/settings_provider.dart';
-import 'chat_screen.dart';
 import 'login_screen.dart';
 
 class SplashScreen extends StatefulWidget {
@@ -22,7 +22,13 @@ class _SplashScreenState extends State<SplashScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final sp = context.read<SettingsProvider>();
       final s = sp.settings;
-      final targetWidget = sp.isLoggedIn ? const ChatScreen() : const LoginScreen();
+      // 登录后落到**主界面**，不是聊天页。
+      //
+      // 用户 2026-11-29 定的：功能多了不代表每次打开都用聊天，所以聊天降级成
+      // 主界面上的一个模块入口（见 lib/modules/module_registry.dart）。
+      // ⚠️ 别改回 ChatScreen —— 那正是他 20:01 点出来的「app主界面没改」。
+      final targetWidget =
+          sp.isLoggedIn ? const HomeScreen() : const LoginScreen();
 
       if (!s.enableSplash) {
         // 若用户关闭了启动页，立即秒进目标页面

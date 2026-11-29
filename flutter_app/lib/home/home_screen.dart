@@ -1,0 +1,243 @@
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../modules/module_registry.dart';
+import '../providers/settings_provider.dart';
+import '../utils/app_colors.dart';
+import '../widgets/app_avatar.dart';
+import '../widgets/music_mini_player.dart';
+
+/// App 的启动落地页。
+///
+/// ## 为什么要有这一页
+///
+/// 用户 2026-11-29 定的：**登录后先到主界面，聊天降级成主界面上的一个入口**，
+/// 不再默认打开就是聊天。理由是他的原话——功能多了不代表每次打开都用聊天。
+///
+/// 之前 `splash_screen.dart` 直接 `sp.isLoggedIn ? ChatScreen() : LoginScreen()`，
+/// 于是「打开 App」和「进聊天」是同一件事，音乐、会话管理、设置全挤在聊天页的
+/// 抽屉里。加一个功能就得往那个抽屉里再塞一行。
+///
+/// ## 这一页不管业务
+///
+/// 它只做三件事：读设置显示问候、按 [appModules] 画网格、点开就 push。
+/// **不 import 任何具体页面**（那会重新把模块焊死在一起），跳转一律走
+/// [openModule]。加功能 = 改 `module_registry.dart`，这个文件不用动。
+class HomeScreen extends StatelessWidget {
+  const HomeScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final sp = context.watch<SettingsProvider>();
+    final settings = sp.settings;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final modules =
+        appModules.where((m) => m.showInGrid).toList(growable: false);
+
+    return Scaffold(
+      body: SafeArea(
+        bottom: false,
+        child: Column(
+          children: [
+            _HomeHeader(
+              isDark: isDark,
+              greeting: _greeting(settings.activeModelDisplayName),
+              account: settings.loginAccount,
+              aiAvatar: sp.aiAvatarBytes,
+              userAvatar: sp.userAvatarBytes,
+            ),
+            Expanded(
+              child: GridView.builder(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                  // 手机上一行两个，平板上按宽度自动加列。写死 2 列在平板上会变成
+                  // 两张巨卡，九宫格的意义就没了。
+                  maxCrossAxisExtent: 220,
+                  mainAxisSpacing: 12,
+                  crossAxisSpacing: 12,
+                  childAspectRatio: 1.45,
+                ),
+                itemCount: modules.length,
+                itemBuilder: (context, i) => _ModuleCard(
+                  module: modules[i],
+                  isDark: isDark,
+                ),
+              ),
+            ),
+            // 迷你播放条：只在真有歌在放/暂停时占位，否则 SizedBox.shrink。
+            // 放主界面而不是只放聊天页 —— 他现在可以在音乐模块里起播再退回主界面。
+            const MusicMiniPlayer(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 按钟点给一句问候。**不写「晚上好」以外的时间词** —— 这台机器以前出现过
+  /// 系统时钟慢 8 小时（2026-11-13），凌晨显示「下午好」会让人以为又坏了。
+  String _greeting(String modelName) {
+    final h = DateTime.now().hour;
+    final String part;
+    if (h < 5) {
+      part = '夜深了';
+    } else if (h < 11) {
+      part = '早上好';
+    } else if (h < 14) {
+      part = '中午好';
+    } else if (h < 18) {
+      part = '下午好';
+    } else {
+      part = '晚上好';
+    }
+    return modelName.isEmpty ? part : '$part · $modelName';
+  }
+}
+
+class _HomeHeader extends StatelessWidget {
+  const _HomeHeader({
+    required this.isDark,
+    required this.greeting,
+    required this.account,
+    required this.aiAvatar,
+    required this.userAvatar,
+  });
+
+  final bool isDark;
+  final String greeting;
+  final String account;
+
+  /// 头像用 `Uint8List?` 而不是 `dynamic`：AppAvatar 的入参类型就是这个，
+  /// 写成 dynamic 会把隐式转换留到运行期（analyze 也不报，静默错）。
+  final Uint8List? aiAvatar;
+  final Uint8List? userAvatar;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
+      child: Row(
+        children: [
+          AppAvatar(
+            imageBytes: aiAvatar,
+            radius: 22,
+            fallbackIcon: Icons.auto_awesome,
+            semanticLabel: 'AI 头像',
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  greeting,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.2,
+                  ),
+                ),
+                if (account.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    account,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: AppColors.faint(context),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          AppAvatar(
+            imageBytes: userAvatar,
+            radius: 20,
+            fallbackIcon: Icons.person_outline,
+            semanticLabel: '用户头像',
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ModuleCard extends StatelessWidget {
+  const _ModuleCard({required this.module, required this.isDark});
+
+  final AppModule module;
+  final bool isDark;
+
+  @override
+  Widget build(BuildContext context) {
+    // 深色下把品牌色压暗当底、亮一档当图标色；浅色反过来。直接拿纯品牌色铺满
+    // 卡片在深色主题里会刺眼（2026-11-03 那条蓝边就是这么发现的）。
+    final tint = isDark
+        ? Color.alphaBlend(module.color.withOpacity(0.22),
+            Theme.of(context).colorScheme.surface)
+        : Color.alphaBlend(module.color.withOpacity(0.10), Colors.white);
+    final iconColor = isDark
+        ? Color.lerp(module.color, Colors.white, 0.45)!
+        : module.color;
+
+    return Material(
+      color: tint,
+      borderRadius: BorderRadius.circular(18),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () => openModule(context, module.id),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? Colors.white.withOpacity(0.10)
+                      : Colors.white.withOpacity(0.85),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(module.icon, size: 20, color: iconColor),
+              ),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    module.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    module.subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: AppColors.faint(context),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
