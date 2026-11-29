@@ -68,7 +68,14 @@ class HomeScreen extends StatelessWidget {
             ),
             // 迷你播放条：只在真有歌在放/暂停时占位，否则 SizedBox.shrink。
             // 放主界面而不是只放聊天页 —— 他现在可以在音乐模块里起播再退回主界面。
-            const MusicMiniPlayer(),
+            //
+            // ⚠️ 单独包一层 `SafeArea(top: false)`（2026-11-30 复查时发现的）：
+            // 外层 SafeArea 是 `bottom: false`（让网格能滚到底），但那也意味着
+            // 这块播放条会压在**底部手势条 / 导航栏**下面 —— 它的上一首/播放/
+            // 下一首三个按钮正好在条子最右边，被手势条盖住一半时点不到。
+            // 播放条是「要点的东西」，必须避开系统手势区；网格是「滚动的东西」，
+            // 让它滚到屏幕真正底边才自然。两者取不同的边距是对的。
+            const SafeArea(top: false, child: MusicMiniPlayer()),
           ],
         ),
       ),
