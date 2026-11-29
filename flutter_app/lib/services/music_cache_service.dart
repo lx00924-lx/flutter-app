@@ -183,6 +183,11 @@ class MusicCacheService {
   ///    直接可写（App 里已经有这个权限，见 bridge_script_helper 的同款做法）。
   Future<({String? path, String? error})> exportToMusicFolder(
       MusicTrack track) async {
+    // 这个路径是 Android 的公共音乐目录。Windows 上没这条路径，而且那边本来
+    // 就不做缓存（见 MusicPlayerProvider._buildSource），走不到这里。
+    if (kIsWeb || !Platform.isAndroid) {
+      return (path: null, error: '当前平台不支持下载到音乐目录');
+    }
     final source = await cachedPathOf(track);
     if (source == null) {
       return (path: null, error: '这首歌还没缓存过，先播一遍再下载');
