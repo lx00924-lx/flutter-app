@@ -30,11 +30,32 @@ class _MusicScreenState extends State<MusicScreen> {
       appBar: AppBar(
         title: const Text('音乐'),
         actions: [
+          if (player.hasServerAccess)
+            IconButton(
+              tooltip: '刷新服务器曲库',
+              icon: player.isRefreshingLibrary
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.cloud_download_outlined),
+              onPressed: player.isRefreshingLibrary
+                  ? null
+                  : () => player.refreshServerLibrary(),
+            ),
           IconButton(
             tooltip: '清理不存在的文件',
             icon: const Icon(Icons.cleaning_services_outlined),
             onPressed:
                 player.tracks.isEmpty ? null : () => _cleanMissing(context),
+          ),
+          IconButton(
+            tooltip: '上传音乐到服务器',
+            icon: const Icon(Icons.cloud_upload_outlined),
+            onPressed: player.isBusy || !player.hasServerAccess
+                ? null
+                : () => _upload(context),
           ),
           IconButton(
             tooltip: '导入本地音乐',
@@ -64,8 +85,21 @@ class _MusicScreenState extends State<MusicScreen> {
                         track: item,
                         selected: item.id == track?.id,
                         playing: item.id == track?.id && player.isPlaying,
+                        cached: player.isCached(item),
                         onTap: () => player.playTrack(item),
                         onDelete: () => player.removeTrack(item),
+                        onDownload: () async {
+                          final saved =
+                              await player.downloadToMusicFolder(item);
+                          if (!context.mounted) return;
+                          ScaffoldMessenger.of(context)
+                            ..clearSnackBars()
+                            ..showSnackBar(SnackBar(
+                              content: Text(saved != null
+                                  ? '已保存到 $saved'
+                                  : (player.error ?? '下载失败')),
+                            ));
+                        },
                       );
                     },
                   ),
@@ -82,6 +116,20 @@ class _MusicScreenState extends State<MusicScreen> {
     ScaffoldMessenger.of(context)
       ..clearSnackBars()
       ..showSnackBar(const SnackBar(content: Text('已清理不存在的音乐文件')));
+  }
+
+  Future<void> _upload(BuildContext context) async {
+    final player = context.read<MusicPlayerProvider>();
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(const SnackBar(content: Text('正在上传，选完文件后请稍等')));
+    await player.uploadToServer();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(
+        content: Text(player.error ?? '上传完成'),
+      ));
   }
 }
 
@@ -143,10 +191,10 @@ class _MusicHero extends StatelessWidget {
                     const SizedBox(height: 6),
                     Text(
                       track == null
-                          ? '导入本地音乐，建立你的播放列表'
-                          : (track!.artist.isEmpty
-                              ? track!.fileName
-                              : track!.artist),
+                          ? '导入本地音乐，或刷新服务器曲库'
+                          : (track!.artist.isNotEmpty
+                              ? track!.artist
+                              : (track!.isServer ? '服务器曲库' : track!.fileName)),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -259,13 +307,17 @@ class _TrackTile extends StatelessWidget {
     required this.playing,
     required this.onTap,
     required this.onDelete,
+    required this.cached,
+    required this.onDownload,
   });
 
   final MusicTrack track;
   final bool selected;
   final bool playing;
+  final bool cached;
   final VoidCallback onTap;
   final VoidCallback onDelete;
+  final Future<void> Function() onDownload;
 
   @override
   Widget build(BuildContext context) {
@@ -284,23 +336,80 @@ class _TrackTile extends StatelessWidget {
               color: color),
         ),
         title: Text(track.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-        subtitle: Text(track.artist.isEmpty ? track.fileName : track.artist,
-            maxLines: 1, overflow: TextOverflow.ellipsis),
+        subtitle: Row(
+          children: [
+            Icon(
+              track.isServer ? Icons.cloud_outlined : Icons.folder_outlined,
+              size: 13,
+              color: color.withOpacity(0.7),
+            ),
+            const SizedBox(width: 4),
+            Expanded(
+              child: Text(
+                track.artist.isEmpty ? track.fileName : track.artist,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            if (cached) ...[
+              const SizedBox(width: 6),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: color.withOpacity(0.12),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text('已缓存',
+                    style: TextStyle(fontSize: 10, color: color)),
+              ),
+            ],
+          ],
+        ),
         trailing: IconButton(
-          tooltip: '从播放列表移除',
+          tooltip: '更多',
           icon: const Icon(Icons.more_vert),
           onPressed: () async {
-            final shouldRemove = await showModalBottomSheet<bool>(
+            // 两个动作放一起：下载只在服务器曲目、且已缓存时有意义；
+            // 本地文件本来就在磁盘上，不需要"下载"。
+            final canDownload = track.isServer && cached;
+            final action = await showModalBottomSheet<String>(
               context: context,
               builder: (context) => SafeArea(
-                child: ListTile(
-                  leading: const Icon(Icons.remove_circle_outline),
-                  title: const Text('从播放列表移除'),
-                  onTap: () => Navigator.pop(context, true),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (canDownload)
+                      ListTile(
+                        leading: const Icon(Icons.download_outlined),
+                        title: const Text('下载到音乐目录'),
+                        subtitle: const Text('存一份永久副本，不受缓存上限约束'),
+                        onTap: () => Navigator.pop(context, 'download'),
+                      ),
+                    if (track.isServer && !cached)
+                      const ListTile(
+                        leading: Icon(Icons.cloud_download_outlined),
+                        title: Text('先播放一遍才能下载'),
+                        subtitle: Text('第一次播放会顺手缓存整首'),
+                        enabled: false,
+                      ),
+                    ListTile(
+                      leading: const Icon(Icons.remove_circle_outline),
+                      title: const Text('从播放列表移除'),
+                      subtitle: track.isServer
+                          ? const Text('同时删掉服务器上这份')
+                          : null,
+                      onTap: () => Navigator.pop(context, 'remove'),
+                    ),
+                  ],
                 ),
               ),
             );
-            if (shouldRemove == true) onDelete();
+            if (action == 'download') {
+              await onDownload();
+            } else if (action == 'remove') {
+              onDelete();
+            }
           },
         ),
         onTap: onTap,
@@ -328,7 +437,9 @@ class _EmptyMusicLibrary extends StatelessWidget {
             const Text('播放列表还是空的',
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
             const SizedBox(height: 8),
-            const Text('从手机或电脑选择本地音频文件，音乐文件本身不会被复制。',
+            const Text(
+                '导入本地音频文件（只记路径、不复制），或者把歌上传到服务器曲库、'
+                '让它跟着账号走。',
                 textAlign: TextAlign.center),
             const SizedBox(height: 20),
             FilledButton.icon(

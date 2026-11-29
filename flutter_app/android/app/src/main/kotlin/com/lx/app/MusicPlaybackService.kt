@@ -1,0 +1,381 @@
+package com.lx.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.IBinder
+import android.support.v4.media.MediaMetadataCompat
+import android.support.v4.media.session.MediaSessionCompat
+import android.support.v4.media.session.PlaybackStateCompat
+import android.util.Log
+import android.view.KeyEvent
+import androidx.core.app.NotificationCompat
+import androidx.media.app.NotificationCompat.MediaStyle
+
+/**
+ * 音乐通知栏 + 锁屏卡片 + 耳机线控。
+ *
+ * ## 为什么是「自己写 MediaSessionCompat」而不是 audio_service
+ * 用户 2026-11-29 拍板走方案 B。理由很具体：`audio_service` 在
+ * `AudioService.java:670` 里把 `.setVisibility(VISIBILITY_PUBLIC)` **写死**了，
+ * App 里想改「锁屏是否显示歌词/封面」就得 fork 它；而这里只是
+ * [MusicNotificationBridge.lockScreenVisibility] 一个字段。
+ * 另外 Windows 端它根本不支持，而桌面歌词 / 桌面小组件都要共享同一套控制层。
+ *
+ * ## 为什么这个服务**不是**前台服务（很重要，别"顺手改好"）
+ * 用户要求：后台保活那个通知划不掉，**音乐这个要能划掉**（原话：
+ * 「我滑动通知才会消除音乐通知」）。
+ * 但 Android 13 以前的系统**不允许用户滑动前台服务通知** —— 一旦这里调
+ * `startForeground()`，这个通知就再也划不掉了，用户的要求直接失效
+ * （他的机器是 LG V60 / Android 12）。
+ * 所以这里只是一个普通已启动服务：只负责"通知长什么样"和"按钮按了告诉谁"。
+ * 进程存活由 App 既有的常驻服务 [LxForegroundService] 负责 —— 音频解码在 Dart 侧
+ * （just_audio），本来就不依赖本服务活着；本服务被系统回收时，通知和音频都照旧。
+ *
+ * ⚠️ 如果以后出现"切后台几分钟音乐断"的反馈：那是进程被回收，不是通知的问题。
+ * 修法是启动媒体前台服务，代价就是 Android 12 上这个通知再也划不掉 —— 要改先跟用户确认。
+ */
+class MusicPlaybackService : Service() {
+
+    companion object {
+        private const val TAG = "MusicPlaybackService"
+
+        /** 与既有两个通知刻意错开：2026 = 更新下载，2027 = 后台常驻。 */
+        const val NOTIFICATION_ID = 2028
+        const val CHANNEL_ID = "lx_app_music_channel"
+
+        const val ACTION_DISMISS = "com.lx.app.music.DISMISS"
+        const val ACTION_CONTROL = "com.lx.app.music.CONTROL"
+        const val EXTRA_COMMAND = "command"
+
+        /** 当前活着的实例（未运行时为 null）。刷新通知走这里。 */
+        @Volatile
+        private var instance: MusicPlaybackService? = null
+
+        /** 确保服务在跑；已经在跑就什么都不做（不重复 startService）。 */
+        fun ensure(context: Context) {
+            if (instance != null) return
+            try {
+                context.startService(Intent(context, MusicPlaybackService::class.java))
+            } catch (e: Exception) {
+                Log.w(TAG, "启动音乐服务失败: ${e.localizedMessage}")
+            }
+        }
+
+        /** 让通知按 [MusicNotificationBridge] 里的最新状态重画一次。 */
+        fun refresh(context: Context) {
+            instance?.refreshNotification()
+                ?: Log.d(TAG, "音乐服务未运行，忽略刷新")
+        }
+
+        /** 用户划掉通知 / 停止播放时调用：撤通知并结束服务。 */
+        fun dismiss(context: Context) {
+            try {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.cancel(NOTIFICATION_ID)
+            } catch (e: Exception) {
+                Log.w(TAG, "撤销音乐通知失败: ${e.localizedMessage}")
+            }
+            try {
+                context.stopService(Intent(context, MusicPlaybackService::class.java))
+            } catch (e: Exception) {
+                Log.w(TAG, "停止音乐服务失败: ${e.localizedMessage}")
+            }
+        }
+    }
+
+    private var session: MediaSessionCompat? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        createChannel()
+        createSession()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 通知是否显示由 bridge 里的 hasTrack 决定；没歌就什么都不画。
+        if (MusicNotificationBridge.hasTrack) {
+            postNotification()
+        }
+        // 不用 START_STICKY：这是纯界面组件，被杀掉后不该自己诈尸，
+        // 下一次播放会重新 ensure() 拉起来。
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        instance = null
+        try {
+            session?.isActive = false
+            session?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "释放 MediaSession 失败: ${e.localizedMessage}")
+        }
+        session = null
+        super.onDestroy()
+    }
+
+    // ==================== MediaSession ====================
+
+    /**
+     * 建立会话。这一个会话同时支撑四个界面（用户要的"一处注册、到处可控"）：
+     * 通知栏卡片、锁屏卡片、音量键浮层的"正在播放"、蓝牙耳机线控。
+     */
+    private fun createSession() {
+        if (session != null) return
+        val s = MediaSessionCompat(this, "LxAI.Music")
+        s.setFlags(
+            // 两个 flag 都要：
+            // - HANDLES_MEDIA_BUTTONS：硬件媒体键 / 蓝牙耳机 / 车机按键由系统直接
+            //   派发到这个会话（API 21+ 的规范路径）。
+            // - HANDLES_TRANSPORT_CONTROLS：通知栏与锁屏上的播放控制走同一个回调。
+            //
+            // ⚠️ 不要再另外注册一个收 ACTION_MEDIA_BUTTON 的广播 —— 那正是
+            // 「按一下跳两首」的来源：系统既派发给会话、又派发给广播。
+            // 下面 MusicControlReceiver 只接通知按钮和划掉事件，不碰媒体键。
+            MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS or
+                MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS
+        )
+        s.setCallback(object : MediaSessionCompat.Callback() {
+            override fun onPlay() = command(MusicNotificationBridge.CMD_PLAY)
+            override fun onPause() = command(MusicNotificationBridge.CMD_PAUSE)
+            override fun onSkipToNext() = command(MusicNotificationBridge.CMD_NEXT)
+            override fun onSkipToPrevious() = command(MusicNotificationBridge.CMD_PREV)
+            override fun onStop() = command(MusicNotificationBridge.CMD_STOP)
+            override fun onSeekTo(pos: Long) =
+                MusicNotificationBridge.sendCommand(MusicNotificationBridge.CMD_SEEK, pos)
+        })
+        s.setSessionActivity(openAppIntent())
+        s.isActive = true
+        session = s
+        pushState()
+    }
+
+    private fun command(cmd: String) {
+        MusicNotificationBridge.sendCommand(cmd)
+    }
+
+    /** 把当前曲目与播放进度推进会话（锁屏、蓝牙、系统浮层都读这一份）。 */
+    private fun pushState() {
+        val s = session ?: return
+        val playing = MusicNotificationBridge.isPlaying
+        val position = MusicNotificationBridge.positionMs
+        val duration = MusicNotificationBridge.durationMs
+
+        val builder = PlaybackStateCompat.Builder().setActions(
+            PlaybackStateCompat.ACTION_PLAY or
+                PlaybackStateCompat.ACTION_PAUSE or
+                PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+                PlaybackStateCompat.ACTION_SEEK_TO or
+                PlaybackStateCompat.ACTION_STOP
+        )
+        builder.setState(
+            if (playing) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
+            position,
+            // 给系统一个播放速率，它就能自己把进度条往前推 —— 我们不必每秒回传一次。
+            if (playing) 1.0f else 0.0f
+        )
+        s.setPlaybackState(builder.build())
+
+        val meta = MediaMetadataCompat.Builder()
+            .putString(MediaMetadataCompat.METADATA_KEY_TITLE, MusicNotificationBridge.title)
+            .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, MusicNotificationBridge.artist)
+            .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, duration)
+        s.setMetadata(meta.build())
+    }
+
+    // ==================== 通知 ====================
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "音乐播放",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "显示当前播放的歌曲与播放控制"
+            setShowBadge(false)
+            enableVibration(false)
+            setSound(null, null)
+            // 通知栏里不要那行"XX 正在后台运行"似的提示
+            setShowBadge(false)
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(channel)
+    }
+
+    /** 按钮用广播而不是直接调方法：这样 App 被划掉、进程还在时按钮依然有效。 */
+    private fun controlIntent(cmd: String): PendingIntent {
+        val intent = Intent(this, MusicControlReceiver::class.java).apply {
+            action = ACTION_CONTROL
+            putExtra(EXTRA_COMMAND, cmd)
+        }
+        return PendingIntent.getBroadcast(
+            this,
+            cmd.hashCode(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun openAppIntent(): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        return PendingIntent.getActivity(
+            this,
+            0,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    /** 用户划掉通知 → 只是把这次播放收起来（不改变"暂停不消失"这条）。 */
+    private fun dismissIntent(): PendingIntent {
+        val intent = Intent(this, MusicControlReceiver::class.java).apply {
+            action = ACTION_DISMISS
+        }
+        return PendingIntent.getBroadcast(
+            this,
+            1,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun refreshNotification() {
+        pushState()
+        if (MusicNotificationBridge.hasTrack) {
+            postNotification()
+        } else {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(NOTIFICATION_ID)
+        }
+    }
+
+    private fun postNotification() {
+        val playing = MusicNotificationBridge.isPlaying
+        val title = MusicNotificationBridge.title.ifEmpty { "未知曲目" }
+        val artist = MusicNotificationBridge.artist
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_music)
+            .setContentTitle(title)
+            .setContentText(artist)
+            .setContentIntent(openAppIntent())
+            .setDeleteIntent(dismissIntent())
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            // ⚠️ 必须 false：ongoing 的通知划不掉，而用户明确要求这个能划掉。
+            .setOngoing(false)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setVisibility(MusicNotificationBridge.lockScreenVisibility)
+            .addAction(
+                R.drawable.ic_music_prev,
+                "上一首",
+                controlIntent(MusicNotificationBridge.CMD_PREV)
+            )
+            .addAction(
+                if (playing) R.drawable.ic_music_pause else R.drawable.ic_music_play,
+                if (playing) "暂停" else "播放",
+                controlIntent(if (playing) MusicNotificationBridge.CMD_PAUSE else MusicNotificationBridge.CMD_PLAY)
+            )
+            .addAction(
+                R.drawable.ic_music_next,
+                "下一首",
+                controlIntent(MusicNotificationBridge.CMD_NEXT)
+            )
+
+        if (MusicNotificationBridge.durationMs > 0) {
+            builder.setProgress(
+                MusicNotificationBridge.durationMs.toInt(),
+                MusicNotificationBridge.positionMs.toInt().coerceIn(
+                    0,
+                    MusicNotificationBridge.durationMs.toInt()
+                ),
+                false
+            )
+        }
+
+        val style = MediaStyle()
+            .setMediaSession(session?.sessionToken)
+            // 收起态（小通知）里显示这三个按钮，顺序对应上面 addAction 的顺序
+            .setShowActionsInCompactView(0, 1, 2)
+
+        builder.setStyle(style)
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIFICATION_ID, builder.build())
+    }
+}
+
+/**
+ * 通知按钮 / 耳机线控 / 划掉通知 的统一入口。
+ *
+ * 全部只做一件事：把命令转给 [MusicNotificationBridge]，由 Dart 侧唯一的播放器
+ * （`MusicPlayerProvider`）执行。**这里不碰播放状态**，避免出现双真相。
+ */
+class MusicControlReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        when (intent.action) {
+            MusicPlaybackService.ACTION_CONTROL -> {
+                val cmd = intent.getStringExtra(MusicPlaybackService.EXTRA_COMMAND) ?: return
+                MusicNotificationBridge.sendCommand(cmd)
+            }
+            MusicPlaybackService.ACTION_DISMISS -> {
+                // 划掉通知 = 结束这次播放：通知没了还留着声音，用户就找不到入口关它了。
+                MusicNotificationBridge.sendCommand(MusicNotificationBridge.CMD_STOP)
+                MusicPlaybackService.dismiss(context)
+            }
+            Intent.ACTION_MEDIA_BUTTON -> {
+                // ⚠️ 正常情况下走不到这里：Manifest 里这个 receiver **没有**声明
+                // ACTION_MEDIA_BUTTON（媒体键由上面的 MediaSession 直接收）。
+                // 保留分支只是为了让"哪天有人把 filter 加回去"时行为可预期，
+                // 而不是静默变成双击。
+                @Suppress("DEPRECATION")
+                val event: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                }
+                if (event == null) return
+                if (event.action != KeyEvent.ACTION_DOWN) return
+                // ⚠️ 只处理按下：拒绝按下+抬起各触发一次（那是"按一下跳两首"的来源）。
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                    KeyEvent.KEYCODE_HEADSETHOOK -> MusicNotificationBridge.sendCommand(
+                        MusicNotificationBridge.CMD_TOGGLE
+                    )
+                    KeyEvent.KEYCODE_MEDIA_PLAY -> MusicNotificationBridge.sendCommand(
+                        MusicNotificationBridge.CMD_PLAY
+                    )
+                    KeyEvent.KEYCODE_MEDIA_PAUSE -> MusicNotificationBridge.sendCommand(
+                        MusicNotificationBridge.CMD_PAUSE
+                    )
+                    KeyEvent.KEYCODE_MEDIA_NEXT -> MusicNotificationBridge.sendCommand(
+                        MusicNotificationBridge.CMD_NEXT
+                    )
+                    KeyEvent.KEYCODE_MEDIA_PREVIOUS -> MusicNotificationBridge.sendCommand(
+                        MusicNotificationBridge.CMD_PREV
+                    )
+                    KeyEvent.KEYCODE_MEDIA_STOP -> MusicNotificationBridge.sendCommand(
+                        MusicNotificationBridge.CMD_STOP
+                    )
+                    else -> Unit
+                }
+            }
+        }
+    }
+}

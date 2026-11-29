@@ -1,60 +1,189 @@
 import 'dart:io';
 
-/// 本地音乐曲目。
+/// 曲目来源。
 ///
-/// 第一版只保存用户选中的本地路径，不复制音频文件，避免悄悄占用一份大空间。
-/// 后续接系统媒体库或网络音乐时，可以在这里扩展 sourceType，而不改播放器 UI。
+/// 用户 2026-11-29 定的口径是「**一个曲库、多个来源**」：歌可以存在服务器上，
+/// 也可以是他设备上的本地文件，界面上是同一条列表，不该是两套播放器。
+enum MusicSource {
+  /// 设备上的文件（导入时记下路径，不复制）。
+  local,
+
+  /// 服务器曲库里的文件（按需流式播放 + 首播缓存）。
+  server,
+}
+
+/// 一首曲目。
+///
+/// 两种来源共用这一个模型，播放器按 [source] 分派 —— 这样界面上那一份列表、
+/// 那一套 上一首/下一首/随机/循环 都不需要区分来源。
 class MusicTrack {
   final String id;
+  final MusicSource source;
+
+  /// 本地文件的绝对路径。服务器曲目在「还没缓存」时是空串。
   final String path;
+
   final String title;
   final String artist;
+  final String album;
   final DateTime addedAt;
+
+  /// 服务器曲目：服务端 `music_tracks.id`。
+  final String serverId;
+
+  /// 服务器曲目：带票据的播放地址（相对路径，拼在 baseUrl 后面）。
+  ///
+  /// ⚠️ 票据 6 小时后过期。播放前若发现过期会先刷新列表拿新票据 ——
+  /// 直接拿旧 URL 去播会得到 403，而播放器的报错只是一句「source error」，
+  /// 看不出是票据过期。
+  final String streamPath;
+  final DateTime? ticketExpiresAt;
+
+  /// 内容哈希。服务器曲目用它做缓存键（换设备 / 重装 App 都能命中同一份缓存）；
+  /// 本地文件暂时留空。
+  final String sha256;
+
+  final String mime;
+  final int sizeBytes;
+  final Duration? duration;
 
   const MusicTrack({
     required this.id,
+    this.source = MusicSource.local,
     required this.path,
     required this.title,
     this.artist = '',
+    this.album = '',
     required this.addedAt,
+    this.serverId = '',
+    this.streamPath = '',
+    this.ticketExpiresAt,
+    this.sha256 = '',
+    this.mime = '',
+    this.sizeBytes = 0,
+    this.duration,
   });
 
-  bool get exists => File(path).existsSync();
+  bool get isServer => source == MusicSource.server;
+
+  /// 本地文件是否存在。服务器曲目恒为 false（文件在服务器上，不在本地）。
+  bool get exists => !isServer && File(path).existsSync();
+
+  /// 票据是否还有至少 10 分钟可用 —— 留出余量，避免唱到一半过期。
+  bool get ticketUsable {
+    if (!isServer) return true;
+    final exp = ticketExpiresAt;
+    if (exp == null) return streamPath.isNotEmpty;
+    return DateTime.now().isBefore(exp.subtract(const Duration(minutes: 10)));
+  }
 
   String get fileName {
     final normalized = path.replaceAll('\\', '/');
+    if (normalized.isEmpty) return title;
     return normalized.split('/').last;
   }
 
   MusicTrack copyWith({
+    String? path,
     String? title,
     String? artist,
+    String? album,
+    String? streamPath,
+    DateTime? ticketExpiresAt,
+    Duration? duration,
   }) {
     return MusicTrack(
       id: id,
-      path: path,
+      source: source,
+      path: path ?? this.path,
       title: title ?? this.title,
       artist: artist ?? this.artist,
+      album: album ?? this.album,
       addedAt: addedAt,
+      serverId: serverId,
+      streamPath: streamPath ?? this.streamPath,
+      ticketExpiresAt: ticketExpiresAt ?? this.ticketExpiresAt,
+      sha256: sha256,
+      mime: mime,
+      sizeBytes: sizeBytes,
+      duration: duration ?? this.duration,
     );
   }
 
   Map<String, dynamic> toMap() => {
         'id': id,
+        'source': source.name,
         'path': path,
         'title': title,
         'artist': artist,
+        'album': album,
         'addedAt': addedAt.toIso8601String(),
+        'serverId': serverId,
+        'streamPath': streamPath,
+        'ticketExpiresAt': ticketExpiresAt?.toIso8601String() ?? '',
+        'sha256': sha256,
+        'mime': mime,
+        'sizeBytes': sizeBytes,
+        'durationMs': duration?.inMilliseconds ?? 0,
       };
 
   factory MusicTrack.fromMap(Map<dynamic, dynamic> map) {
     final rawDate = map['addedAt']?.toString() ?? '';
+    final rawSource = map['source']?.toString() ?? '';
+    final source = rawSource == MusicSource.server.name
+        ? MusicSource.server
+        : MusicSource.local;
+    final rawTicket = map['ticketExpiresAt']?.toString() ?? '';
+    final rawDuration = map['durationMs'];
+    final durationMs = rawDuration is int
+        ? rawDuration
+        : int.tryParse(rawDuration?.toString() ?? '') ?? 0;
+    final rawSize = map['sizeBytes'];
+    final size = rawSize is int ? rawSize : int.tryParse(rawSize?.toString() ?? '') ?? 0;
     return MusicTrack(
       id: map['id']?.toString() ?? '',
+      source: source,
       path: map['path']?.toString() ?? '',
       title: map['title']?.toString() ?? '未命名歌曲',
       artist: map['artist']?.toString() ?? '',
+      album: map['album']?.toString() ?? '',
       addedAt: DateTime.tryParse(rawDate) ?? DateTime.now(),
+      serverId: map['serverId']?.toString() ?? '',
+      streamPath: map['streamPath']?.toString() ?? '',
+      ticketExpiresAt: rawTicket.isEmpty ? null : DateTime.tryParse(rawTicket),
+      sha256: map['sha256']?.toString() ?? '',
+      mime: map['mime']?.toString() ?? '',
+      sizeBytes: size,
+      duration: durationMs > 0 ? Duration(milliseconds: durationMs) : null,
+    );
+  }
+
+  /// 服务器返回的那一条 → 模型。`uploadedAt` 由服务端给毫秒时间戳。
+  factory MusicTrack.fromServerJson(Map<String, dynamic> json) {
+    final createdMs = (json['createdAt'] as num?)?.toInt() ?? 0;
+    final expMs = (json['ticketExpiresAt'] as num?)?.toInt() ?? 0;
+    final durationMs = (json['durationMs'] as num?)?.toInt() ?? 0;
+    final serverId = json['id']?.toString() ?? '';
+    return MusicTrack(
+      // 本地主键与服务端 id 分开：同一首歌在两次「列表刷新」之间要能被认成同一项，
+      // 所以 id 直接用 `server:<id>` 这种稳定前缀，而不是每次生成新 UUID。
+      id: 'server:$serverId',
+      source: MusicSource.server,
+      path: '',
+      title: json['title']?.toString() ?? '未命名歌曲',
+      artist: json['artist']?.toString() ?? '',
+      album: json['album']?.toString() ?? '',
+      addedAt: createdMs > 0
+          ? DateTime.fromMillisecondsSinceEpoch(createdMs)
+          : DateTime.now(),
+      serverId: serverId,
+      streamPath: json['streamUrl']?.toString() ?? '',
+      ticketExpiresAt:
+          expMs > 0 ? DateTime.fromMillisecondsSinceEpoch(expMs) : null,
+      sha256: json['sha256']?.toString() ?? '',
+      mime: json['mime']?.toString() ?? '',
+      sizeBytes: (json['size'] as num?)?.toInt() ?? 0,
+      duration: durationMs > 0 ? Duration(milliseconds: durationMs) : null,
     );
   }
 }

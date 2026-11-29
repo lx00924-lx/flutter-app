@@ -49,7 +49,27 @@ dependencies:
   # 这里显式声明以便直接调用（不新增下载）。
   image: ^4.10.1
   record: ^5.2.0
+  # 语音消息播放与 TTS 预览仍走 audioplayers（这里不动它）。
   audioplayers: ^6.0.0
+  # 音乐播放器专用引擎（2026-11-29 起）。
+  #
+  # 为什么不用 audioplayers 播歌：它没有「播放队列 / 单个播放器长期持有源」的模型，
+  # 而且我们要的下一步是**自己写 Kotlin MediaSessionCompat**（方案 B，用户拍板），
+  # just_audio 暴露了 `audio_session` + 精确的位置流，接 MediaSession 更直接。
+  #
+  # Windows 端：just_audio_windows 建在 Windows.Media.Playback.MediaPlayer 上，
+  # 但它**故意关掉了 SMTC**（player.hpp:233 `CommandManager().IsEnabled(false)`）——
+  # 所以 Windows 的媒体控制（硬件媒体键 / 音量浮层）要我们自己写 WinRT shim，
+  # 不能指望这个包。这一点别忘，否则会以为"装了就有"。
+  just_audio: ^0.10.6
+  just_audio_windows: ^0.2.4
+  # 音频焦点与会话配置（just_audio 的传递依赖，这里显式声明以便直接调用）。
+  #
+  # 不做这一步的后果很具体：来电/微信语音打进来时音乐不会自动压低或暂停，
+  # 播完也不会把焦点还回去；而且部分 ROM 上系统不认为"这是一个音乐 App"，
+  # 通知栏卡片和锁屏卡片的表现在不同机器上不一致。
+  # 配置入口是 `AudioSessionConfiguration.music()`，见 MusicPlayerProvider.init。
+  audio_session: ^0.2.4
   flutter_tts: ^4.2.2
   mobile_scanner: ^5.2.3
   flutter_local_notifications: ^22.3.1

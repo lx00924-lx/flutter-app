@@ -92,8 +92,14 @@ void main() async {
     MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => SettingsProvider()),
-        ChangeNotifierProvider(
-          create: (_) => MusicPlayerProvider()..init(),
+        // 音乐播放器要读设置（缓存上限、锁屏可见性、账号身份），所以是 ProxyProvider：
+        // 它监听 SettingsProvider 的变化，但不重建自己（`update` 里 `previous ?? ...`
+        // 那行的意思就是"只创建一次，之后只靠监听"）—— 重建播放器会把正在放的歌停掉。
+        ChangeNotifierProxyProvider<SettingsProvider, MusicPlayerProvider>(
+          create: (ctx) =>
+              MusicPlayerProvider(settings: ctx.read<SettingsProvider>())..init(),
+          update: (ctx, settings, previous) =>
+              previous ?? (MusicPlayerProvider(settings: settings)..init()),
         ),
         ChangeNotifierProxyProvider<SettingsProvider, ChatProvider>(
           create: (ctx) => ChatProvider(ctx.read<SettingsProvider>()),

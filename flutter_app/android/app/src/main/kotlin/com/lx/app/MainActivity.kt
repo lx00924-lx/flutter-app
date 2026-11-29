@@ -23,6 +23,7 @@ import java.io.File
 
 class MainActivity: FlutterActivity() {
     private val CHANNEL = "com.lx.app/app_launcher"
+    private val MUSIC_CHANNEL = "com.lx.app/music_notification"
     private val NOTIFICATION_CHANNEL_ID = "lx_app_update_channel"
     private val NOTIFICATION_ID = 2026
     private val NOTIFICATION_PERMISSION_REQUEST_CODE = 1002
@@ -42,6 +43,7 @@ class MainActivity: FlutterActivity() {
             io.flutter.embedding.engine.dart.DartExecutor.DartEntrypoint.createDefault()
         )
         setupMethodChannel(engine)
+        setupMusicChannel(engine)
         FlutterEngineCache.getInstance().put(LxEngine.MAIN_ENGINE_ID, engine)
         return engine
     }
@@ -52,6 +54,66 @@ class MainActivity: FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         setupMethodChannel(flutterEngine)
+        setupMusicChannel(flutterEngine)
+    }
+
+    /**
+     * 音乐通知栏的双向通道。
+     *
+     * 两边各管一半，谁都不要越界：
+     * - Dart → 原生：`updateState`（换歌/暂停/进度）、`dismiss`、`setLockScreenVisible`；
+     * - 原生 → Dart：`onMusicCommand`（通知栏按钮、锁屏、蓝牙耳机线控）。
+     *
+     * 状态本身**只存在 Dart 侧**（`MusicPlayerProvider`）。原生不存一份播放状态，
+     * 只存"要画成什么样"的显示快照 —— 否则会出现「通知栏显示在放、其实没声音」。
+     */
+    private fun setupMusicChannel(flutterEngine: FlutterEngine) {
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MUSIC_CHANNEL)
+        // 交给中转站：服务与广播都只认它，不直接碰这个 channel 实例
+        // （App 重启后引擎换了，channel 也跟着换，中转站里的引用要同步更新）。
+        MusicNotificationBridge.channel = channel
+
+        channel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "isSupported" -> result.success(true)
+                "updateState" -> {
+                    val hasTrack = call.argument<Boolean>("hasTrack") ?: false
+                    MusicNotificationBridge.applyState(
+                        hasTrack = hasTrack,
+                        title = call.argument<String>("title") ?: "",
+                        artist = call.argument<String>("artist") ?: "",
+                        isPlaying = call.argument<Boolean>("isPlaying") ?: false,
+                        durationMs = (call.argument<Number>("durationMs") ?: 0).toLong(),
+                        positionMs = (call.argument<Number>("positionMs") ?: 0).toLong(),
+                    )
+                    if (hasTrack) {
+                        // 先 ensure（服务没跑就拉起来），再刷新。顺序不能反：
+                        // 服务不在时 refresh 是空操作，通知就永远不会出现。
+                        MusicPlaybackService.ensure(this)
+                        MusicPlaybackService.refresh(this)
+                    } else {
+                        MusicPlaybackService.dismiss(this)
+                    }
+                    result.success(true)
+                }
+                "dismiss" -> {
+                    MusicNotificationBridge.clear()
+                    MusicPlaybackService.dismiss(this)
+                    result.success(true)
+                }
+                "setLockScreenVisible" -> {
+                    val visible = call.argument<Boolean>("visible") ?: true
+                    // 锁屏可见性只有两档够用：PUBLIC 显示歌名，SECRET 只显示"正在播放"。
+                    // 不提供 PRIVATE（那在锁屏上仍然显示歌名，语义反而更绕）。
+                    MusicNotificationBridge.lockScreenVisibility =
+                        if (visible) NotificationCompat.VISIBILITY_PUBLIC
+                        else NotificationCompat.VISIBILITY_SECRET
+                    MusicPlaybackService.refresh(this)
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
     }
 
     private fun setupMethodChannel(flutterEngine: FlutterEngine) {

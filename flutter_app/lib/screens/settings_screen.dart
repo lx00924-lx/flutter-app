@@ -339,6 +339,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 16),
 
+          // --- 音乐 ---
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Text(
+              '音乐',
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.bold,
+                color: AppColors.secondary(context),
+              ),
+            ),
+          ),
+          Card(
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.sd_storage_outlined,
+                      color: Color(0xFF0284C7)),
+                  title: const Text('音乐缓存上限'),
+                  subtitle: Text(
+                    s.musicCacheCapMb <= 0
+                        ? '不限（听过的歌一直留着）'
+                        : '${s.musicCacheCapMb} MB，超了按最久没听的删',
+                  ),
+                  trailing: const Icon(Icons.arrow_forward_ios, size: 14),
+                  onTap: () => _pickMusicCacheCap(settingsProvider),
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.lock_outline,
+                      color: Color(0xFF0284C7)),
+                  title: const Text('锁屏显示歌名'),
+                  subtitle: const Text('关掉后锁屏只显示"有媒体在播放"，不露歌名'),
+                  value: s.musicShowOnLockScreen,
+                  onChanged: settingsProvider.setMusicShowOnLockScreen,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+
           // --- 后台运行与通知（手机端专属：电脑端不需要这些系统授权）---
           const _BackgroundPermissionCard(),
           const SizedBox(height: 16),
@@ -522,6 +565,51 @@ class _SettingsScreenState extends State<SettingsScreen> {
         onTap: onTap,
       ),
     );
+  }
+
+  /// 让用户挑音乐缓存上限。
+  ///
+  /// 给的是「档位」而不是输入框：绝大多数人只会想"别占太多"，手输数字还得
+  /// 先琢磨 1 GB 是多少 MB。档位不够用时再说，别一开始就做成滑块。
+  Future<void> _pickMusicCacheCap(SettingsProvider sp) async {
+    // 单位 MB。0 放最前面（最省心），其余按容量递增。
+    const options = <int>[0, 128, 256, 512, 1024, 2048, 4096];
+    final current = sp.settings.musicCacheCapMb;
+    final picked = await showModalBottomSheet<int>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(20, 16, 20, 8),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('音乐缓存上限',
+                      style: TextStyle(
+                          fontSize: 16, fontWeight: FontWeight.w700)),
+                ),
+              ),
+              for (final mb in options)
+                ListTile(
+                  title: Text(mb == 0 ? '不限' : '$mb MB'),
+                  subtitle: mb == 0
+                      ? const Text('听过的歌一直留着，不会被自动清掉')
+                      : (mb == 512
+                          ? const Text('默认值，约一百多首歌')
+                          : null),
+                  trailing: mb == current
+                      ? const Icon(Icons.check, color: Color(0xFF0284C7))
+                      : null,
+                  onTap: () => Navigator.pop(ctx, mb),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked != null) sp.setMusicCacheCapMb(picked);
   }
 }
 

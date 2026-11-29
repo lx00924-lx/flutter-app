@@ -357,6 +357,24 @@ class SettingsProvider extends ChangeNotifier {
     _save();
   }
 
+  /// 音乐缓存上限（MB）。0 = 不限。
+  ///
+  /// 收到负数一律当 0（不限），不做静默夹到某个"最小值" —— 用户想要的就是
+  /// 「别管它」，给他塞个 64 MB 的隐形地板会变成"明明选了不限却还在删歌"。
+  void setMusicCacheCapMb(int mb) {
+    final next = mb < 0 ? 0 : mb;
+    if (_settings.musicCacheCapMb == next) return;
+    _settings.musicCacheCapMb = next;
+    _save();
+  }
+
+  /// 音乐通知是否在锁屏上显示歌名。
+  void setMusicShowOnLockScreen(bool visible) {
+    if (_settings.musicShowOnLockScreen == visible) return;
+    _settings.musicShowOnLockScreen = visible;
+    _save();
+  }
+
   /// 显式设置自动朗读状态
   void setAutoSpeakResponse(bool enabled) {
     if (_settings.autoSpeakResponse != enabled) {

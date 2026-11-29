@@ -1,43 +1,47 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math';
 
-import 'package:audioplayers/audioplayers.dart';
+import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
+import 'package:just_audio/just_audio.dart';
 
 import '../models/music_track.dart';
+import '../services/music_api_service.dart';
+import '../services/music_cache_service.dart';
 import '../services/music_library_service.dart';
+import '../services/music_notification_service.dart';
+import 'settings_provider.dart';
 
 enum MusicRepeatMode { all, one, off }
 
 /// 音乐模块的唯一状态源。
 ///
-/// UI、通知栏、桌面歌词和悬浮窗以后都从这里读状态，互相不直接操作 AudioPlayer。
+/// 界面、通知栏、桌面歌词、小组件以后都从这里读状态，谁都不直接操作播放器。
+///
+/// 为什么从 `audioplayers` 换到 `just_audio`：需要 **边播边缓存** 这件事。
+/// `just_audio` 的 LockCachingAudioSource 能在播放的同时把整首下到本地文件，
+/// 而且第二次进来直接读缓存文件（`request()` 里 `cacheFile.existsSync()` 那条分支），
+/// 零网络。`audioplayers` 没有等价能力，自己实现等于重写一个 HTTP 代理。
+/// `audioplayers` 仍留给语音消息和 TTS —— 那两处不需要缓存，别动它们。
 class MusicPlayerProvider extends ChangeNotifier {
-  MusicPlayerProvider({MusicLibraryService? library})
-      : _library = library ?? MusicLibraryService.instance {
-    _player.onPlayerStateChanged.listen((state) {
-      _playerState = state;
-      notifyListeners();
-    });
-    _player.onDurationChanged.listen((value) {
-      _duration = value;
-      notifyListeners();
-    });
-    _player.onPositionChanged.listen((value) {
-      _position = value;
-      notifyListeners();
-    });
-    _player.onPlayerComplete.listen((_) {
-      unawaited(_advanceAfterCompletion());
-    });
+  MusicPlayerProvider({required SettingsProvider settings})
+      : _settings = settings {
+    _settings.addListener(_onSettingsChanged);
+    _player.playerStateStream.listen(_onPlayerState);
+    _player.positionStream.listen(_onPosition);
+    _player.durationStream.listen(_onDuration);
   }
 
-  final MusicLibraryService _library;
+  final SettingsProvider _settings;
+  final MusicLibraryService _library = MusicLibraryService.instance;
+  final MusicCacheService _cache = MusicCacheService.instance;
   final AudioPlayer _player = AudioPlayer();
 
   List<MusicTrack> _tracks = [];
   int _currentIndex = -1;
-  PlayerState _playerState = PlayerState.stopped;
+  bool _playing = false;
+  ProcessingState _processing = ProcessingState.idle;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
   double _volume = 1.0;
@@ -45,6 +49,8 @@ class MusicPlayerProvider extends ChangeNotifier {
   bool _shuffle = false;
   bool _initialized = false;
   bool _busy = false;
+  bool _refreshingLibrary = false;
+  bool _handlingCompletion = false;
   String? _error;
 
   List<MusicTrack> get tracks => List.unmodifiable(_tracks);
@@ -53,16 +59,23 @@ class MusicPlayerProvider extends ChangeNotifier {
       _currentIndex >= 0 && _currentIndex < _tracks.length
           ? _tracks[_currentIndex]
           : null;
-  PlayerState get playerState => _playerState;
-  bool get isPlaying => _playerState == PlayerState.playing;
-  bool get isPaused => _playerState == PlayerState.paused;
+  bool get isPlaying => _playing;
+  bool get isPaused => !_playing && _processing == ProcessingState.ready;
+  bool get isBuffering => _processing == ProcessingState.buffering ||
+      _processing == ProcessingState.loading;
   bool get isBusy => _busy;
+  bool get isRefreshingLibrary => _refreshingLibrary;
   Duration get position => _position;
   Duration get duration => _duration;
   double get volume => _volume;
   MusicRepeatMode get repeatMode => _repeatMode;
   bool get shuffle => _shuffle;
   String? get error => _error;
+
+  /// 当前账号能不能用服务器曲库（没登录 / 没会话 id 就只能播本地文件）。
+  bool get hasServerAccess =>
+      _settings.settings.loginAccount.trim().isNotEmpty &&
+      _settings.settings.clientSessionId.trim().isNotEmpty;
 
   Future<void> init() async {
     if (_initialized) return;
@@ -76,23 +89,182 @@ class MusicPlayerProvider extends ChangeNotifier {
       _error = '音乐库读取失败：$e';
       debugPrint('[Music] init failed: $e');
     }
+
+    // 音频焦点：不加这一步，来电/别的 App 响的时候我们不会让路，
+    // 表现成"打电话时音乐还在放、挂断后两边都哑"。
+    try {
+      final session = await AudioSession.instance;
+      await session.configure(const AudioSessionConfiguration.music());
+    } catch (e) {
+      debugPrint('[Music] 音频会话配置失败: $e');
+    }
+
+    await MusicNotificationService.instance.init();
+    MusicNotificationService.instance.onCommand = _handleNotificationCommand;
+    await _applySettings();
+    await _enforceCacheCap();
+    await refreshCacheFlags();
+
     notifyListeners();
+    _syncNotification(force: true);
   }
 
+  // ---------------------------------------------------------------- 曲库操作
+
+  /// 从设备上选文件加入曲库（只记路径，不复制音频）。
   Future<void> importFiles() async {
+    if (_busy) return;
     _clearError();
+    _busy = true;
+    notifyListeners();
     try {
       final added = await _library.pickAudioFiles();
       if (added.isNotEmpty) {
         _tracks = _library.loadTracks();
-        notifyListeners();
       }
     } catch (e) {
       _error = '选择音乐失败：$e';
       debugPrint('[Music] import failed: $e');
+    } finally {
+      _busy = false;
       notifyListeners();
     }
   }
+
+  /// 把本地文件传到服务器曲库。
+  ///
+  /// 传上去之后那首歌就从"本地文件"变成"服务器曲目"（另一条记录），
+  /// 本地那条**不删** —— 用户可能就想两台设备各留一份。
+  Future<void> uploadToServer() async {
+    if (_busy) return;
+    final userId = _settings.settings.loginAccount.trim();
+    final sid = _settings.settings.clientSessionId.trim();
+    if (userId.isEmpty || sid.isEmpty) {
+      _error = '需要先登录才能上传到服务器曲库';
+      notifyListeners();
+      return;
+    }
+    _clearError();
+    _busy = true;
+    notifyListeners();
+    try {
+      final files = await MusicApiService.instance.pickAudioFiles();
+      if (files.isEmpty) return;
+      final result = await MusicApiService.instance.upload(
+        userId: userId,
+        clientSessionId: sid,
+        files: files,
+      );
+      if (result.uploaded.isNotEmpty) {
+        await refreshServerLibrary(silent: true);
+      }
+      if (result.failed.isNotEmpty) {
+        _error = '${result.failed.length} 个文件上传失败：${result.failed.join('、')}';
+      }
+    } catch (e) {
+      _error = '上传失败：$e';
+      debugPrint('[Music] upload failed: $e');
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  /// 从服务器拉曲库列表（同时把新票据带回来）。
+  ///
+  /// 每次拉列表服务端都会重新签播放票据，所以"票据快过期"的解法就是调这里，
+  /// 而不是自己造一个刷新票据的接口 —— 少一条链路就少一处能不一致的地方。
+  Future<void> refreshServerLibrary({bool silent = false}) async {
+    final userId = _settings.settings.loginAccount.trim();
+    final sid = _settings.settings.clientSessionId.trim();
+    if (userId.isEmpty || sid.isEmpty) return;
+    if (_refreshingLibrary) return;
+    _refreshingLibrary = true;
+    if (!silent) notifyListeners();
+    try {
+      final remote = await MusicApiService.instance.list(
+        userId: userId,
+        clientSessionId: sid,
+      );
+      final currentServerId = currentTrack?.serverId ?? '';
+      await _library.saveServerTracks(remote);
+      _tracks = _library.loadTracks();
+      if (currentServerId.isNotEmpty) {
+        final idx = _tracks.indexWhere((t) => t.serverId == currentServerId);
+        // 当前这首在服务器上没了（别的设备删掉了）：保留索引指向新列表的同名位置
+        // 会让"正在播的歌"错位，所以直接退回未选中。
+        _currentIndex = idx >= 0 ? idx : -1;
+      }
+    } catch (e) {
+      if (!silent) _error = '拉取服务器曲库失败：$e';
+      debugPrint('[Music] refreshServerLibrary failed: $e');
+    } finally {
+      _refreshingLibrary = false;
+      unawaited(refreshCacheFlags());
+      notifyListeners();
+    }
+  }
+
+  /// 清掉路径已经失效的本地文件（不动磁盘上的音频，那是用户自己的文件）。
+  Future<void> clearMissingFiles() async {
+    _clearError();
+    try {
+      final currentId = currentTrack?.id;
+      await _library.clearMissingFiles();
+      _tracks = _library.loadTracks();
+      final newIndex = currentId == null
+          ? -1
+          : _tracks.indexWhere((track) => track.id == currentId);
+      if (newIndex < 0) {
+        await _stopInternal();
+        _currentIndex = -1;
+      } else {
+        _currentIndex = newIndex;
+      }
+      notifyListeners();
+    } catch (e) {
+      _error = '清理音乐文件失败：$e';
+      debugPrint('[Music] cleanup failed: $e');
+      notifyListeners();
+    }
+  }
+
+  /// 从曲库里移除一条。
+  ///
+  /// 服务器曲目会**同时删掉服务器上的文件**（这是用户点"移除"的预期：
+  /// 只想从这台设备的列表里拿掉时，不该顺手删服务器上那份 —— 但目前没有
+  /// "只从本机移除"这个操作，先按"移除 = 删掉"实现，要分再做）。
+  Future<void> removeTrack(MusicTrack track) async {
+    final removedIndex = _tracks.indexWhere((item) => item.id == track.id);
+    if (removedIndex < 0) return;
+    if (track.id == currentTrack?.id) {
+      await _stopInternal();
+      _currentIndex = -1;
+    } else if (_currentIndex > removedIndex) {
+      _currentIndex--;
+    }
+
+    if (track.isServer) {
+      final userId = _settings.settings.loginAccount.trim();
+      final sid = _settings.settings.clientSessionId.trim();
+      if (userId.isNotEmpty && sid.isNotEmpty && track.serverId.isNotEmpty) {
+        final ok = await MusicApiService.instance.delete(
+          userId: userId,
+          clientSessionId: sid,
+          serverId: track.serverId,
+        );
+        if (!ok) {
+          _error = '删除服务器曲目失败：${track.title}';
+        }
+      }
+    }
+    await _library.removeTrack(track);
+    _tracks = _library.loadTracks();
+    notifyListeners();
+    _syncNotification();
+  }
+
+  // ---------------------------------------------------------------- 播放控制
 
   Future<void> playTrack(MusicTrack track) async {
     final index = _tracks.indexWhere((item) => item.id == track.id);
@@ -101,20 +273,33 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   Future<void> togglePlayPause() async {
-    final track = currentTrack;
-    if (track == null) {
+    if (currentTrack == null) {
       if (_tracks.isNotEmpty) await _playIndex(0);
       return;
     }
+    if (_playing) {
+      await pause();
+    } else if (_processing == ProcessingState.completed) {
+      // 播完之后再按播放：从头放，而不是"停在结尾不动"。
+      await seek(Duration.zero);
+      await play();
+    } else {
+      await play();
+    }
+  }
+
+  Future<void> play() async {
     _clearError();
     try {
-      if (isPlaying) {
-        await _player.pause();
-      } else if (isPaused) {
-        await _player.resume();
-      } else {
-        await _playIndex(_currentIndex);
-      }
+      await _player.play();
+    } catch (e) {
+      _setPlaybackError(e);
+    }
+  }
+
+  Future<void> pause() async {
+    try {
+      await _player.pause();
     } catch (e) {
       _setPlaybackError(e);
     }
@@ -129,6 +314,7 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   Future<void> previous() async {
     if (_tracks.isEmpty) return;
+    // 播超过 3 秒时"上一首"先归零 —— 和主流播放器一致，避免误触跳歌。
     if (_position.inSeconds > 3) {
       await seek(Duration.zero);
       return;
@@ -141,6 +327,10 @@ class MusicPlayerProvider extends ChangeNotifier {
   Future<void> seek(Duration position) async {
     try {
       await _player.seek(position);
+      _position = position;
+      notifyListeners();
+      // 拖进度是"用户在动"，指纹会变，顺手同步一次通知上的进度条。
+      _syncNotification(force: true);
     } catch (e) {
       _setPlaybackError(e);
     }
@@ -170,45 +360,110 @@ class MusicPlayerProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> clearMissingFiles() async {
-    _clearError();
+  /// 停止播放并收起通知（通知被划掉时走这里）。
+  Future<void> stopPlayback() async {
+    await _stopInternal();
+    _currentIndex = -1;
+    _position = Duration.zero;
+    _duration = Duration.zero;
+    notifyListeners();
+    await MusicNotificationService.instance.dismiss();
+  }
+
+  // ---------------------------------------------------------------- 缓存 / 下载
+
+  /// 已经缓存到本地的服务器曲目（`sha256` 集合）。
+  ///
+  /// 界面要同步判断"这首歌有没有缓存"，不能每条都去 async 问一次磁盘 ——
+  /// 一个几百首的列表会变成几百次 `exists()`。所以在换歌、播放完、拉列表、
+  /// 下载完之后重扫一次，界面上直接查这个集合。
+  Set<String> get cachedKeys => Set.unmodifiable(_cachedKeys);
+  Set<String> _cachedKeys = <String>{};
+
+  bool isCached(MusicTrack track) =>
+      track.isServer && _cachedKeys.contains(_cache.keyOf(track));
+
+  /// 重扫缓存目录，更新 [cachedKeys]。Windows 上恒为空（那边不缓存）。
+  Future<void> refreshCacheFlags() async {
+    if (!kIsWeb && Platform.isWindows) return;
+    final next = <String>{};
     try {
-      final currentId = currentTrack?.id;
-      await _library.clearMissingFiles();
-      _tracks = _library.loadTracks();
-      final newIndex = currentId == null
-          ? -1
-          : _tracks.indexWhere((track) => track.id == currentId);
-      if (newIndex < 0) {
-        await _player.stop();
-        _currentIndex = -1;
-        _position = Duration.zero;
-        _duration = Duration.zero;
-      } else {
-        _currentIndex = newIndex;
+      final folder = await _cache.directory();
+      if (await folder.exists()) {
+        await for (final entity in folder.list(followLinks: false)) {
+          if (entity is! File) continue;
+          final name = entity.path.split(Platform.pathSeparator).last;
+          // `.part` 是 LockCachingAudioSource 正在下的半成品，不算已缓存；
+          // `.mime` 是它顺手写下的内容类型旁注，也不算。
+          if (name.endsWith('.part') || name.endsWith('.mime')) continue;
+          final dot = name.lastIndexOf('.');
+          if (dot > 0) next.add(name.substring(0, dot));
+        }
       }
-      notifyListeners();
     } catch (e) {
-      _error = '清理音乐文件失败：$e';
-      debugPrint('[Music] cleanup failed: $e');
+      debugPrint('[Music] 扫描缓存失败: $e');
+    }
+    if (next.length != _cachedKeys.length || !next.containsAll(_cachedKeys)) {
+      _cachedKeys = next;
       notifyListeners();
     }
   }
 
-  Future<void> removeTrack(MusicTrack track) async {
-    final removedIndex = _tracks.indexWhere((item) => item.id == track.id);
-    if (removedIndex < 0) return;
-    if (track.id == currentTrack?.id) {
-      await _player.stop();
-      _currentIndex = -1;
-      _position = Duration.zero;
-      _duration = Duration.zero;
-    } else if (_currentIndex > removedIndex) {
-      _currentIndex--;
+  /// 「下载」：把这首歌的缓存拷一份到系统音乐目录（永久保存，不受上限约束）。
+  Future<String?> downloadToMusicFolder(MusicTrack track) async {
+    final result = await _cache.exportToMusicFolder(track);
+    if (result.error != null) {
+      _error = result.error;
+      notifyListeners();
+      return null;
     }
-    await _library.removeTrack(track);
-    _tracks = _library.loadTracks();
-    notifyListeners();
+    return result.path;
+  }
+
+  // ---------------------------------------------------------------- 内部实现
+
+  /// 按来源分派音频源。
+  ///
+  /// - 本地文件：直接给路径，零网络；
+  /// - 服务器曲目：[LockCachingAudioSource] —— 边播边把整首写进缓存文件，
+  ///   第二次进来 `request()` 读到缓存文件就直接本地读，不发网络请求。
+  ///
+  /// 票据快过期时**先刷新列表再取新地址**：拿过期票据去播，播放器只会说
+  /// "source error"，看不出是 403。
+  Future<AudioSource> _buildSource(MusicTrack track) async {
+    if (!track.isServer) {
+      if (!track.exists) {
+        throw StateError('文件不存在：${track.path}');
+      }
+      return AudioSource.file(track.path, tag: track);
+    }
+
+    var usable = track;
+    if (!usable.ticketUsable) {
+      await refreshServerLibrary(silent: true);
+      final idx = _tracks.indexWhere((t) => t.serverId == track.serverId);
+      if (idx < 0) throw StateError('服务器曲库里已经没有这首歌了');
+      usable = _tracks[idx];
+      _currentIndex = idx;
+    }
+    final url = MusicApiService.instance.absoluteStreamUrl(usable);
+    if (url.isEmpty) throw StateError('这首歌没有播放地址');
+
+    // ⚠️ Windows 上**不能**用 LockCachingAudioSource：just_audio_windows 的
+    // `player.hpp` 建源时只认 progressive/dash/hls 这几种，StreamAudioSource
+    // 系（LockCachingAudioSource 就是）会直接抛
+    // `Source is unsupported or can not be nested`。那边就直连 URL，不做缓存 ——
+    // 电脑上本来也不缺这点流量和盘位。
+    if (!kIsWeb && Platform.isWindows) {
+      return AudioSource.uri(Uri.parse(url), tag: usable);
+    }
+
+    final cacheFile = await _cache.cacheFileFor(usable);
+    return LockCachingAudioSource(
+      Uri.parse(url),
+      cacheFile: cacheFile,
+      tag: usable,
+    );
   }
 
   Future<void> _playIndex(int index) async {
@@ -220,31 +475,101 @@ class MusicPlayerProvider extends ChangeNotifier {
     _duration = Duration.zero;
     notifyListeners();
     try {
-      await _player.setReleaseMode(ReleaseMode.stop);
+      final track = _tracks[index];
+      final source = await _buildSource(track);
+      // `useLazyPreparation: false` 不设 —— 默认行为就是"设源即开始缓冲"，
+      // 我们要的就是立刻能听到，而不是等下一帧。
+      await _player.setAudioSource(source);
       await _player.setVolume(_volume);
-      await _player.play(DeviceFileSource(_tracks[index].path));
+      await _player.play();
+      if (track.isServer) {
+        // 播放一开始就 touch：LRU 按这个时间判断"最久没听"，不是下载时间。
+        unawaited(_cache.touch(track));
+        unawaited(_enforceCacheCap());
+        // 整首下完才该打"已缓存"，所以延迟一段时间再扫一次 ——
+        // LockCachingAudioSource 在后台悄悄下载，下完没有回调可挂。
+        unawaited(_refreshCacheFlagsLater());
+      }
     } catch (e) {
       _setPlaybackError(e);
     } finally {
       _busy = false;
       notifyListeners();
+      _syncNotification(force: true);
     }
   }
 
-  Future<void> _advanceAfterCompletion() async {
-    if (_tracks.isEmpty) return;
-    if (_repeatMode == MusicRepeatMode.one) {
-      await _playIndex(_currentIndex);
-      return;
+  Future<void> _stopInternal() async {
+    try {
+      await _player.stop();
+    } catch (e) {
+      debugPrint('[Music] stop failed: $e');
     }
-    if (_repeatMode == MusicRepeatMode.off &&
-        _currentIndex >= _tracks.length - 1) {
-      _position = _duration;
-      _playerState = PlayerState.completed;
-      notifyListeners();
-      return;
+  }
+
+  /// 隔一会儿扫一次缓存目录。
+  ///
+  /// `LockCachingAudioSource` 下完一整首**不会通知任何人**（`downloadProgressStream`
+  /// 只在边下边播时有事件），所以"已缓存"这个标记只能靠事后扫盘。
+  /// 延迟取 5 秒：一首普通码率的歌几秒内下完，扫太早会看到 `.part`。
+  Future<void> _refreshCacheFlagsLater() async {
+    await Future<void>.delayed(const Duration(seconds: 5));
+    await refreshCacheFlags();
+  }
+
+  void _onPlayerState(PlayerState state) {
+    _playing = state.playing;
+    _processing = state.processingState;
+    notifyListeners();
+    _syncNotification();
+    if (state.processingState == ProcessingState.completed) {
+      unawaited(_onCompleted());
     }
-    await next();
+    if (state.processingState == ProcessingState.ready && !state.playing) {
+      // 进入 ready 但没在播：可能是加载完就停（下面 _playIndex 里已 play，一般不会）
+      // 也可能是被系统抢了焦点。不需要额外动作，只是让通知同步一次状态。
+    }
+  }
+
+  void _onPosition(Duration value) {
+    _position = value;
+    notifyListeners();
+  }
+
+  void _onDuration(Duration? value) {
+    if (value == null) return;
+    _duration = value;
+    notifyListeners();
+    _syncNotification(force: true);
+  }
+
+  Future<void> _onCompleted() async {
+    if (_handlingCompletion) return;
+    _handlingCompletion = true;
+    try {
+      switch (_repeatMode) {
+        case MusicRepeatMode.one:
+          await _player.seek(Duration.zero);
+          await _player.play();
+        case MusicRepeatMode.off:
+          if (_currentIndex >= _tracks.length - 1) {
+            _position = _duration;
+            notifyListeners();
+            _syncNotification();
+            return;
+          }
+          await next();
+        case MusicRepeatMode.all:
+          await next();
+      }
+    } catch (e) {
+      debugPrint('[Music] 播完切下一首失败: $e');
+    } finally {
+      // 留一小段间隔：否则 completed 事件和紧接着的 ready 会在同一毫秒内
+      // 把 _handlingCompletion 重置成 false，循环播放就变成连跳两首。
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      _handlingCompletion = false;
+    }
   }
 
   int _nextShuffleIndex() {
@@ -255,6 +580,70 @@ class MusicPlayerProvider extends ChangeNotifier {
       next = random.nextInt(_tracks.length);
     }
     return next;
+  }
+
+  // --------------------------------------------------------- 通知栏 / 设置
+
+  void _handleNotificationCommand(String command, Object? arg) {
+    switch (command) {
+      case 'toggle':
+        unawaited(togglePlayPause());
+      case 'play':
+        unawaited(play());
+      case 'pause':
+        unawaited(pause());
+      case 'next':
+        unawaited(next());
+      case 'previous':
+        unawaited(previous());
+      case 'stop':
+        unawaited(stopPlayback());
+      case 'seek':
+        if (arg is num) {
+          unawaited(seek(Duration(milliseconds: arg.toInt())));
+        }
+      default:
+        debugPrint('[Music] 未知通知命令: $command');
+    }
+  }
+
+  /// 把当前状态推给通知栏。
+  ///
+  /// 位置**不进指纹**（`MusicNotificationService.sync` 里做的），所以这里
+  /// 在每次状态变化/换歌/拖进度时调用是安全的 —— 不会变成每秒一次跨平台调用。
+  void _syncNotification({bool force = false}) {
+    if (!MusicNotificationService.instance.available) return;
+    final track = currentTrack;
+    unawaited(MusicNotificationService.instance.sync(
+      hasTrack: track != null,
+      title: track?.title ?? '',
+      artist: track?.artist ?? '',
+      isPlaying: _playing,
+      durationMs: _duration.inMilliseconds,
+      positionMs: _position.inMilliseconds,
+      forceSync: force,
+    ));
+  }
+
+  void _onSettingsChanged() {
+    unawaited(_applySettings());
+  }
+
+  Future<void> _applySettings() async {
+    await MusicNotificationService.instance
+        .setLockScreenVisible(_settings.settings.musicShowOnLockScreen);
+    await _enforceCacheCap();
+  }
+
+  Future<void> _enforceCacheCap() async {
+    final capMb = _settings.settings.musicCacheCapMb;
+    // 0 = 用户选择不限，直接跳过（enforceCap 内部也会挡，这里少一次目录扫描）。
+    if (capMb <= 0) return;
+    try {
+      await _cache.enforceCap(capMb * 1024 * 1024);
+    } catch (e) {
+      debugPrint('[Music] 清理缓存失败: $e');
+    }
   }
 
   void _clearError() {
@@ -272,6 +661,8 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _settings.removeListener(_onSettingsChanged);
+    MusicNotificationService.instance.onCommand = null;
     unawaited(_player.dispose());
     super.dispose();
   }

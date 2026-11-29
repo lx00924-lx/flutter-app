@@ -1,0 +1,159 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+
+/// 通知栏音乐控件（Android）。
+///
+/// 分工很明确：
+/// - **原生**只画通知、只把按钮事件送回来（见 `MusicPlaybackService.kt`）；
+/// - **这里**把 Dart 侧的播放状态推过去，并把回来的命令转成回调；
+/// - **播放状态只有一个真相源**：`MusicPlayerProvider`。
+///
+/// 为什么不做成前台服务：用户要求这个通知**能划掉**，而 Android 13 以前不允许
+/// 滑动前台服务通知（他是 Android 12）。详见原生那边的类注释。
+///
+/// Windows 上这一整套是空实现 —— 那边的媒体控制走托盘菜单与 SMTC，
+/// 是另一条完全不同的链路（`just_audio_windows` 刻意关掉了 SMTC）。
+class MusicNotificationService {
+  MusicNotificationService._();
+
+  static final MusicNotificationService instance = MusicNotificationService._();
+
+  static const MethodChannel _channel =
+      MethodChannel('com.lx.app/music_notification');
+
+  /// 通知栏/线控/锁屏按钮回来的命令。
+  ///
+  /// 值域见原生 `MusicNotificationBridge` 的 `CMD_*`：
+  /// `toggle` / `play` / `pause` / `next` / `previous` / `stop` / `seek`。
+  void Function(String command, Object? arg)? onCommand;
+
+  bool _wired = false;
+  bool _available = false;
+  bool _notificationPermissionAsked = false;
+
+  /// 上一次推给原生的状态指纹 —— 只在真的变化时才跨平台调用。
+  ///
+  /// 为什么需要这个：播放位置每秒都在变，如果照推不误，就是每秒一次
+  /// MethodChannel 往返 + 每秒重建一次通知（安卓会明显卡顿、耗电）。
+  /// 位置由原生按播放速率自己推算（PlaybackStateCompat 的 1.0f），我们只在
+  /// 换歌 / 暂停 / 拖动进度时同步一次。
+  String _lastFingerprint = '';
+
+  /// 原生那边是否可用（非 Android 恒为 false）。
+  bool get available => _available;
+
+  /// 绑定通道。只调用一次；重复调用安全。
+  Future<void> init() async {
+    if (_wired) return;
+    _wired = true;
+    _channel.setMethodCallHandler(_handleNativeCall);
+    try {
+      _available = await _channel.invokeMethod<bool>('isSupported') ?? false;
+    } catch (e) {
+      // 通道没注册（Windows / 单元测试）—— 静默降级，不影响播放
+      _available = false;
+      debugPrint('[MusicNotification] 原生通道不可用: $e');
+    }
+  }
+
+  Future<Object?> _handleNativeCall(MethodCall call) async {
+    if (call.method != 'onMusicCommand') return null;
+    final raw = call.arguments;
+    String command = '';
+    Object? arg;
+    if (raw is String) {
+      command = raw;
+    } else if (raw is Map) {
+      command = raw['command']?.toString() ?? '';
+      arg = raw['arg'];
+    }
+    if (command.isEmpty) return null;
+    onCommand?.call(command, arg);
+    return null;
+  }
+
+  /// 把当前播放状态推给原生。
+  ///
+  /// [positionMs] 不进指纹 —— 那是每秒都变的东西。只有换歌、播放/暂停、
+  /// 进度被拖动（[forceSync] 为 true）时才真的发一次。
+  Future<void> sync({
+    required bool hasTrack,
+    required String title,
+    required String artist,
+    required bool isPlaying,
+    required int durationMs,
+    required int positionMs,
+    bool forceSync = false,
+  }) async {
+    if (!_available) return;
+    final fingerprint = '$hasTrack|$title|$artist|$isPlaying|$durationMs';
+    if (!forceSync && fingerprint == _lastFingerprint) return;
+    _lastFingerprint = fingerprint;
+
+    // 通知权限：Android 13+ 没授权的话，通知会被系统直接丢掉，
+    // 播放照常但"通知栏没东西"。所以第一次真要显示时才申请（不在冷启动时打扰用户）。
+    if (hasTrack && !_notificationPermissionAsked) {
+      _notificationPermissionAsked = true;
+      await _ensurePermission();
+    }
+
+    try {
+      await _channel.invokeMethod('updateState', <String, Object?>{
+        'hasTrack': hasTrack,
+        'title': title,
+        'artist': artist,
+        'isPlaying': isPlaying,
+        'durationMs': durationMs,
+        'positionMs': positionMs,
+      });
+    } catch (e) {
+      debugPrint('[MusicNotification] 同步状态失败: $e');
+    }
+  }
+
+  /// 用户划掉通知 / 曲库清空时收起通知。
+  Future<void> dismiss() async {
+    if (!_available) return;
+    _lastFingerprint = '';
+    try {
+      await _channel.invokeMethod('dismiss');
+    } catch (e) {
+      debugPrint('[MusicNotification] 收起通知失败: $e');
+    }
+  }
+
+  /// 锁屏上显示到什么程度。
+  ///
+  /// [showOnLockScreen] 为 false 时锁屏上只有一条"音乐播放中"的占位（或干脆没有），
+  /// 不暴露歌名。这是当初选方案 B 而不是 audio_service 的**直接原因**：
+  /// 后者把这个值写死在源码里，App 里改不了。
+  Future<void> setLockScreenVisible(bool showOnLockScreen) async {
+    if (!_available) return;
+    try {
+      await _channel.invokeMethod('setLockScreenVisible', <String, Object?>{
+        'visible': showOnLockScreen,
+      });
+    } catch (e) {
+      debugPrint('[MusicNotification] 设置锁屏可见性失败: $e');
+    }
+  }
+
+  Future<void> _ensurePermission() async {
+    try {
+      final plugin = FlutterLocalNotificationsPlugin();
+      final android = plugin.resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin>();
+      if (android == null) return;
+      final granted = await android.areNotificationsEnabled() ?? false;
+      if (!granted) {
+        await android.requestNotificationsPermission();
+      }
+    } catch (e) {
+      // 拿不到权限也不阻断播放 —— 通知不显示而已
+      debugPrint('[MusicNotification] 申请通知权限失败: $e');
+    }
+  }
+}

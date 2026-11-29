@@ -1,0 +1,170 @@
+import 'dart:io';
+
+import 'package:dio/dio.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
+
+import '../config/app_config.dart';
+import '../models/music_track.dart';
+import '../utils/http_client_helper.dart';
+
+/// 服务器曲库的 HTTP 客户端。
+///
+/// 只做四件事：上传、列表、删除、拼播放地址。播放本身交给播放器 ——
+/// 这样"曲库"和"播放器"不是一个东西，以后加同步/多端都对得上。
+///
+/// 身份一律走 `x-user-id` + `x-client-session-id`（服务端 `verifyUserIdentity`）。
+/// **注意播放地址不带这两个头**：播放器发不了自定义头，所以服务端给的是
+/// 一次性签名票据（`?t=...`，6 小时），身份写在票据里。这是刻意设计，
+/// 不要把 clientSessionId 塞进 URL —— 那是能读改全部数据的登录凭证。
+class MusicApiService {
+  MusicApiService._();
+
+  static final MusicApiService instance = MusicApiService._();
+
+  final Dio _dio = Dio(
+    BaseOptions(
+      // 上传可能要几分钟（大文件 + 慢上行），别用默认值。
+      connectTimeout: const Duration(seconds: 30),
+      receiveTimeout: const Duration(minutes: 5),
+      sendTimeout: const Duration(minutes: 10),
+    ),
+  );
+
+  bool _configured = false;
+
+  void _ensureConfigured() {
+    if (_configured) return;
+    _configured = true;
+    HttpClientHelper.configureProxy(_dio);
+  }
+
+  String get _base => AppConfig.normalizedServerBaseUrl;
+
+  Options _opts({required String userId, required String clientSessionId}) {
+    return Options(headers: {
+      'x-user-id': userId,
+      'x-client-session-id': clientSessionId,
+      'x-device-type': 'mobile',
+    });
+  }
+
+  /// 拉曲库列表。
+  ///
+  /// 票据过期不在这里处理：每次拉列表都会拿到新票据，provider 在播放前
+  /// 会按 [MusicTrack.ticketUsable] 判断要不要先刷新。
+  Future<List<MusicTrack>> list({
+    required String userId,
+    required String clientSessionId,
+  }) async {
+    _ensureConfigured();
+    final resp = await _dio.get<Map<String, dynamic>>(
+      '$_base/api/music/list',
+      queryParameters: {'userId': userId},
+      options: _opts(userId: userId, clientSessionId: clientSessionId),
+    );
+    final data = resp.data;
+    if (data == null || data['tracks'] is! List) return [];
+    return (data['tracks'] as List)
+        .whereType<Map>()
+        .map((e) => MusicTrack.fromServerJson(Map<String, dynamic>.from(e)))
+        .toList();
+  }
+
+  /// 上传一首（或几首）本地文件到服务器曲库。
+  ///
+  /// 服务端按 `(user_id, sha256)` 去重：同一首歌传两次只占一份磁盘，
+  /// 返回 `deduped: true`。所以这里不用自己算哈希去重。
+  ///
+  /// 返回成功上传/命中去重的曲目；失败的文件留在 [failed] 里给界面报出来。
+  Future<({List<MusicTrack> uploaded, List<String> failed})> upload({
+    required String userId,
+    required String clientSessionId,
+    required List<PlatformFile> files,
+    void Function(int sent, int total)? onProgress,
+  }) async {
+    _ensureConfigured();
+    final uploaded = <MusicTrack>[];
+    final failed = <String>[];
+
+    for (final file in files) {
+      final path = file.path;
+      if (path == null || path.isEmpty || !File(path).existsSync()) {
+        failed.add(file.name);
+        continue;
+      }
+      try {
+        final form = FormData.fromMap({
+          'file': await MultipartFile.fromFile(path, filename: file.name),
+        });
+        final resp = await _dio.post<Map<String, dynamic>>(
+          '$_base/api/music/upload',
+          data: form,
+          options: _opts(userId: userId, clientSessionId: clientSessionId),
+          onSendProgress: onProgress,
+        );
+        final track = resp.data?['track'];
+        if (track is Map) {
+          uploaded.add(
+            MusicTrack.fromServerJson(Map<String, dynamic>.from(track)),
+          );
+        } else {
+          failed.add(file.name);
+        }
+      } catch (e) {
+        debugPrint('[MusicApi] 上传失败 ${file.name}: $e');
+        failed.add(file.name);
+      }
+    }
+    return (uploaded: uploaded, failed: failed);
+  }
+
+  /// 从服务器删掉一首（磁盘上的文件一起删）。
+  Future<bool> delete({
+    required String userId,
+    required String clientSessionId,
+    required String serverId,
+  }) async {
+    _ensureConfigured();
+    try {
+      await _dio.delete<void>(
+        '$_base/api/music/$serverId',
+        queryParameters: {'userId': userId},
+        options: _opts(userId: userId, clientSessionId: clientSessionId),
+      );
+      return true;
+    } catch (e) {
+      debugPrint('[MusicApi] 删除失败 $serverId: $e');
+      return false;
+    }
+  }
+
+  /// 把 `streamUrl`（相对路径）拼成完整地址。
+  ///
+  /// 票据是 URL 的一部分，所以**不要**缓存太久 —— 列表一刷新就换新的。
+  String absoluteStreamUrl(MusicTrack track) {
+    final path = track.streamPath;
+    if (path.isEmpty) return '';
+    if (path.startsWith('http://') || path.startsWith('https://')) return path;
+    return '$_base$path';
+  }
+
+  /// 选本地文件（只挑音频扩展名）。走 file_picker，不复制文件。
+  Future<List<PlatformFile>> pickAudioFiles() async {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const [
+        'mp3',
+        'm4a',
+        'aac',
+        'wav',
+        'flac',
+        'ogg',
+        'opus',
+      ],
+      allowMultiple: true,
+      withData: false,
+    );
+    return result?.files ?? const [];
+  }
+}

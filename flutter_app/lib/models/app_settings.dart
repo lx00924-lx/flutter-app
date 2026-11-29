@@ -225,6 +225,21 @@ class AppSettings {
   String customDataPath;
   bool showDebugFab;
 
+  // --- 音乐 ---
+  /// 音乐缓存上限（MB），0 = 不限。
+  ///
+  /// 为什么可调：缓存的是"听过的歌"，占用会一直涨；用户要能自己封顶，
+  /// 上下都能改（太小听过的歌很快被挤掉、太大占空间）。
+  /// 淘汰按 LRU（最近播放过的留），见 `MusicCacheService.enforceCap`。
+  int musicCacheCapMb;
+
+  /// 音乐通知在锁屏上显不显示歌名。
+  ///
+  /// 默认显示（`VISIBILITY_PUBLIC`）；关掉走 `VISIBILITY_SECRET` —— 锁屏只显示
+  /// "有媒体在播放"，不露出歌名歌手。这是 Android 的 setVisibility 语义，
+  /// 由 `MusicPlaybackService` 直接映射到通知上。
+  bool musicShowOnLockScreen;
+
   /// 这份设置的「第几版」——服务端在每次写入时生成的毫秒时间戳，0 = 从没同步过。
   ///
   /// 用途：**拉取时判断该不该覆盖本地**。设置是整份推送的（54 个字段一次），
@@ -320,6 +335,8 @@ class AppSettings {
     String? githubRepo,
     this.customDataPath = '',
     this.showDebugFab = false,
+    this.musicCacheCapMb = 512,
+    this.musicShowOnLockScreen = true,
     this.settingsUpdatedAt = 0,
   }) : apiEndpoints = apiEndpoints ?? [
           ApiModelEndpoint(
@@ -403,6 +420,8 @@ class AppSettings {
       'githubRepo': githubRepo,
       'customDataPath': customDataPath,
       'showDebugFab': showDebugFab,
+      'musicCacheCapMb': musicCacheCapMb,
+      'musicShowOnLockScreen': musicShowOnLockScreen,
       // 这份设置的「第几版」（服务端毫秒时间戳）。0 = 从没同步过。
       // 拉取时只有当云端比它更大才整份覆盖，避免「用旧云端冲掉刚改的本地」。
       'settingsUpdatedAt': settingsUpdatedAt,
@@ -557,6 +576,9 @@ class AppSettings {
       githubRepo: officialGithubRepo,
       customDataPath: map['customDataPath']?.toString() ?? '',
       showDebugFab: map['showDebugFab'] as bool? ?? false,
+      // 上限缺键时才用 512；0 是合法值（不限），不能用 `?? 512` 那种写法把 0 抹掉。
+      musicCacheCapMb: (map['musicCacheCapMb'] as num?)?.toInt() ?? 512,
+      musicShowOnLockScreen: map['musicShowOnLockScreen'] as bool? ?? true,
       settingsUpdatedAt: (map['settingsUpdatedAt'] as num?)?.toInt() ?? 0,
     );
   }

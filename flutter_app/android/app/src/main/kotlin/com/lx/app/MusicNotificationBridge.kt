@@ -1,0 +1,126 @@
+package com.lx.app
+
+import android.app.Notification
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import io.flutter.plugin.common.MethodChannel
+
+/**
+ * 音乐通知栏的**状态中转站**（纯数据 + 一条通往 Dart 的通道）。
+ *
+ * 为什么要有它：
+ * 音频解码播放仍然在 Dart 侧（`just_audio`），原生这边只负责「通知栏长什么样」和
+ * 「按钮按了要告诉谁」。两边的唯一联系就是这个对象 —— Dart 把状态推进来
+ * （[applyState]），原生把按钮事件推回去（[sendCommand]）。
+ *
+ * ⚠️ 不要在这里放播放器逻辑。方案 B（用户 2026-11-29 拍板）就是
+ * 「原生只管界面和事件，播放只有一个真相源，在 Dart 的 MusicPlayerProvider 里」。
+ * 一旦原生也开始持有播放状态，就会出现「通知栏显示在放、实际没声音」这种双真相。
+ */
+object MusicNotificationBridge {
+
+    private const val TAG = "MusicNotificationBridge"
+
+    /** Dart 侧的方法名（原生 → Dart）。 */
+    const val METHOD_COMMAND = "onMusicCommand"
+
+    /**
+     * 通知栏按钮回传的命令值。
+     *
+     * ⚠️ `play` / `pause` 与 `toggle` **刻意分开**：耳机线控的播放暂停键、
+     * 通知栏那颗键都是"切换"语义，但系统媒体会话（蓝牙、车机、手表）会明确
+     * 发 onPlay / onPause。全用 toggle 的话，蓝牙那边连发两次 play 就会变成
+     * "放一下又停"。所以明确的指令走明确的值。
+     */
+    const val CMD_TOGGLE = "toggle"
+    const val CMD_PLAY = "play"
+    const val CMD_PAUSE = "pause"
+    const val CMD_NEXT = "next"
+    const val CMD_PREV = "previous"
+    const val CMD_STOP = "stop"
+    const val CMD_SEEK = "seek"
+
+    /** 当前订阅的 MethodChannel。App 重启后会被换成新的实例。 */
+    @Volatile
+    var channel: MethodChannel? = null
+
+    /** 是否有歌（决定通知要不要显示、以及显示什么）。 */
+    @Volatile
+    var hasTrack: Boolean = false
+
+    @Volatile
+    var title: String = ""
+
+    @Volatile
+    var artist: String = ""
+
+    @Volatile
+    var isPlaying: Boolean = false
+
+    @Volatile
+    var durationMs: Long = 0L
+
+    @Volatile
+    var positionMs: Long = 0L
+
+    /**
+     * 锁屏上的显示级别。
+     *
+     * 这正是当初选「自己写 MediaSessionCompat」而不是 `audio_service` 的理由：
+     * 后者在 `AudioService.java:670` 里把 VISIBILITY_PUBLIC 写死了，App 里改不了；
+     * 我们这里一个字段就能切（设置页给了开关）。
+     */
+    @Volatile
+    var lockScreenVisibility: Int = NotificationCompat.VISIBILITY_PUBLIC
+
+    /** 把状态从 Dart 带进来的快照。 */
+    fun applyState(
+        hasTrack: Boolean,
+        title: String,
+        artist: String,
+        isPlaying: Boolean,
+        durationMs: Long,
+        positionMs: Long,
+    ) {
+        this.hasTrack = hasTrack
+        this.title = title
+        this.artist = artist
+        this.isPlaying = isPlaying
+        this.durationMs = durationMs
+        this.positionMs = positionMs
+    }
+
+    /** 原生 → Dart：把通知栏/耳机线控/锁屏的按钮事件交给播放器去执行。 */
+    fun sendCommand(command: String, arg: Any? = null) {
+        val ch = channel
+        if (ch == null) {
+            Log.w(TAG, "命令 $command 无人接收：MethodChannel 尚未就绪")
+            return
+        }
+        val payload: Any? = if (arg == null) command else mapOf("command" to command, "arg" to arg)
+        Handler(Looper.getMainLooper()).post {
+            try {
+                ch.invokeMethod(METHOD_COMMAND, payload)
+            } catch (e: Exception) {
+                Log.w(TAG, "回传命令 $command 失败: ${e.localizedMessage}")
+            }
+        }
+    }
+
+    /** 通知栏还在的话，让它按最新状态重画一次。 */
+    fun refreshNotification(context: Context) {
+        MusicPlaybackService.refresh(context)
+    }
+
+    fun clear() {
+        hasTrack = false
+        title = ""
+        artist = ""
+        isPlaying = false
+        durationMs = 0L
+        positionMs = 0L
+    }
+}

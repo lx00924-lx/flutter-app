@@ -91,6 +91,13 @@ flutter {
 
 dependencies {
     implementation "androidx.core:core-ktx:1.13.1"
+    // 音乐通知栏 / 锁屏卡片 / 硬件媒体键（2026-11-29，方案 B：自己写 MediaSessionCompat）。
+    //
+    // 为什么加这个而不是 audio_service：后者把锁屏可见性写死成 PUBLIC、且不支持
+    // Windows；我们要的是「一个控制层、三端共用」，所以只用它的底座。
+    // MediaSessionCompat + MediaStyle 都在这一个包里（android.support.v4.media.* 与
+    // androidx.media.app.*），不需要再单独引 media-session 之类。
+    implementation "androidx.media:media:1.1.0"
     // 配合 coreLibraryDesugaringEnabled：为低版本 Android 补齐 java.time 等 API
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'
 }
