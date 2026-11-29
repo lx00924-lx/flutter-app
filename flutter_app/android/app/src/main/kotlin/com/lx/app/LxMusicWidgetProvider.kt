@@ -1,10 +1,11 @@
 package com.lx.app
 
-import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.content.Context
-import android.content.Intent
 import android.content.SharedPreferences
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
 import android.widget.RemoteViews
 import es.antonborri.home_widget.HomeWidgetLaunchIntent
 import es.antonborri.home_widget.HomeWidgetProvider
@@ -35,13 +36,12 @@ class LxMusicWidgetProvider : HomeWidgetProvider() {
     ) {
         appWidgetIds.forEach { id ->
             val views = RemoteViews(context.packageName, R.layout.lx_music_widget).apply {
+                // `getActivity` 的第三个参数是 Uri（不是 Intent）—— 它内部自己
+                // 建 Intent 并把 data 设成这个 Uri。传 Intent 会编译不过。
                 val openMusic = HomeWidgetLaunchIntent.getActivity(
                     context,
                     MainActivity::class.java,
-                    Intent(
-                        Intent.ACTION_VIEW,
-                        android.net.Uri.parse("lxai://music")
-                    )
+                    Uri.parse("lxai://music")
                 )
                 setOnClickPendingIntent(R.id.music_widget_root, openMusic)
                 setOnClickPendingIntent(R.id.music_widget_play, openMusic)
@@ -59,7 +59,22 @@ class LxMusicWidgetProvider : HomeWidgetProvider() {
                     R.id.music_widget_play,
                     if (playing) R.drawable.ic_music_pause else R.drawable.ic_music_play
                 )
-                setAlpha(R.id.music_widget_play, if (hasTrack) 1f else 0.55f)
+                // RemoteViews 没有 setAlpha(id, float) —— 那方法在 RemoteViews 上
+                // 不存在。API 31 起要走 setFloat(id, "setAlpha", v)；低版本直接
+                // 不动 alpha（没有歌时图标本来也是 play，观感可以接受）。
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setFloat(
+                        R.id.music_widget_play,
+                        "setAlpha",
+                        if (hasTrack) 1f else 0.55f
+                    )
+                }
+                // 没歌时把标题颜色调淡，比 alpha 兼容性更好。
+                setTextColor(
+                    R.id.music_widget_title,
+                    if (hasTrack) Color.parseColor("#F8FAFC")
+                    else Color.parseColor("#94A3B8")
+                )
             }
             appWidgetManager.updateAppWidget(id, views)
         }
