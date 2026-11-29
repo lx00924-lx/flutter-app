@@ -129,10 +129,23 @@ class DesktopLyricsService {
     _lastNext = next;
 
     if (isFirstPush) {
-      // 第一次显示：先建视图（带上当前设置的字号/颜色），再 update。
+      // ⚠️ 顺序**必须是 show → 再 setTextScale / setColor**（2026-11-30 复查改的）。
+      //
+      // 原来是反的：先 setTextScale/setColor，再 show。而原生那边这两个方法
+      // 改的是 `currentLine` / `nextLine` 两个 TextView —— 它们**在 createView
+      // 之前是 null**（createView 由 show 触发）。所以第一次显示时那两次调用
+      // 全是空操作，视图建出来用的是 `createView` 里写死的默认值（17sp / 白色）。
+      //
+      // 后果很具体：设置里选了 150% 和淡黄，关掉 App 再开、打开桌面歌词，
+      // 浮窗还是默认的白字 17sp —— 只有去设置页**重新选一次**（那里选完会调
+      // applyStyle）才生效。而 `_applySettings()` 在 init 时也调 applyStyle，
+      // 但那一刻视图同样还没建，一样是空操作。
+      //
+      // 现在先 show（内部 `createView` + `update`），再设字号颜色；两条都走
+      // mainHandler，同一 Looper 上 FIFO，所以后发的必然在 createView 之后执行。
+      await _safe('show', {'text': text, 'next': next});
       await _safe('setTextScale', {'percent': settings.desktopLyricsTextScale});
       await _safe('setColor', {'color': settings.desktopLyricsColor});
-      await _safe('show', {'text': text, 'next': next});
     } else {
       await _safe('update', {'text': text, 'next': next});
     }
