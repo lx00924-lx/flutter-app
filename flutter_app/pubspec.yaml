@@ -61,6 +61,9 @@ dependencies:
   # 但它**故意关掉了 SMTC**（player.hpp:233 `CommandManager().IsEnabled(false)`）——
   # 所以 Windows 的媒体控制（硬件媒体键 / 音量浮层）要我们自己写 WinRT shim，
   # 不能指望这个包。这一点别忘，否则会以为"装了就有"。
+  # 手机桌面窗口小部件（BSD-3-Clause；NOTICE 已在许可证页汇总）。
+  # 只提供 Dart ↔ AppWidgetProvider 的数据通道，RemoteViews 布局与按钮由我们写。
+  home_widget: ^0.10.0
   just_audio: ^0.10.6
   just_audio_windows: ^0.2.4
   # 音频焦点与会话配置（just_audio 的传递依赖，这里显式声明以便直接调用）。

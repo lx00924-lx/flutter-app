@@ -13,6 +13,7 @@ import '../services/music_api_service.dart';
 import '../services/music_cache_service.dart';
 import '../services/music_library_service.dart';
 import '../services/music_notification_service.dart';
+import '../services/music_widget_service.dart';
 import 'settings_provider.dart';
 
 enum MusicRepeatMode { all, one, off }
@@ -115,6 +116,7 @@ class MusicPlayerProvider extends ChangeNotifier {
 
     await MusicNotificationService.instance.init();
     MusicNotificationService.instance.onCommand = _handleNotificationCommand;
+    await MusicWidgetService.instance.init();
     await DesktopLyricsService.instance.init();
     await _applySettings();
     await _enforceCacheCap();
@@ -607,6 +609,12 @@ class MusicPlayerProvider extends ChangeNotifier {
     _processing = state.processingState;
     notifyListeners();
     _syncNotification();
+    unawaited(MusicWidgetService.instance.sync(
+      track: currentTrack,
+      isPlaying: _playing,
+      position: _position,
+      duration: _duration,
+    ));
     if (state.processingState == ProcessingState.completed) {
       unawaited(_onCompleted());
     }
@@ -625,6 +633,13 @@ class MusicPlayerProvider extends ChangeNotifier {
       lyrics: _lyrics,
       position: value,
       settings: _settings.settings,
+    ));
+    // 小组件只写入秒级位置，不每帧写 SharedPreferences。
+    unawaited(MusicWidgetService.instance.sync(
+      track: currentTrack,
+      isPlaying: _playing,
+      position: value,
+      duration: _duration,
     ));
   }
 
