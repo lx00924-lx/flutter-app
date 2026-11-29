@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import '../models/app_settings.dart';
 import '../providers/settings_provider.dart';
 import '../services/sync_service.dart';
+import '../services/desktop_lyrics_service.dart';
 import '../services/update_service.dart';
 import '../services/keep_alive_service.dart';
 import '../services/notification_service.dart';
@@ -377,6 +378,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   value: s.musicShowOnLockScreen,
                   onChanged: settingsProvider.setMusicShowOnLockScreen,
                 ),
+                // 桌面歌词只在手机端有意义：电脑端没有「悬浮在其他窗口上层」
+                // 这件事（要做也是 Win32 置顶窗口，属于另一批）。
+                if (Platform.isAndroid) ...[
+                  const Divider(height: 1),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.subtitles_outlined,
+                        color: Color(0xFF0284C7)),
+                    title: const Text('桌面歌词'),
+                    subtitle: Text(
+                      s.desktopLyricsEnabled
+                          ? '浮在别的 App 上面，可拖动、松手贴边'
+                          : '需要「显示在其他应用上层」权限，打开时会跳系统设置',
+                    ),
+                    value: s.desktopLyricsEnabled,
+                    onChanged: (v) => _toggleDesktopLyrics(settingsProvider, v),
+                  ),
+                  if (s.desktopLyricsEnabled) ...[
+                    ListTile(
+                      leading: const Icon(Icons.format_size,
+                          color: Color(0xFF0284C7)),
+                      title: const Text('歌词字号'),
+                      subtitle: Text(
+                          '${s.desktopLyricsTextScale}%（默认 100%）'),
+                      trailing: const Icon(Icons.arrow_forward_ios, size: 14),
+                      onTap: () => _pickLyricsScale(settingsProvider),
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.palette_outlined,
+                          color: Color(0xFF0284C7)),
+                      title: const Text('歌词颜色'),
+                      subtitle: const Text('深色壁纸建议白色，浅色壁纸换深色'),
+                      trailing: const Icon(Icons.arrow_forward_ios, size: 14),
+                      onTap: () => _pickLyricsColor(settingsProvider),
+                    ),
+                  ],
+                ],
               ],
             ),
           ),
@@ -610,6 +647,129 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     );
     if (picked != null) sp.setMusicCacheCapMb(picked);
+  }
+
+  /// 打开 / 关闭桌面歌词。
+  ///
+  /// 打开时**必须**先确认悬浮窗权限：`SYSTEM_ALERT_WINDOW` 不在运行时权限
+  /// 模型里，`requestPermissions()` 那套对它无效，只能跳系统设置页让用户手开。
+  /// 所以这里会把开关**先留着开**（用户回来时它会生效），同时提示去开权限 ——
+  /// 反过来「点了开着但没反应」才是最糟的形状。
+  Future<void> _toggleDesktopLyrics(SettingsProvider sp, bool enabled) async {
+    if (!enabled) {
+      sp.setDesktopLyricsEnabled(false);
+      await DesktopLyricsService.instance.hide();
+      return;
+    }
+    sp.setDesktopLyricsEnabled(true);
+    final ok = await DesktopLyricsService.instance.ensurePermission();
+    if (!mounted) return;
+    if (!ok) {
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(const SnackBar(
+          content: Text('请在系统页面里允许「显示在其他应用上层」，回来后即可生效'),
+          duration: Duration(seconds: 5),
+        ));
+    }
+  }
+
+  /// 挑桌面歌词字号。
+  Future<void> _pickLyricsScale(SettingsProvider sp) async {
+    const options = <int>[75, 90, 100, 115, 130, 150];
+    final current = sp.settings.desktopLyricsTextScale;
+    final picked = await showModalBottomSheet<int>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(20, 16, 20, 8),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('歌词字号',
+                      style: TextStyle(
+                          fontSize: 16, fontWeight: FontWeight.w700)),
+                ),
+              ),
+              for (final p in options)
+                ListTile(
+                  title: Text('$p%'),
+                  subtitle: p == 100 ? const Text('默认') : null,
+                  trailing: p == current
+                      ? const Icon(Icons.check, color: Color(0xFF0284C7))
+                      : null,
+                  onTap: () => Navigator.pop(ctx, p),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked != null) {
+      sp.setDesktopLyricsTextScale(picked);
+      await DesktopLyricsService.instance.applyStyle(sp.settings);
+    }
+  }
+
+  /// 挑桌面歌词颜色。给几档常用色，不做取色器 —— 那是几十行代码换一点自由度。
+  Future<void> _pickLyricsColor(SettingsProvider sp) async {
+    // ARGB：白 / 淡黄 / 天蓝 / 粉 / 绿 / 黑（浅色壁纸用）
+    const options = <int>[
+      0xFFFFFFFF,
+      0xFFFFF3B0,
+      0xFF7DD3FC,
+      0xFFFDA4AF,
+      0xFF86EFAC,
+      0xFF111827,
+    ];
+    const names = <String>['白色', '淡黄', '天蓝', '粉红', '浅绿', '深灰'];
+    final current = sp.settings.desktopLyricsColor;
+    final picked = await showModalBottomSheet<int>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(20, 16, 20, 8),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('歌词颜色',
+                      style: TextStyle(
+                          fontSize: 16, fontWeight: FontWeight.w700)),
+                ),
+              ),
+              for (var i = 0; i < options.length; i++)
+                ListTile(
+                  leading: Container(
+                    width: 24,
+                    height: 24,
+                    decoration: BoxDecoration(
+                      color: Color(options[i]),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
+                          color: AppColors.divider(context), width: 1),
+                    ),
+                  ),
+                  title: Text(names[i]),
+                  trailing: options[i] == current
+                      ? const Icon(Icons.check, color: Color(0xFF0284C7))
+                      : null,
+                  onTap: () => Navigator.pop(ctx, options[i]),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked != null) {
+      sp.setDesktopLyricsColor(picked);
+      await DesktopLyricsService.instance.applyStyle(sp.settings);
+    }
   }
 }
 

@@ -24,6 +24,7 @@ import java.io.File
 class MainActivity: FlutterActivity() {
     private val CHANNEL = "com.lx.app/app_launcher"
     private val MUSIC_CHANNEL = "com.lx.app/music_notification"
+    private val LYRICS_CHANNEL = "com.lx.app/desktop_lyrics"
     private val NOTIFICATION_CHANNEL_ID = "lx_app_update_channel"
     private val NOTIFICATION_ID = 2026
     private val NOTIFICATION_PERMISSION_REQUEST_CODE = 1002
@@ -44,6 +45,7 @@ class MainActivity: FlutterActivity() {
         )
         setupMethodChannel(engine)
         setupMusicChannel(engine)
+        setupLyricsChannel(engine)
         FlutterEngineCache.getInstance().put(LxEngine.MAIN_ENGINE_ID, engine)
         return engine
     }
@@ -55,6 +57,7 @@ class MainActivity: FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         setupMethodChannel(flutterEngine)
         setupMusicChannel(flutterEngine)
+        setupLyricsChannel(flutterEngine)
     }
 
     /**
@@ -114,6 +117,66 @@ class MainActivity: FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    /**
+     * 桌面歌词浮窗的通道。
+     *
+     * Dart → 原生：`isSupported`（有没有悬浮窗权限）、`show`、`update`、
+     * `hide`、`setTextScale`、`setColor`、`requestPermission`（跳系统设置页）。
+     *
+     * 这里**不做节流**：Dart 侧只在"换行"时推 update（`LyricsView` 那个
+     * 只在换行才滚的判据同一个思路），所以一秒最多几次，不需要再压。
+     * 位置推进完全由原生 Text 自己显示，不涉及这里。
+     */
+    private fun setupLyricsChannel(flutterEngine: FlutterEngine) {
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, LYRICS_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "isSupported" -> result.success(DesktopLyrics.canShow(this))
+                    "requestPermission" -> {
+                        // 悬浮窗权限只能跳系统页让用户手动开 —— 它不在运行时
+                        // 权限模型里，没有 requestPermissions() 那条路。
+                        try {
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:$packageName")
+                            )
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(intent)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("NO_SETTINGS", e.localizedMessage, null)
+                        }
+                    }
+                    "show" -> {
+                        val text = call.argument<String>("text") ?: ""
+                        val next = call.argument<String>("next") ?: ""
+                        DesktopLyrics.show(this, text, next)
+                        result.success(DesktopLyrics.isShowing)
+                    }
+                    "update" -> {
+                        DesktopLyrics.update(
+                            call.argument<String>("text") ?: "",
+                            call.argument<String>("next") ?: ""
+                        )
+                        result.success(true)
+                    }
+                    "hide" -> {
+                        DesktopLyrics.hide()
+                        result.success(true)
+                    }
+                    "setTextScale" -> {
+                        DesktopLyrics.setTextScale(call.argument<Int>("percent") ?: 100)
+                        result.success(true)
+                    }
+                    "setColor" -> {
+                        DesktopLyrics.setColor(call.argument<Int>("color") ?: 0xFFFFFFFF.toInt())
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
     }
 
     private fun setupMethodChannel(flutterEngine: FlutterEngine) {

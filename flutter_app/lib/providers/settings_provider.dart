@@ -375,6 +375,32 @@ class SettingsProvider extends ChangeNotifier {
     _save();
   }
 
+  /// 桌面歌词总开关。
+  ///
+  /// ⚠️ 只改设置，**不在这里要权限** —— 悬浮窗权限必须由界面层在用户点开
+  /// 关的那一下触发（`DesktopLyricsService.ensurePermission()`），否则会出现
+  /// 「刚启动 App 就跳系统设置页」。
+  void setDesktopLyricsEnabled(bool enabled) {
+    if (_settings.desktopLyricsEnabled == enabled) return;
+    _settings.desktopLyricsEnabled = enabled;
+    _save();
+  }
+
+  /// 桌面歌词字号（百分比 60~200）。
+  void setDesktopLyricsTextScale(int percent) {
+    final next = percent.clamp(60, 200);
+    if (_settings.desktopLyricsTextScale == next) return;
+    _settings.desktopLyricsTextScale = next;
+    _save();
+  }
+
+  /// 桌面歌词颜色（ARGB 十进制）。
+  void setDesktopLyricsColor(int color) {
+    if (_settings.desktopLyricsColor == color) return;
+    _settings.desktopLyricsColor = color;
+    _save();
+  }
+
   /// 显式设置自动朗读状态
   void setAutoSpeakResponse(bool enabled) {
     if (_settings.autoSpeakResponse != enabled) {

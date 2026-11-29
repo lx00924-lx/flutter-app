@@ -240,6 +240,18 @@ class AppSettings {
   /// 由 `MusicPlaybackService` 直接映射到通知上。
   bool musicShowOnLockScreen;
 
+  /// 桌面歌词浮窗：总开关。
+  ///
+  /// 默认关。理由：它需要「显示在其他应用上层」权限，而那是个敏感权限 ——
+  /// 不该在用户没主动打开的情况下就去要。由设置页那个开关触发请求。
+  bool desktopLyricsEnabled;
+
+  /// 桌面歌词字号百分比（60~200，100 = 默认 17sp）。
+  int desktopLyricsTextScale;
+
+  /// 桌面歌词文字颜色（ARGB 十进制）。默认白色，深色壁纸上看得清。
+  int desktopLyricsColor;
+
   /// 这份设置的「第几版」——服务端在每次写入时生成的毫秒时间戳，0 = 从没同步过。
   ///
   /// 用途：**拉取时判断该不该覆盖本地**。设置是整份推送的（54 个字段一次），
@@ -337,6 +349,9 @@ class AppSettings {
     this.showDebugFab = false,
     this.musicCacheCapMb = 512,
     this.musicShowOnLockScreen = true,
+    this.desktopLyricsEnabled = false,
+    this.desktopLyricsTextScale = 100,
+    this.desktopLyricsColor = 0xFFFFFFFF,
     this.settingsUpdatedAt = 0,
   }) : apiEndpoints = apiEndpoints ?? [
           ApiModelEndpoint(
@@ -422,6 +437,9 @@ class AppSettings {
       'showDebugFab': showDebugFab,
       'musicCacheCapMb': musicCacheCapMb,
       'musicShowOnLockScreen': musicShowOnLockScreen,
+      'desktopLyricsEnabled': desktopLyricsEnabled,
+      'desktopLyricsTextScale': desktopLyricsTextScale,
+      'desktopLyricsColor': desktopLyricsColor,
       // 这份设置的「第几版」（服务端毫秒时间戳）。0 = 从没同步过。
       // 拉取时只有当云端比它更大才整份覆盖，避免「用旧云端冲掉刚改的本地」。
       'settingsUpdatedAt': settingsUpdatedAt,
@@ -579,6 +597,12 @@ class AppSettings {
       // 上限缺键时才用 512；0 是合法值（不限），不能用 `?? 512` 那种写法把 0 抹掉。
       musicCacheCapMb: (map['musicCacheCapMb'] as num?)?.toInt() ?? 512,
       musicShowOnLockScreen: map['musicShowOnLockScreen'] as bool? ?? true,
+      desktopLyricsEnabled: map['desktopLyricsEnabled'] as bool? ?? false,
+      // 字号同样不能用 `?? 100` 之外的花样：越界值由原生侧 coerce(60,200) 兜。
+      desktopLyricsTextScale:
+          (map['desktopLyricsTextScale'] as num?)?.toInt() ?? 100,
+      desktopLyricsColor:
+          (map['desktopLyricsColor'] as num?)?.toInt() ?? 0xFFFFFFFF,
       settingsUpdatedAt: (map['settingsUpdatedAt'] as num?)?.toInt() ?? 0,
     );
   }

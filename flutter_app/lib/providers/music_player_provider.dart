@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../models/music_track.dart';
+import '../services/desktop_lyrics_service.dart';
 import '../services/lyrics_service.dart';
 import '../services/music_api_service.dart';
 import '../services/music_cache_service.dart';
@@ -114,6 +115,7 @@ class MusicPlayerProvider extends ChangeNotifier {
 
     await MusicNotificationService.instance.init();
     MusicNotificationService.instance.onCommand = _handleNotificationCommand;
+    await DesktopLyricsService.instance.init();
     await _applySettings();
     await _enforceCacheCap();
     await refreshCacheFlags();
@@ -617,6 +619,13 @@ class MusicPlayerProvider extends ChangeNotifier {
   void _onPosition(Duration value) {
     _position = value;
     notifyListeners();
+    // 桌面歌词只在「换行」时才真的过通道（服务内部判重），所以这里每帧调
+    // 是安全的、也是必要的 —— 不能靠定时器猜，那样暂停时它还在跳。
+    unawaited(DesktopLyricsService.instance.sync(
+      lyrics: _lyrics,
+      position: value,
+      settings: _settings.settings,
+    ));
   }
 
   void _onDuration(Duration? value) {
@@ -716,6 +725,17 @@ class MusicPlayerProvider extends ChangeNotifier {
     await MusicNotificationService.instance
         .setLockScreenVisible(_settings.settings.musicShowOnLockScreen);
     await _enforceCacheCap();
+    // 桌面歌词：开关关了要立刻收起来，字号/颜色改了要立刻应用。
+    if (_settings.settings.desktopLyricsEnabled) {
+      await DesktopLyricsService.instance.applyStyle(_settings.settings);
+      unawaited(DesktopLyricsService.instance.sync(
+        lyrics: _lyrics,
+        position: _position,
+        settings: _settings.settings,
+      ));
+    } else {
+      await DesktopLyricsService.instance.hide();
+    }
   }
 
   Future<void> _enforceCacheCap() async {
