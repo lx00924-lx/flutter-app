@@ -383,8 +383,21 @@ class MusicPlayerProvider extends ChangeNotifier {
     _currentIndex = -1;
     _position = Duration.zero;
     _duration = Duration.zero;
+    _lyrics = Lyrics.empty;
+    _lyricsTrackId = null;
     notifyListeners();
     await MusicNotificationService.instance.dismiss();
+    // ⚠️ 这三样必须一起收（2026-11-30 复查补的）。
+    //
+    // 原来只 dismiss 了通知，于是「划掉通知 = 停止播放」之后：
+    // - 桌面歌词浮窗还挂在屏幕上，停在最后一句不动；
+    // - 小组件还显示着「刚才那首歌 / 暂停中」；
+    // - `_lyrics` 还留着上一首的词，下次从主界面进音乐页会先闪一下旧词。
+    //
+    // 三样都是「看起来还在放，其实已经停了」的形状 —— 和他最讨厌的
+    // 「坏的链路假装自己是好的」是同一个坑。
+    await DesktopLyricsService.instance.hide();
+    await MusicWidgetService.instance.clear();
   }
 
   // ---------------------------------------------------------------- 缓存 / 下载
@@ -794,6 +807,10 @@ class MusicPlayerProvider extends ChangeNotifier {
   void dispose() {
     _settings.removeListener(_onSettingsChanged);
     MusicNotificationService.instance.onCommand = null;
+    // 浮窗是原生 View，**不属于这个 widget 树**，provider 销毁不会连带收掉它。
+    // 不收的话：热重载 / 退出登录换账号之后，桌面上会永久挂着一行停住不动的歌词，
+    // 而且新 provider 的 `_lastText` 是空串，得等下一句歌词才会重新接管它。
+    unawaited(DesktopLyricsService.instance.hide());
     unawaited(_player.dispose());
     super.dispose();
   }
