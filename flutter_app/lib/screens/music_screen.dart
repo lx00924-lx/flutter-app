@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../models/music_track.dart';
 import '../providers/music_player_provider.dart';
+import '../widgets/lyrics_view.dart';
 
 class MusicScreen extends StatefulWidget {
   const MusicScreen({super.key});
@@ -30,6 +31,15 @@ class _MusicScreenState extends State<MusicScreen> {
       appBar: AppBar(
         title: const Text('音乐'),
         actions: [
+          IconButton(
+            tooltip: '歌词',
+            icon: Icon(
+              player.lyrics.isEmpty
+                  ? Icons.subtitles_off_outlined
+                  : Icons.subtitles_outlined,
+            ),
+            onPressed: track == null ? null : () => _showLyricsSheet(context),
+          ),
           if (player.hasServerAccess)
             IconButton(
               tooltip: '刷新服务器曲库',
@@ -124,12 +134,142 @@ class _MusicScreenState extends State<MusicScreen> {
       ..clearSnackBars()
       ..showSnackBar(const SnackBar(content: Text('正在上传，选完文件后请稍等')));
     await player.uploadToServer();
-    if (!mounted) return;
+    if (!context.mounted) return;
     ScaffoldMessenger.of(context)
       ..clearSnackBars()
       ..showSnackBar(SnackBar(
         content: Text(player.error ?? '上传完成'),
       ));
+  }
+
+  /// 歌词面板：全屏滚动歌词 + 导入 / 删除 / 重读。
+  ///
+  /// 用 `showModalBottomSheet` 而不是新页面：歌词是「看一眼正在唱什么」，
+  /// 不是一条独立的导航路径，退出去还得再找音乐页。
+  Future<void> _showLyricsSheet(BuildContext context) async {
+    final player = context.read<MusicPlayerProvider>();
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) => ChangeNotifierProvider.value(
+        value: player,
+        child: _LyricsSheet(parentContext: context),
+      ),
+    );
+  }
+}
+
+/// 歌词底部面板。
+///
+/// ⚠️ 这里 `watch` 的是**同一个** MusicPlayerProvider（上面用 `.value` 传进来），
+/// 所以 position 一直在更新、高亮会跟着走；但 `sheetContext` 是独立的，
+/// 关掉面板不会影响音乐页。
+class _LyricsSheet extends StatelessWidget {
+  const _LyricsSheet({required this.parentContext});
+
+  /// 用来在面板里弹 SnackBar —— 面板自己的 context 关掉后就没了，
+  /// 提示要挂在音乐页上才看得见。
+  final BuildContext parentContext;
+
+  @override
+  Widget build(BuildContext context) {
+    final player = context.watch<MusicPlayerProvider>();
+    final track = player.currentTrack;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
+    final height = MediaQuery.of(context).size.height * 0.72;
+
+    return SizedBox(
+      height: height,
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 12, 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        track?.title ?? '未在播放',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.w700),
+                      ),
+                      Text(
+                        player.lyricsLoading
+                            ? '正在读取歌词…'
+                            : (player.lyrics.isEmpty
+                                ? '暂无歌词（可导入 .lrc）'
+                                : '${player.lyrics.length} 行歌词'),
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Theme.of(context).colorScheme.outline,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: '导入 .lrc 歌词',
+                  icon: const Icon(Icons.file_open_outlined),
+                  onPressed: track == null
+                      ? null
+                      : () async {
+                          final count = await player.importLyrics();
+                          if (!parentContext.mounted) return;
+                          final msg = switch (count) {
+                            null => '已取消',
+                            -1 => player.error ?? '导入失败',
+                            _ => '已导入 $count 行歌词',
+                          };
+                          ScaffoldMessenger.of(parentContext)
+                            ..clearSnackBars()
+                            ..showSnackBar(SnackBar(content: Text(msg)));
+                        },
+                ),
+                IconButton(
+                  tooltip: '重新读取歌词',
+                  icon: const Icon(Icons.refresh),
+                  onPressed:
+                      track == null ? null : () => player.reloadLyrics(),
+                ),
+                IconButton(
+                  tooltip: '删除歌词',
+                  icon: const Icon(Icons.delete_outline),
+                  onPressed: player.lyrics.isEmpty
+                      ? null
+                      : () async {
+                          final ok = await player.removeLyrics();
+                          if (!parentContext.mounted) return;
+                          ScaffoldMessenger.of(parentContext)
+                            ..clearSnackBars()
+                            ..showSnackBar(SnackBar(
+                              content: Text(ok ? '已删除歌词' : '删除失败'),
+                            ));
+                        },
+                ),
+              ],
+            ),
+          ),
+          Divider(height: 1, color: accent.withValues(alpha: 0.18)),
+          Expanded(
+            child: LyricsView(
+              lyrics: player.lyrics,
+              // 时钟用真实播放位置。暂停时它不动，歌词也就停住 —— 这是对的。
+              position: player.position,
+              onSeek: player.seek,
+              emptyPlaceholder:
+                  '这首歌还没有歌词。\n点右上角文件夹图标导入一个 .lrc 文件；\n也可以把同名 .lrc 放在音频旁边，再点刷新。',
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 

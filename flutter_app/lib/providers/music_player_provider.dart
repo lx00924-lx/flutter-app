@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../models/music_track.dart';
+import '../services/lyrics_service.dart';
 import '../services/music_api_service.dart';
 import '../services/music_cache_service.dart';
 import '../services/music_library_service.dart';
@@ -53,6 +54,12 @@ class MusicPlayerProvider extends ChangeNotifier {
   bool _handlingCompletion = false;
   String? _error;
 
+  /// 当前曲目的歌词。**按曲目 id 缓存**，切歌时才重读文件 —— 播放页每帧
+  /// 都 `watch` 这个 provider，每帧读盘会把 UI 卡死。
+  Lyrics _lyrics = Lyrics.empty;
+  String? _lyricsTrackId;
+  bool _lyricsLoading = false;
+
   List<MusicTrack> get tracks => List.unmodifiable(_tracks);
   int get currentIndex => _currentIndex;
   MusicTrack? get currentTrack =>
@@ -71,6 +78,12 @@ class MusicPlayerProvider extends ChangeNotifier {
   MusicRepeatMode get repeatMode => _repeatMode;
   bool get shuffle => _shuffle;
   String? get error => _error;
+
+  /// 当前曲目的歌词（读不到就是 [Lyrics.empty]）。
+  Lyrics get lyrics => _lyrics;
+
+  /// 正在读歌词文件。
+  bool get lyricsLoading => _lyricsLoading;
 
   /// 当前账号能不能用服务器曲库（没登录 / 没会话 id 就只能播本地文件）。
   bool get hasServerAccess =>
@@ -476,6 +489,14 @@ class MusicPlayerProvider extends ChangeNotifier {
     notifyListeners();
     try {
       final track = _tracks[index];
+      // 切歌先把上一首的歌词清掉：不清的话在新歌词读完之前，界面上会挂着
+      // 上一首的词，看起来像「歌词串了」。
+      if (_lyricsTrackId != track.id) {
+        _lyricsTrackId = track.id;
+        _lyrics = Lyrics.empty;
+        notifyListeners();
+        unawaited(_loadLyrics(track));
+      }
       final source = await _buildSource(track);
       // `useLazyPreparation: false` 不设 —— 默认行为就是"设源即开始缓冲"，
       // 我们要的就是立刻能听到，而不是等下一帧。
@@ -505,6 +526,68 @@ class MusicPlayerProvider extends ChangeNotifier {
     } catch (e) {
       debugPrint('[Music] stop failed: $e');
     }
+  }
+
+  // ------------------------------------------------------------------ 歌词
+
+  /// 读当前曲目的歌词。**只在切歌 / 手动导入 / 手动删除时调**。
+  Future<void> _loadLyrics(MusicTrack track) async {
+    _lyricsLoading = true;
+    notifyListeners();
+    try {
+      final loaded = await LyricsService.instance.loadFor(track);
+      // 读的过程中用户可能又切歌了 —— 过期结果不能盖掉新的。
+      if (_lyricsTrackId != track.id) return;
+      _lyrics = loaded;
+    } catch (e) {
+      debugPrint('[Music] 歌词读取失败: $e');
+      if (_lyricsTrackId == track.id) _lyrics = Lyrics.empty;
+    } finally {
+      if (_lyricsTrackId == track.id) {
+        _lyricsLoading = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  /// 重新读一遍当前曲目的歌词（手动放好 `.lrc` 之后用）。
+  Future<void> reloadLyrics() async {
+    final track = currentTrack;
+    if (track == null) return;
+    await _loadLyrics(track);
+  }
+
+  /// 让用户挑一个 `.lrc` 并导入给当前曲目。
+  ///
+  /// 返回导入后的行数；用户取消返回 null，导入失败返回 -1。
+  Future<int?> importLyrics() async {
+    final track = currentTrack;
+    if (track == null) return null;
+    final picked = await MusicApiService.instance.pickLyricFiles();
+    if (picked.isEmpty) return null;
+    final lyrics =
+        await LyricsService.instance.importFor(track, picked.first.path!);
+    if (lyrics == null) {
+      _setPlaybackError('歌词导入失败（文件可能不可读）');
+      return -1;
+    }
+    if (_lyricsTrackId == track.id) {
+      _lyrics = lyrics;
+      notifyListeners();
+    }
+    return lyrics.length;
+  }
+
+  /// 删掉当前曲目的歌词。
+  Future<bool> removeLyrics() async {
+    final track = currentTrack;
+    if (track == null) return false;
+    final ok = await LyricsService.instance.removeFor(track);
+    if (ok && _lyricsTrackId == track.id) {
+      _lyrics = Lyrics.empty;
+      notifyListeners();
+    }
+    return ok;
   }
 
   /// 隔一会儿扫一次缓存目录。

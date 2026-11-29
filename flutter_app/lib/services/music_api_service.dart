@@ -167,4 +167,18 @@ class MusicApiService {
     );
     return result?.files ?? const [];
   }
+
+  /// 选一个本地 `.lrc` 歌词文件。
+  ///
+  /// 只挑单个：一首歌一份词，多选没有意义。`withData: false` 只要路径 ——
+  /// 歌词由 `LyricsService` 自己读，读的时候还要处理 BOM / 编码。
+  Future<List<PlatformFile>> pickLyricFiles() async {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const ['lrc', 'txt'],
+      allowMultiple: false,
+      withData: false,
+    );
+    return result?.files ?? const [];
+  }
 }
