@@ -68,9 +68,16 @@ class _MusicScreenState extends State<MusicScreen> {
                 : () => _upload(context),
           ),
           IconButton(
-            tooltip: '导入本地音乐',
+            tooltip: '导入本地音乐（逐首选）',
             icon: const Icon(Icons.library_music_outlined),
             onPressed: player.isBusy ? null : player.importFiles,
+          ),
+          IconButton(
+            // 用户 2026-11-30：歌是按专辑/歌手分文件夹放的，
+            // 一首首挑几百次不现实，要能整目录导入。
+            tooltip: '导入文件夹',
+            icon: const Icon(Icons.folder_open_outlined),
+            onPressed: player.isBusy ? null : () => _importFolder(context),
           ),
         ],
       ),
@@ -126,6 +133,31 @@ class _MusicScreenState extends State<MusicScreen> {
     ScaffoldMessenger.of(context)
       ..clearSnackBars()
       ..showSnackBar(const SnackBar(content: Text('已清理不存在的音乐文件')));
+  }
+
+  /// 整目录导入，并把结果说清楚。
+  ///
+  /// ⚠️ 必须区分「没找到音频」和「都在库里了」—— 用户点了按钮一首没加时，
+  /// 如果只弹一句「完成」，他只会以为功能坏了。这两种情况的原因完全不同，
+  /// 补救动作也不同（前者去换个目录，后者本来就没事）。
+  Future<void> _importFolder(BuildContext context) async {
+    final player = context.read<MusicPlayerProvider>();
+    final before = player.tracks.length;
+    await player.importFolder();
+    if (!context.mounted) return;
+    final after = player.tracks.length;
+    final added = after - before;
+    final String msg;
+    if (player.error != null) {
+      msg = player.error!;
+    } else if (added > 0) {
+      msg = '已导入 $added 首';
+    } else {
+      msg = '这个文件夹里没有新增音频（可能都已导入，或不含支持的格式）';
+    }
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(content: Text(msg)));
   }
 
   Future<void> _upload(BuildContext context) async {

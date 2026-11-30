@@ -172,8 +172,38 @@ class MusicPlayerProvider extends ChangeNotifier {
     }
   }
 
-  /// 把本地文件传到服务器曲库。
+  /// 选一个文件夹整目录导入（用户 2026-11-30 要的「像 LG 那样按文件夹」）。
+  Future<void> importFolder() async {
+    if (_busy) return;
+    _clearError();
+    _busy = true;
+    notifyListeners();
+    try {
+      final added = await _library.pickAudioFolder();
+      if (added.isNotEmpty) {
+        _tracks = _library.loadTracks();
+        _lastImportCount = added.length;
+      } else {
+        _lastImportCount = 0;
+      }
+    } catch (e) {
+      _error = '导入文件夹失败：$e';
+      debugPrint('[Music] importFolder failed: $e');
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  /// 上一次整目录导入实际新增了几首（0 = 没有新歌 / 全是重复）。
   ///
+  /// 单独暴露而不是靠 toast：用户点了「导入文件夹」之后如果一首都没加，
+  /// 界面必须说清楚是「没找到音频」还是「都已经在库里了」，
+  /// 否则他会以为功能坏了。
+  int get lastImportCount => _lastImportCount;
+  int _lastImportCount = 0;
+
+  /// 把本地文件传到服务器曲库。
   /// 传上去之后那首歌就从"本地文件"变成"服务器曲目"（另一条记录），
   /// 本地那条**不删** —— 用户可能就想两台设备各留一份。
   Future<void> uploadToServer() async {

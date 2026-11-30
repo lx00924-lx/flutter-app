@@ -117,6 +117,84 @@ class MusicLibraryService {
     return added;
   }
 
+  /// 选一个**文件夹**，把它（含子目录）里所有音频一次性加进曲库。
+  ///
+  /// 用户 2026-11-30 报「选择本地歌曲有问题，lg 是展示文件夹」，所以除了
+  /// 逐首挑（[pickAudioFiles]），还得能整目录导入 —— 他的歌是按专辑/歌手
+  /// 分文件夹放的，一首首点几百次不现实。
+  ///
+  /// 返回**新增的**那些（已存在同路径的会跳过，不会重复入库）。
+  Future<List<MusicTrack>> pickAudioFolder() async {
+    await init();
+    // `getDirectoryPath` 而不是 `pickFiles(type: directory)`：后者在
+    // file_picker 里只有在 `FileType.directory` 且非多选时才给路径，
+    // 且部分平台会返回 null。`getDirectoryPath` 语义更直接。
+    final dir = await FilePicker.platform.getDirectoryPath();
+    if (dir == null || dir.trim().isEmpty) return [];
+    return importFolder(dir);
+  }
+
+  /// 递归扫描 [dirPath] 下的音频并入库。**供 [pickAudioFolder] 与测试调用。**
+  ///
+  /// 扫盘策略（都是为了不把 App 卡住）：
+  /// - 深度上限 [_maxScanDepth]，防止误选根目录时把整机扫一遍；
+  /// - 单次上限 [_maxScanFiles]，几百首以外的不再收（用户真要更多可以分次导）；
+  /// - 遇到无权限/坏链接的目录直接跳过，不中断整次导入。
+  Future<List<MusicTrack>> importFolder(String dirPath) async {
+    await init();
+    final root = Directory(dirPath);
+    if (!root.existsSync()) return [];
+
+    final existing = loadLocalTracks();
+    final knownPaths = existing.map((t) => _normalize(t.path)).toSet();
+    final added = <MusicTrack>[];
+    var scanned = 0;
+
+    Future<void> walk(Directory dir, int depth) async {
+      if (depth > _maxScanDepth || scanned >= _maxScanFiles) return;
+      List<FileSystemEntity> entries;
+      try {
+        entries = dir.listSync(followLinks: false);
+      } catch (_) {
+        return; // 没权限的目录跳过，不影响其它
+      }
+      for (final e in entries) {
+        if (scanned >= _maxScanFiles) return;
+        if (e is Directory) {
+          // 跳过 Android 上那些明显的系统噪音目录
+          final name = e.path.split(Platform.pathSeparator).last;
+          if (name.startsWith('.')) continue;
+          await walk(e, depth + 1);
+          continue;
+        }
+        if (e is! File) continue;
+        final ext = e.path.split('.').last.toLowerCase();
+        if (!_audioExtensions.contains(ext)) continue;
+        scanned++;
+        final path = e.path;
+        if (!knownPaths.add(_normalize(path))) continue;
+        added.add(MusicTrack(
+          id: const Uuid().v4(),
+          path: path,
+          title: _titleFromPath(path),
+          addedAt: DateTime.now(),
+        ));
+      }
+    }
+
+    await walk(root, 0);
+    if (added.isNotEmpty) {
+      await saveLocalTracks([...existing, ...added]);
+    }
+    return added;
+  }
+
+  /// 递归深度上限。3 层足够覆盖「根 / 歌手 / 专辑 / 碟」这种结构。
+  static const int _maxScanDepth = 3;
+
+  /// 单次导入的文件数上限。
+  static const int _maxScanFiles = 2000;
+
   /// 从曲库里删掉一条（只动清单，不动服务器、也不动磁盘）。
   Future<void> removeTrack(MusicTrack track) async {
     if (track.isServer) {

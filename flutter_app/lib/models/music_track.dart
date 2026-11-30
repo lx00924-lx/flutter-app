@@ -83,6 +83,34 @@ class MusicTrack {
     return normalized.split('/').last;
   }
 
+  /// 这首歌所在的文件夹名（不含完整路径）。
+  ///
+  /// 用户 2026-11-30 提的「lg 是展示文件夹」—— 他的歌按专辑/歌手分目录放，
+  /// 列表里要能按这个分组。服务器曲目没有本地路径，统一归到
+  /// [serverFolderLabel]。
+  ///
+  /// 只取**最后一级目录名**而不是完整路径：完整路径又长又含用户名，
+  /// 显示在列表里没意义，还有隐私味道。
+  String get folderName {
+    if (isServer) return serverFolderLabel;
+    final normalized = path.replaceAll('\\', '/');
+    // ⚠️ 末尾带斜杠时，最后一段**本身就是目录名**，不是文件名。
+    //
+    // 这个边界是单测抓出来的：`/Music/Album/` 过滤空段后是
+    // `['Music','Album']`，若直接取 `[-2]` 会得到 `Music` —— 整整错一级。
+    // 用户如果从「文件夹选择器」拿到的路径带尾斜杠，列表里的专辑名就全错了。
+    final isDirLike = normalized.endsWith('/');
+    final parts = normalized.split('/').where((s) => s.isNotEmpty).toList();
+    if (parts.isEmpty) return '';
+    if (isDirLike) return parts.last;
+    // 最后一段是文件名，倒数第二段才是目录。
+    if (parts.length < 2) return '';
+    return parts[parts.length - 2];
+  }
+
+  /// 服务器曲目统一显示的「文件夹」名。
+  static const String serverFolderLabel = '服务器曲库';
+
   MusicTrack copyWith({
     String? path,
     String? title,
