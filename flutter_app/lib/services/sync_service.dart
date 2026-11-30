@@ -2292,46 +2292,6 @@ class SyncService {
     return null;
   }
 
-  /// 手机 App 扫码后确认绑定/授权电脑端临时 SessionCode
-  Future<Map<String, dynamic>> confirmBridgeAuthSession({
-    required String sessionCode,
-    required String token,
-    String? account,
-  }) async {
-    final cleanCode = sessionCode.trim().toUpperCase();
-    final cleanToken = token.trim();
-    if (cleanCode.isEmpty || cleanToken.isEmpty) {
-      return {'success': false, 'message': '临时配对码或 Token 为空'};
-    }
-    try {
-      final url = '$serverBaseUrl/api/bridge/auth-confirm';
-      final resp = await _dio.post(
-        url,
-        data: {
-          'sessionCode': cleanCode,
-          'token': cleanToken,
-          'account': account ?? 'guest',
-        },
-      );
-      if (resp.statusCode == 200 && resp.data is Map) {
-        return {
-          'success': resp.data['success'] == true,
-          'message': resp.data['message']?.toString() ?? '授权成功',
-        };
-      }
-      return {
-        'success': false,
-        'message': resp.data?['error']?.toString() ?? '授权失败',
-      };
-    } catch (e) {
-      debugPrint('[SyncService] confirmBridgeAuthSession error: $e');
-      return {
-        'success': false,
-        'message': '网络或服务器异常: $e',
-      };
-    }
-  }
-
   /// 经由服务器中继管道直接流式监听 Agent 执行状态与最终模型回复 (SSE 管道)
   Stream<Map<String, dynamic>> streamServerAgentChat({
     required String userId,
