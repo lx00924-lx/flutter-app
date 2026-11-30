@@ -14,6 +14,7 @@ import 'screens/splash_screen.dart';
 import 'services/notification_service.dart';
 import 'services/storage_service.dart';
 import 'services/tray_service.dart';
+import 'services/widget_deep_link_service.dart';
 
 /// 全局导航 Key，供服务层在收到顶号通知时安全弹窗与跳转
 final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
@@ -87,6 +88,17 @@ void main() async {
       debugPrint('Tray init failed: $e');
     }
   }
+
+  // 桌面小组件点击进来的深链（`lxai://music` 这些）要在 runApp **之前**收。
+  //
+  // ⚠️ **必须 await**，不能 unawaited。这里有个真实的竞态：
+  // SplashScreen 在 `addPostFrameCallback` 里读 `pendingModuleId` 决定落到哪页，
+  // 而那一帧只比 `runApp` 晚几毫秒 —— 不 await 的话它大概率先跑，
+  // 读到 null 就跳主界面，紧跟着深链才到位，于是"点了小组件却停在主界面"。
+  //
+  // 代价只是一个 IPC 往返（冷启动多几毫秒），换掉一个必现的竞态，值得。
+  // 桌面端 / 单测里这条会抛 MissingPluginException，服务内部已吞掉。
+  await WidgetDeepLinkService.instance.init();
 
   runApp(
     MultiProvider(

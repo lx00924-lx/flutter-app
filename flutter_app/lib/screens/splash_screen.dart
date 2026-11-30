@@ -2,7 +2,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../home/home_screen.dart';
+import '../modules/module_registry.dart';
 import '../providers/settings_provider.dart';
+import '../services/widget_deep_link_service.dart';
 import 'login_screen.dart';
 
 class SplashScreen extends StatefulWidget {
@@ -30,6 +32,19 @@ class _SplashScreenState extends State<SplashScreen> {
       final targetWidget =
           sp.isLoggedIn ? const HomeScreen() : const LoginScreen();
 
+      // 桌面小组件点进来的深链（`lxai://music`）—— 登录了就直接落到那个模块。
+      //
+      // ⚠️ 必须 `consume` 而不是读 `pendingModuleId`：清空之后用户下次正常启动
+      // 才不会被莫名其妙地送进音乐页。
+      //
+      // 只在**已登录**时用：没登录时深链没有意义（进去会被登录页顶回来），
+      // 而且那条待处理的值不清会更糟 —— 用户登录完第一次进 App 就突然跳音乐。
+      final deepLinkModule =
+          sp.isLoggedIn ? WidgetDeepLinkService.instance.consumePendingModuleId() : null;
+      if (!sp.isLoggedIn) {
+        WidgetDeepLinkService.instance.consumePendingModuleId();
+      }
+
       if (!s.enableSplash) {
         // 若用户关闭了启动页，立即秒进目标页面
         Navigator.of(context).pushReplacement(
@@ -38,6 +53,7 @@ class _SplashScreenState extends State<SplashScreen> {
             transitionDuration: Duration.zero,
           ),
         );
+        _openDeepLinkModule(deepLinkModule);
         return;
       }
 
@@ -53,8 +69,30 @@ class _SplashScreenState extends State<SplashScreen> {
               transitionDuration: const Duration(milliseconds: 300),
             ),
           );
+          _openDeepLinkModule(deepLinkModule);
         }
       });
+    });
+  }
+
+  /// 主界面落地之后再压一层目标模块。
+  ///
+  /// 为什么不直接 `pushReplacement` 到那个模块：那样**返回键会退出 App**
+  /// （栈里只有音乐页）。先落主界面、再 push，用户按返回能回到主界面 ——
+  /// 这正是"点小组件进音乐"该有的行为，也正是九宫格把聊天降级成入口的同一套逻辑。
+  void _openDeepLinkModule(String? moduleId) {
+    if (moduleId == null || !mounted) return;
+    // 微延时：上一行的 pushReplacement 是同帧排队的，紧接着 push 第二层
+    // 在部分 Flutter 版本上会撞上"正在导航中"。等一帧最省事。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      // openModule 内部对未知 id 只打一行 debugPrint 不抛 —— 这里再挡一道，
+      // 免得深链白名单和注册表漂移时静默变成"点了没反应"。
+      if (moduleById(moduleId) == null) {
+        debugPrint('[WidgetDeepLink] 模块 $moduleId 不在注册表里，忽略');
+        return;
+      }
+      openModule(context, moduleId);
     });
   }
 

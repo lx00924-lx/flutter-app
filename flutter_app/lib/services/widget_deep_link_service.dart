@@ -1,0 +1,106 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:home_widget/home_widget.dart';
+
+/// 桌面小组件点击后要跳到哪个模块 —— 这条链路的**唯一接收处**。
+///
+/// ## 为什么必须有这个类
+///
+/// 小组件的 `PendingIntent` 是 `HomeWidgetLaunchIntent.getActivity(ctx, MainActivity,
+/// Uri.parse("lxai://music"))`。那个 Uri 只是**被塞进 Intent 的 data**，
+/// `home_widget` 不会替我们解析它 —— 它只提供两个入口让 App 自己取：
+///
+/// - [HomeWidget.initiallyLaunchedFromHomeWidget]：冷启动时（App 没在跑）取一次；
+/// - [HomeWidget.widgetClicked]：App 已在前台/后台时，再点小组件走的流。
+///
+/// ⚠️ 这两个都**必须显式调用**。不调的话症状是：点小组件能打开 App，
+/// 但停在**主界面**，不会进音乐 —— 看起来像"点击没生效"，而其实 Intent
+/// 早就送到了，只是没人读。
+///
+/// ## 为什么不在 MainActivity 里解析
+///
+/// 在 Kotlin 侧 `intent.data` 也能读，但那样要**两条独立的路**（冷启动 + onNewIntent），
+/// 而且跨语言传模块名还得再定义一套约定。这里统一收成一个 URI 字符串，
+/// 谁想加新入口（比如 `lxai://sessions`）只改 [_routeFor] 一处。
+class WidgetDeepLinkService {
+  WidgetDeepLinkService._();
+
+  static final WidgetDeepLinkService instance = WidgetDeepLinkService._();
+
+  /// 冷启动时拿到、还没被消费的模块 id。null = 没有待处理的深链。
+  String? _pendingModuleId;
+
+  bool _inited = false;
+
+  /// 当前待处理的模块 id（供启动页读取后决定落到哪一页）。
+  String? get pendingModuleId => _pendingModuleId;
+
+  /// 消费掉待处理的深链 —— **读一次就该清空**，否则用户下次正常打开 App
+  /// 还会被莫名其妙地送进音乐页。
+  String? consumePendingModuleId() {
+    final id = _pendingModuleId;
+    _pendingModuleId = null;
+    return id;
+  }
+
+  /// 在 `runApp` 之后尽早调用一次（见 `main.dart`）。
+  Future<void> init() async {
+    if (_inited) return;
+    _inited = true;
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+
+    // ① 冷启动路径：小组件把 App 从"没在跑"拉起来。
+    try {
+      final uri = await HomeWidget.initiallyLaunchedFromHomeWidget();
+      _absorb(uri);
+    } catch (e) {
+      // 桌面端 / 单测里没有这个通道，静默降级即可。
+      debugPrint('[WidgetDeepLink] 冷启动深链读取失败: $e');
+    }
+
+    // ② 热路径：App 已经在跑时再点小组件。
+    //
+    // widgetClicked 是 `Stream<Uri?>`，只在真的被点击时吐值（不是反复吐 null），
+    // 所以不需要额外去重。
+    try {
+      HomeWidget.widgetClicked.listen(_absorb);
+    } catch (e) {
+      debugPrint('[WidgetDeepLink] 点击流订阅失败: $e');
+    }
+  }
+
+  void _absorb(Uri? uri) {
+    if (uri == null) return;
+    final id = _routeFor(uri);
+    if (id == null) return;
+    _pendingModuleId = id;
+    debugPrint('[WidgetDeepLink] 收到深链 $uri → 模块 $id');
+  }
+
+  /// URI → 模块 id。**只认 [_moduleRoutes] 里登记过的**，其余一律返回 null。
+  ///
+  /// 白名单而不是"取 host 当 id"：后者会让任何能发 Intent 的东西
+  /// （比如别的 App 构造一个 `lxai://settings`）把我们带到任意页面。
+  String? _routeFor(Uri uri) {
+    if (uri.scheme != 'lxai') return null;
+    // 注意 host 与 path 的差别：`lxai://music` 的 host 是 music、path 为空；
+    // `lxai://music/x` 的 path 才是 `/x`。两者都接受，取第一个非空段。
+    final key = uri.host.isNotEmpty
+        ? uri.host
+        : (uri.path.startsWith('/') ? uri.path.substring(1) : uri.path);
+    if (key.isEmpty) return null;
+    return _moduleRoutes.contains(key) ? key : null;
+  }
+
+  /// 小组件能跳的模块白名单。
+  ///
+  /// ⚠️ 这些 id 必须和 `module_registry.dart` 里 `appModules` 的 id 一致 ——
+  /// 不一致的话 [openModule] 找不到就静默返回，症状同样是"点了没反应"。
+  /// `test/widget_deep_link_test.dart` 里有一条测试把两边钉在一起。
+  static const Set<String> _moduleRoutes = {'music', 'chat', 'sessions', 'settings'};
+
+  /// 给测试用的白名单只读副本。
+  @visibleForTesting
+  static Set<String> get moduleRoutes => Set.unmodifiable(_moduleRoutes);
+}
