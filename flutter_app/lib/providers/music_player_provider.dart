@@ -254,9 +254,16 @@ class MusicPlayerProvider extends ChangeNotifier {
       if (added.isNotEmpty) {
         _tracks = _library.loadTracks();
       }
+      // 2026-12-01 补：原来这里**不记数量**，而 `importFolder` 记了。
+      // 于是逐首导入结束时界面拿不到"加进来几首"，也就没法告诉用户结果 ——
+      // 用户点完菜单里的「导入本地音乐」如果一首都没进来（格式不支持 / 选的是
+      // 云盘里读不到的文件 / 全是已导入过的），屏幕上**什么都不会发生**。
+      // 这正是他 2026-11-30 报「选择本地歌曲有问题」时那种"点了没反应"的观感。
+      _lastImportCount = added.length;
     } catch (e) {
       _error = '选择音乐失败：$e';
       debugPrint('[Music] import failed: $e');
+      _lastImportCount = 0;
     } finally {
       _busy = false;
       notifyListeners();

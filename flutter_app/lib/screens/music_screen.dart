@@ -69,7 +69,9 @@ class _MusicScreenState extends State<MusicScreen> {
                   player.refreshServerLibrary();
                   break;
                 case 'importFiles':
-                  player.importFiles();
+                  // 走包装方法：它会 await 并在结束时给出「已导入 N 首 / 没有新增」。
+                  // 直接调 player.importFiles() 的话，一首都没进来时界面毫无反应。
+                  _importFiles(context);
                   break;
                 case 'upload':
                   _upload(context);
@@ -141,7 +143,7 @@ class _MusicScreenState extends State<MusicScreen> {
           if (player.error != null) _ErrorBanner(message: player.error!),
           Expanded(
             child: player.tracks.isEmpty
-                ? _EmptyMusicLibrary(onImport: player.importFiles)
+                ? _EmptyMusicLibrary(onImport: () => _importFiles(context))
                 : _buildGroupedList(context, player, track, isDark),
           ),
         ],
@@ -244,6 +246,45 @@ class _MusicScreenState extends State<MusicScreen> {
   /// ⚠️ 必须区分「没找到音频」和「都在库里了」—— 用户点了按钮一首没加时，
   /// 如果只弹一句「完成」，他只会以为功能坏了。这两种情况的原因完全不同，
   /// 补救动作也不同（前者去换个目录，后者本来就没事）。
+  /// 逐首挑选本地音乐（菜单 / 空曲库两个入口都走这里）。
+  ///
+  /// 2026-12-01 之前，这两个入口都是直接 `player.importFiles()` ——
+  /// **不 await、不提示**。而隔壁 [_importFolder] 一直是给了提示的
+  /// （「已导入 N 首」/ 失败原因 / 「没有新增」）。同一个页面两个导入入口
+  /// 反馈不一致，用户点「导入本地音乐」时如果一首都没进来，屏幕上什么都不会发生。
+  ///
+  /// 这很可能就是他 2026-11-30 报「**选择本地歌曲有问题**」的那部分 ——
+  /// 当时他急着出门，只留了这一句话，没展开具体现象。
+  /// 现在和文件夹导入用同一套说法，至少"没成功"这件事会明确说出来。
+  Future<void> _importFiles(BuildContext context) async {
+    final player = context.read<MusicPlayerProvider>();
+    final before = player.tracks.length;
+    await player.importFiles();
+    if (!context.mounted) return;
+    final added = player.tracks.length - before;
+
+    final String msg;
+    if (player.error != null) {
+      msg = player.error!;
+    } else if (added > 0) {
+      msg = '已导入 $added 首';
+    } else if (added == 0 && player.lastImportCount == 0) {
+      // 三种情况都会走到这里，且都**必须说出来**，否则就是"点了没反应"：
+      // ① 用户点了取消（FilePicker 返回 null）；
+      // ② 选中的文件读不到（Android 上 file_picker 某些来源给的是
+      //    content:// 或缓存路径，`File(path).existsSync()` 为假，
+      //    那些文件会被静默跳过）；
+      // ③ 全是曲库里已经有的（按路径去重）。
+      msg = '没有新增音频（可能已全部导入过，或选中文件读不到）';
+    } else {
+      msg = '已导入 $added 首';
+    }
+
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
   Future<void> _importFolder(BuildContext context) async {
     final player = context.read<MusicPlayerProvider>();
     final before = player.tracks.length;
