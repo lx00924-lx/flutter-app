@@ -363,11 +363,12 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   Future<void> play() async {
     _clearError();
-    try {
-      await _player.play();
-    } catch (e) {
+    // ⚠️ **不能 await `_player.play()`** —— 它的 Future 要等播放结束/暂停/停止
+    // 才完成（just_audio 0.10.6 文档）。await 它等于把调用方也一起挂住。
+    // 详细的踩坑经过写在 `_playIndex` 里那句同样的注释上。
+    unawaited(_player.play().catchError((Object e) {
       _setPlaybackError(e);
-    }
+    }));
   }
 
   Future<void> pause() async {
@@ -609,7 +610,26 @@ class MusicPlayerProvider extends ChangeNotifier {
             '加载音频超时（${_loadTimeout.inSeconds} 秒），可能是网络问题或文件读不到'),
       );
       await _player.setVolume(_volume);
-      await _player.play();
+      // ⚠️⚠️ **绝对不能 await 这一句。** 这是 2026-11-30 真机抓日志挖出来的根因：
+      //
+      // just_audio 的 `play()` 文档原话（0.10.6，`just_audio.dart` 1068 行）：
+      //   "The Future returned by this method completes when the playback
+      //    **completes or is paused or stopped**."
+      //
+      // 也就是说 `await _player.play()` 要等**歌播完 / 暂停 / 停止**才返回。
+      // 它下面的 `finally { _busy = false; }` 因此永远等不到 —— `_busy` 一直
+      // 是 true，之后每一次切歌都被开头那句 `if (_busy) return` **静默吞掉**。
+      //
+      // 症状用户描述得很准：「初次启动点播放正常出声，然后切歌没反应，
+      // 点一下暂停就好了」—— 暂停让这个 Future 完成，finally 才跑起来。
+      //
+      // 实测日志（2026-11-30 23:37）连刷 18 条
+      // `[Music][WARN] 上一次加载还没结束（_busy=true）`，持续 10 秒，
+      // 而 30 秒的 `_loadTimeout` **一次都没触发** —— 因为卡住的不是加载，
+      // 是这一行。上一轮给 `setAudioSource` 加超时没修到根上。
+      unawaited(_player.play().catchError((Object e) {
+        _setPlaybackError(e);
+      }));
 
       // 封面：换歌后异步抠内嵌图，抠好了再刷一次通知。
       //
@@ -796,7 +816,12 @@ class MusicPlayerProvider extends ChangeNotifier {
       switch (_repeatMode) {
         case MusicRepeatMode.one:
           await _player.seek(Duration.zero);
-          await _player.play();
+          // ⚠️ 同样不能 await。这里卡住的话 `_handlingCompletion` 会一直是
+          // true（它在 finally 里复位），单曲循环从此彻底失效 ——
+          // 而且症状会是「播完一遍就再也不循环」，很容易被当成 repeat 模式没实现。
+          unawaited(_player.play().catchError((Object e) {
+            _setPlaybackError(e);
+          }));
         case MusicRepeatMode.off:
           if (_currentIndex >= _tracks.length - 1) {
             _position = _duration;
