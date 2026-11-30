@@ -37,6 +37,13 @@ class _MusicScreenState extends State<MusicScreen> {
       appBar: AppBar(
         title: const Text('音乐'),
         actions: [
+          // ⚠️ 工具栏只留**高频**操作。原来这里堆了 6 个 IconButton
+          // （歌词 / 刷新服务器 / 清理 / 上传 / 逐首导入 / 导入文件夹），
+          // 每个 48dp，手机上光按钮就 288dp —— 窄屏（V60 是 1080px/3x ≈ 360dp）
+          // 标题会被挤没，靠右那颗还可能被系统手势区吃掉。
+          //
+          // 判断留谁的标准：**一次听歌会用到的**留在外面，
+          // 「整理曲库/往服务器搬东西」这种低频的收进菜单。
           IconButton(
             tooltip: '歌词',
             icon: Icon(
@@ -46,44 +53,81 @@ class _MusicScreenState extends State<MusicScreen> {
             ),
             onPressed: track == null ? null : () => _showLyricsSheet(context),
           ),
-          if (player.hasServerAccess)
-            IconButton(
-              tooltip: '刷新服务器曲库',
-              icon: player.isRefreshingLibrary
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.cloud_download_outlined),
-              onPressed: player.isRefreshingLibrary
-                  ? null
-                  : () => player.refreshServerLibrary(),
-            ),
-          IconButton(
-            tooltip: '清理不存在的文件',
-            icon: const Icon(Icons.cleaning_services_outlined),
-            onPressed:
-                player.tracks.isEmpty ? null : () => _cleanMissing(context),
-          ),
-          IconButton(
-            tooltip: '上传音乐到服务器',
-            icon: const Icon(Icons.cloud_upload_outlined),
-            onPressed: player.isBusy || !player.hasServerAccess
-                ? null
-                : () => _upload(context),
-          ),
-          IconButton(
-            tooltip: '导入本地音乐（逐首选）',
-            icon: const Icon(Icons.library_music_outlined),
-            onPressed: player.isBusy ? null : player.importFiles,
-          ),
           IconButton(
             // 用户 2026-11-30：歌是按专辑/歌手分文件夹放的，
             // 一首首挑几百次不现实，要能整目录导入。
             tooltip: '导入文件夹',
             icon: const Icon(Icons.folder_open_outlined),
             onPressed: player.isBusy ? null : () => _importFolder(context),
+          ),
+          // 其余低频操作收进溢出菜单 —— 不删功能，只降层级。
+          PopupMenuButton<String>(
+            tooltip: '更多',
+            onSelected: (v) {
+              switch (v) {
+                case 'refresh':
+                  player.refreshServerLibrary();
+                  break;
+                case 'importFiles':
+                  player.importFiles();
+                  break;
+                case 'upload':
+                  _upload(context);
+                  break;
+                case 'clean':
+                  _cleanMissing(context);
+                  break;
+              }
+            },
+            itemBuilder: (context) => [
+              if (player.hasServerAccess)
+                PopupMenuItem(
+                  value: 'refresh',
+                  enabled: !player.isRefreshingLibrary,
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: player.isRefreshingLibrary
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.cloud_download_outlined),
+                    title: const Text('刷新服务器曲库'),
+                  ),
+                ),
+              PopupMenuItem(
+                value: 'importFiles',
+                enabled: !player.isBusy,
+                child: const ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.library_music_outlined),
+                  title: Text('导入本地音乐（逐首选）'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'upload',
+                enabled: !player.isBusy && player.hasServerAccess,
+                child: const ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.cloud_upload_outlined),
+                  title: Text('上传音乐到服务器'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'clean',
+                enabled: player.tracks.isNotEmpty,
+                child: const ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.cleaning_services_outlined),
+                  title: Text('清理不存在的文件'),
+                ),
+              ),
+            ],
           ),
         ],
       ),
