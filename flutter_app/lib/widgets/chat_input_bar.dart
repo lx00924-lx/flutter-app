@@ -1151,14 +1151,6 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
     }
   }
 
-  void _toggleClickRecording() {
-    if (_isRecording) {
-      _stopRecording(cancelled: false);
-    } else {
-      _startRecording(isLongPress: false);
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
