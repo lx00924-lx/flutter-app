@@ -408,6 +408,31 @@ class _SettingsScreenState extends State<SettingsScreen>
                   value: s.musicShowOnLockScreen,
                   onChanged: settingsProvider.setMusicShowOnLockScreen,
                 ),
+                // 用户 2026-11-30 要的「通知栏没有歌词开关按钮」。
+                // 注意：他要的是**在这里给一个开关**，不是通知栏上再加一颗按钮 ——
+                // 通知栏已经三颗（上一首/播放/下一首），再加就挤成图标墙了。
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.subtitles_outlined,
+                      color: Color(0xFF0284C7)),
+                  title: const Text('通知栏显示歌词'),
+                  subtitle: Text(
+                    s.musicNotificationLyric
+                        ? '通知正文显示「当前句 · 下一句」'
+                        : '通知正文显示歌手名',
+                  ),
+                  value: s.musicNotificationLyric,
+                  onChanged: settingsProvider.setMusicNotificationLyric,
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.album_outlined,
+                      color: Color(0xFF0284C7)),
+                  title: const Text('通知栏显示专辑封面'),
+                  subtitle: const Text('读取音频文件里内嵌的封面图；没有就不显示'),
+                  value: s.musicNotificationArtwork,
+                  onChanged: settingsProvider.setMusicNotificationArtwork,
+                ),
                 // 桌面歌词只在手机端有意义：电脑端没有「悬浮在其他窗口上层」
                 // 这件事（要做也是 Win32 置顶窗口，属于另一批）。
                 if (Platform.isAndroid) ...[

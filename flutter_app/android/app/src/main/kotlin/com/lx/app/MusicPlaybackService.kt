@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.IBinder
 import android.support.v4.media.MediaMetadataCompat
@@ -267,11 +268,21 @@ class MusicPlaybackService : Service() {
         val playing = MusicNotificationBridge.isPlaying
         val title = MusicNotificationBridge.title.ifEmpty { "未知曲目" }
         val artist = MusicNotificationBridge.artist
+        val lyric = MusicNotificationBridge.lyricLine
+        val lyricNext = MusicNotificationBridge.lyricNext
+
+        // 歌词开着时，正文显示「当前句 · 下一句」；关着时 lyric 为空，
+        // 自动退回显示歌手 —— 不需要另设分支。
+        val contentText = when {
+            lyric.isNotEmpty() && lyricNext.isNotEmpty() -> "$lyric  ·  $lyricNext"
+            lyric.isNotEmpty() -> lyric
+            else -> artist
+        }
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_music)
             .setContentTitle(title)
-            .setContentText(artist)
+            .setContentText(contentText)
             .setContentIntent(openAppIntent())
             .setDeleteIntent(dismissIntent())
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
@@ -282,21 +293,33 @@ class MusicPlaybackService : Service() {
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setVisibility(MusicNotificationBridge.lockScreenVisibility)
-            .addAction(
-                R.drawable.ic_music_prev,
-                "上一首",
-                controlIntent(MusicNotificationBridge.CMD_PREV)
-            )
-            .addAction(
-                if (playing) R.drawable.ic_music_pause else R.drawable.ic_music_play,
-                if (playing) "暂停" else "播放",
-                controlIntent(if (playing) MusicNotificationBridge.CMD_PAUSE else MusicNotificationBridge.CMD_PLAY)
-            )
-            .addAction(
-                R.drawable.ic_music_next,
-                "下一首",
-                controlIntent(MusicNotificationBridge.CMD_NEXT)
-            )
+
+        // 专辑封面。解码失败就跳过 —— 一张坏图不该让整条通知不显示。
+        val art = MusicNotificationBridge.artwork
+        if (art != null && art.isNotEmpty()) {
+            try {
+                val bmp = BitmapFactory.decodeByteArray(art, 0, art.size)
+                if (bmp != null) builder.setLargeIcon(bmp)
+            } catch (e: Exception) {
+                Log.w(TAG, "封面解码失败: ${e.localizedMessage}")
+            }
+        }
+
+        builder.addAction(
+            R.drawable.ic_music_prev,
+            "上一首",
+            controlIntent(MusicNotificationBridge.CMD_PREV)
+        )
+        builder.addAction(
+            if (playing) R.drawable.ic_music_pause else R.drawable.ic_music_play,
+            if (playing) "暂停" else "播放",
+            controlIntent(if (playing) MusicNotificationBridge.CMD_PAUSE else MusicNotificationBridge.CMD_PLAY)
+        )
+        builder.addAction(
+            R.drawable.ic_music_next,
+            "下一首",
+            controlIntent(MusicNotificationBridge.CMD_NEXT)
+        )
 
         if (MusicNotificationBridge.durationMs > 0) {
             builder.setProgress(
@@ -309,12 +332,20 @@ class MusicPlaybackService : Service() {
             )
         }
 
-        val style = MediaStyle()
-            .setMediaSession(session?.sessionToken)
-            // 收起态（小通知）里显示这三个按钮，顺序对应上面 addAction 的顺序
-            .setShowActionsInCompactView(0, 1, 2)
-
-        builder.setStyle(style)
+        // ⚠️ MediaStyle 和 BigTextStyle 只能二选一 —— 后 setStyle 的会覆盖先前的。
+        //
+        // 有歌词时用 BigText：用户要看的正是那一句，MediaStyle 的收起态布局
+        // 没法显示第二行。三颗按钮仍然在（addAction 是通知本身的属性，
+        // 不依赖 MediaStyle）。
+        // 没有歌词时挂 MediaStyle，让它接管收起态的按钮排布。
+        if (lyric.isNotEmpty()) {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
+        } else {
+            val style = MediaStyle()
+                .setMediaSession(session?.sessionToken)
+                .setShowActionsInCompactView(0, 1, 2)
+            builder.setStyle(style)
+        }
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIFICATION_ID, builder.build())

@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../models/music_track.dart';
+import '../services/artwork_reader.dart';
 import '../services/desktop_lyrics_service.dart';
 import '../services/lyrics_service.dart';
 import '../services/music_api_service.dart';
@@ -574,6 +576,13 @@ class MusicPlayerProvider extends ChangeNotifier {
       await _player.setAudioSource(source);
       await _player.setVolume(_volume);
       await _player.play();
+
+      // 封面：换歌后异步抠内嵌图，抠好了再刷一次通知。
+      //
+      // 为什么异步：读 ID3 要打开文件读几 KB~几 MB，同步会卡住起播。
+      // 所以先进播放，图随后补 —— 用户感知是「先出声，封面稍后出现」，
+      // 比「等封面读完了才有声音」好得多。
+      unawaited(_loadArtwork(track));
       if (track.isServer) {
         // 播放一开始就 touch：LRU 按这个时间判断"最久没听"，不是下载时间。
         unawaited(_cache.touch(track));
@@ -810,6 +819,7 @@ class MusicPlayerProvider extends ChangeNotifier {
   void _syncNotification({bool force = false}) {
     if (!MusicNotificationService.instance.available) return;
     final track = currentTrack;
+    final s = _settings.settings;
     unawaited(MusicNotificationService.instance.sync(
       hasTrack: track != null,
       title: track?.title ?? '',
@@ -817,9 +827,66 @@ class MusicPlayerProvider extends ChangeNotifier {
       isPlaying: _playing,
       durationMs: _duration.inMilliseconds,
       positionMs: _position.inMilliseconds,
+      // 封面只在**开了开关且真拿到图**时才传。传空串会让 kotlin 侧白解码一次。
+      artwork: s.musicNotificationArtwork ? _artworkBytes : null,
+      lyricLine: s.musicNotificationLyric ? _currentLyricLine : '',
+      lyricNext: s.musicNotificationLyric ? _currentLyricNext : '',
       forceSync: force,
     ));
   }
+
+  /// 当前这一句歌词（通知栏用）。歌词没加载 / 没开开关时是空串。
+  String get _currentLyricLine {
+    if (_lyrics.isEmpty) return '';
+    final idx = activeLyricIndex(_lyrics, _position);
+    if (idx < 0) return '';
+    return _lyrics.lines[idx].text;
+  }
+
+  /// 下一句。
+  String get _currentLyricNext {
+    if (_lyrics.isEmpty) return '';
+    final idx = activeLyricIndex(_lyrics, _position);
+    if (idx < 0 || idx + 1 >= _lyrics.lines.length) return '';
+    return _lyrics.lines[idx + 1].text;
+  }
+
+  /// 当前曲目的专辑封面字节（缩略图级）。null = 没有封面。
+  ///
+  /// ⚠️ 只在换歌时重算一次并缓存 —— 从音频文件里抠内嵌图要读整个文件，
+  /// 每帧算一次会让主线程直接卡死。`_artworkFor` 记的是这条缓存属于哪首歌。
+  Uint8List? get _artworkBytes {
+    final track = currentTrack;
+    if (track == null) return null;
+    if (_artworkFor == track.id) return _artworkCache;
+    return null; // 还没提取好，先不传
+  }
+
+  Uint8List? _artworkCache;
+  String? _artworkFor;
+
+  /// 抠当前曲目的内嵌封面。抠到就刷新一次通知。
+  ///
+  /// ⚠️ 会判「抠完时还是不是这首歌」—— 抠图期间用户可能已经切歌了，
+  /// 那时把旧封面推到通知栏就是错的（通知显示 A 的封面、实际在放 B）。
+  Future<void> _loadArtwork(MusicTrack track) async {
+    if (!_settings.settings.musicNotificationArtwork) return;
+    if (track.isServer || track.path.trim().isEmpty) {
+      // 服务器曲目没有本地文件可读内嵌图，直接清掉旧封面。
+      _artworkCache = null;
+      _artworkFor = track.id;
+      return;
+    }
+    final bytes = await compute(_readArtworkIsolate, track.path);
+    if (currentTrack?.id != track.id) return; // 已经切走了，丢弃
+    _artworkCache = bytes;
+    _artworkFor = track.id;
+    _syncNotification(force: true);
+  }
+
+  /// 顶层函数 —— `compute` 要求入口是非闭包的可发送函数。
+  static Uint8List? _readArtworkIsolate(String path) =>
+      ArtworkReader.instance.read(path);
 
   void _onSettingsChanged() {
     unawaited(_applySettings());

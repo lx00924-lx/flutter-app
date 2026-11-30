@@ -67,6 +67,31 @@ object MusicNotificationBridge {
     var positionMs: Long = 0L
 
     /**
+     * 专辑封面（编码后的图片字节）。空 = 没有封面，通知栏只显示图标。
+     *
+     * 为什么不在这里解码：`NotificationCompat.Builder.setLargeIcon(Bitmap)`
+     * 要的是 Bitmap，解码会占用原生线程；这里只当中转站（见类注释
+     * 「纯数据」），解码交给 [MusicPlaybackService] 的绘制时机做。
+     *
+     * ⚠️ 别把整张原图塞进来 —— 封面只需要缩略图级别，几十 KB 足够。
+     * Dart 侧已经把图压到 ≤ 512px 再传（见 music_notification_service.dart）。
+     */
+    @Volatile
+    var artwork: ByteArray? = null
+
+    /**
+     * 歌词开关对应的两行文本（当前句 / 下一句）。
+     *
+     * 用户 2026-11-30 要的「通知栏没有歌词开关按钮」。开着的时候
+     * 这两行进通知栏的 `BigTextStyle`（或副标题区），关着就是空串。
+     */
+    @Volatile
+    var lyricLine: String = ""
+
+    @Volatile
+    var lyricNext: String = ""
+
+    /**
      * 锁屏上的显示级别。
      *
      * 这正是当初选「自己写 MediaSessionCompat」而不是 `audio_service` 的理由：
@@ -84,6 +109,9 @@ object MusicNotificationBridge {
         isPlaying: Boolean,
         durationMs: Long,
         positionMs: Long,
+        artwork: ByteArray? = null,
+        lyricLine: String = "",
+        lyricNext: String = "",
     ) {
         this.hasTrack = hasTrack
         this.title = title
@@ -91,6 +119,18 @@ object MusicNotificationBridge {
         this.isPlaying = isPlaying
         this.durationMs = durationMs
         this.positionMs = positionMs
+        this.artwork = artwork
+        this.lyricLine = lyricLine
+        this.lyricNext = lyricNext
+    }
+
+    /// 只更新歌词两行（不动其它状态）。
+    ///
+    /// 和 [applyState] 分开的原因：`updateState` 在 Dart 侧有指纹判定，
+    /// 同一首歌里唱到下一句时 title / isPlaying 都没变，那条路根本不会触发。
+    fun applyLyric(line: String, next: String) {
+        this.lyricLine = line
+        this.lyricNext = next
     }
 
     /** 原生 → Dart：把通知栏/耳机线控/锁屏的按钮事件交给播放器去执行。 */
@@ -122,5 +162,8 @@ object MusicNotificationBridge {
         isPlaying = false
         durationMs = 0L
         positionMs = 0L
+        artwork = null
+        lyricLine = ""
+        lyricNext = ""
     }
 }

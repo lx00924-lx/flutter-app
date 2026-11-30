@@ -375,6 +375,26 @@ class SettingsProvider extends ChangeNotifier {
     _save();
   }
 
+  /// 通知栏正文是否显示歌词（当前句 · 下一句）。
+  ///
+  /// 改了立刻生效：`MusicPlayerProvider` 监听 SettingsProvider，
+  /// `_applySettings()` 里会重推一次通知。
+  void setMusicNotificationLyric(bool enabled) {
+    if (_settings.musicNotificationLyric == enabled) return;
+    _settings.musicNotificationLyric = enabled;
+    _save();
+  }
+
+  /// 通知栏是否显示专辑封面。
+  ///
+  /// 关掉时 provider 会清掉已缓存的封面字节 —— 否则每首歌几十 KB 的图
+  /// 会一直躺在内存里。
+  void setMusicNotificationArtwork(bool enabled) {
+    if (_settings.musicNotificationArtwork == enabled) return;
+    _settings.musicNotificationArtwork = enabled;
+    _save();
+  }
+
   /// 桌面歌词总开关。
   ///
   /// ⚠️ 只改设置，**不在这里要权限** —— 悬浮窗权限必须由界面层在用户点开

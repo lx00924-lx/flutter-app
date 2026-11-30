@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -127,6 +128,12 @@ class MusicNotificationService {
   ///
   /// [positionMs] 不进指纹 —— 那是每秒都变的东西。只有换歌、播放/暂停、
   /// 进度被拖动（[forceSync] 为 true）时才真的发一次。
+  ///
+  /// [artwork] / [lyricLine] / [lyricNext] 是用户 2026-11-30 要的
+  /// 「通知栏要专辑封面 + 歌词开关」。三条都**不进指纹**：
+  /// - artwork 换歌才变，而换歌已经由 title 体现在指纹里，
+  ///   算进指纹会让每次 title 变化都重传几十 KB；
+  /// - 歌词每句都在变，进指纹等于每秒一次跨平台调用（正是那个老坑）。
   Future<void> sync({
     required bool hasTrack,
     required String title,
@@ -134,6 +141,9 @@ class MusicNotificationService {
     required bool isPlaying,
     required int durationMs,
     required int positionMs,
+    Uint8List? artwork,
+    String lyricLine = '',
+    String lyricNext = '',
     bool forceSync = false,
   }) async {
     if (!_available) return;
@@ -156,9 +166,36 @@ class MusicNotificationService {
         'isPlaying': isPlaying,
         'durationMs': durationMs,
         'positionMs': positionMs,
+        // 只有真带图时才放进 map —— 省一次序列化。
+        if (artwork != null && artwork.isNotEmpty) 'artwork': artwork,
+        'lyricLine': lyricLine,
+        'lyricNext': lyricNext,
       });
     } catch (e) {
       debugPrint('[MusicNotification] 同步状态失败: $e');
+    }
+  }
+
+  String _lastLyricLine = '';
+  String _lastLyricNext = '';
+
+  /// 单独推一次歌词。
+  ///
+  /// 为什么不能复用 [sync]：`sync` 的指纹挡住了「同一首歌里的下一句」——
+  /// 唱到下一句时 title / isPlaying 都没变，指纹相同直接 return，
+  /// 歌词就永远停在第一句。所以歌词必须有自己的一路。
+  Future<void> syncLyric({required String line, required String next}) async {
+    if (!_available) return;
+    if (line == _lastLyricLine && next == _lastLyricNext) return;
+    _lastLyricLine = line;
+    _lastLyricNext = next;
+    try {
+      await _channel.invokeMethod('updateLyric', <String, Object?>{
+        'line': line,
+        'next': next,
+      });
+    } catch (e) {
+      debugPrint('[MusicNotification] 同步歌词失败: $e');
     }
   }
 
