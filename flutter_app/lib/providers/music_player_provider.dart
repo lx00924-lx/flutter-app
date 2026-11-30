@@ -727,6 +727,19 @@ class MusicPlayerProvider extends ChangeNotifier {
       position: value,
       settings: _settings.settings,
     ));
+    // 通知栏歌词**必须自己一路**。
+    //
+    // ⚠️ 不能指望 `_syncNotification`：它的指纹由 title/isPlaying 组成，
+    // 同一首歌唱到下一句时那两个都没变，指纹相同直接 return ——
+    // 歌词会永远停在换歌那一刻那一句。这就是「加了歌词开关但只有第一句」的形状。
+    //
+    // `syncLyric` 内部有 `_lastLyricLine` 判重，所以这里每帧调不会每次过通道。
+    if (_settings.settings.musicNotificationLyric) {
+      unawaited(MusicNotificationService.instance.syncLyric(
+        line: _currentLyricLine,
+        next: _currentLyricNext,
+      ));
+    }
     // 小组件只写入秒级位置，不每帧写 SharedPreferences。
     unawaited(MusicWidgetService.instance.sync(
       track: currentTrack,
@@ -946,6 +959,18 @@ class MusicPlayerProvider extends ChangeNotifier {
     await MusicNotificationService.instance
         .setLockScreenVisible(_settings.settings.musicShowOnLockScreen);
     await _enforceCacheCap();
+    // 通知栏歌词：开关**关掉时**要把已经显示的那句清掉。
+    //
+    // ⚠️ 光靠 `_onPosition` 里的 `if` 不够 —— 关掉之后那条路径不再被走，
+    // 通知栏会一直挂着最后一句歌词，直到下次换歌/暂停才刷掉。
+    // 所以这里无论开还是关，都主动推一次（关就推空串）。
+    final lyricOn = _settings.settings.musicNotificationLyric;
+    unawaited(MusicNotificationService.instance.syncLyric(
+      line: lyricOn ? _currentLyricLine : '',
+      next: lyricOn ? _currentLyricNext : '',
+    ));
+    // 封面开关同理：关掉要让它立刻消失，而不是留到下一首歌。
+    _syncNotification(force: true);
     // 桌面歌词：开关关了要立刻收起来，字号/颜色改了要立刻应用。
     if (_settings.settings.desktopLyricsEnabled) {
       await DesktopLyricsService.instance.applyStyle(_settings.settings);
