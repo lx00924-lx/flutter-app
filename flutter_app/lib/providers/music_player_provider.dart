@@ -1060,14 +1060,6 @@ class MusicPlayerProvider extends ChangeNotifier {
     return _lyrics.lines[idx].text;
   }
 
-  /// 下一句。
-  String get _currentLyricNext {
-    if (_lyrics.isEmpty) return '';
-    final idx = activeLyricIndex(_lyrics, _position);
-    if (idx < 0 || idx + 1 >= _lyrics.lines.length) return '';
-    return _lyrics.lines[idx + 1].text;
-  }
-
   /// 当前曲目的专辑封面字节（缩略图级）。null = 没有封面。
   ///
   /// ⚠️ 只在换歌时重算一次并缓存 —— 从音频文件里抠内嵌图要读整个文件，
