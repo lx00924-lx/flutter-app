@@ -43,6 +43,9 @@ object MusicNotificationBridge {
     const val CMD_STOP = "stop"
     const val CMD_SEEK = "seek"
 
+    /** 通知栏「词」按钮：切换桌面歌词浮窗（不是让通知栏显示歌词）。 */
+    const val CMD_LYRICS = "toggle_lyrics"
+
     /** 当前订阅的 MethodChannel。App 重启后会被换成新的实例。 */
     @Volatile
     var channel: MethodChannel? = null
@@ -91,6 +94,10 @@ object MusicNotificationBridge {
     @Volatile
     var lyricNext: String = ""
 
+    /** 桌面歌词当前是否开着 —— 只用来决定「词」按钮画成开还是关。 */
+    @Volatile
+    var lyricsOn: Boolean = false
+
     /**
      * 锁屏上的显示级别。
      *
@@ -112,6 +119,7 @@ object MusicNotificationBridge {
         artwork: ByteArray? = null,
         lyricLine: String = "",
         lyricNext: String = "",
+        lyricsOn: Boolean = false,
     ) {
         this.hasTrack = hasTrack
         this.title = title
@@ -122,12 +130,17 @@ object MusicNotificationBridge {
         this.artwork = artwork
         this.lyricLine = lyricLine
         this.lyricNext = lyricNext
+        this.lyricsOn = lyricsOn
     }
 
     /// 只更新歌词两行（不动其它状态）。
     ///
     /// 和 [applyState] 分开的原因：`updateState` 在 Dart 侧有指纹判定，
     /// 同一首歌里唱到下一句时 title / isPlaying 都没变，那条路根本不会触发。
+    fun applyLyricsOn(on: Boolean) {
+        this.lyricsOn = on
+    }
+
     fun applyLyric(line: String, next: String) {
         this.lyricLine = line
         this.lyricNext = next
@@ -165,5 +178,6 @@ object MusicNotificationBridge {
         artwork = null
         lyricLine = ""
         lyricNext = ""
+        lyricsOn = false
     }
 }

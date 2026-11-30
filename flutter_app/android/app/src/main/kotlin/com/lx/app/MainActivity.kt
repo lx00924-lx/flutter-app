@@ -91,8 +91,6 @@ class MainActivity: FlutterActivity() {
                         // 封面以 ByteArray 过通道（Dart 那边传 Uint8List）。
                         // 解析失败/没传都当"没有封面"，不影响通知本身。
                         artwork = call.argument<ByteArray>("artwork"),
-                        lyricLine = call.argument<String>("lyricLine") ?: "",
-                        lyricNext = call.argument<String>("lyricNext") ?: "",
                     )
                     if (hasTrack) {
                         // 先 ensure（服务没跑就拉起来），再刷新。顺序不能反：
@@ -104,13 +102,10 @@ class MainActivity: FlutterActivity() {
                     }
                     result.success(true)
                 }
-                "updateLyric" -> {
-                    // 只换歌词两行，不重画通知的其它部分。
-                    // 单独一条是为了绕开 `updateState` 的指纹 —— 判定重
-                    // 用的是 title/isPlaying，同一首歌换句根本不触发。
-                    MusicNotificationBridge.applyLyric(
-                        line = call.argument<String>("line") ?: "",
-                        next = call.argument<String>("next") ?: "",
+                "setLyricsOn" -> {
+                    // 「词」按钮的开/关状态。只影响那颗按钮的图标，不影响正文。
+                    MusicNotificationBridge.applyLyricsOn(
+                        on = call.argument<Boolean>("on") ?: false,
                     )
                     MusicPlaybackService.refresh(this)
                     result.success(true)

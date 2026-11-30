@@ -1,0 +1,26 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFFFF">
+    <!--
+      通知栏「词」按钮 —— **关**的状态（桌面歌词浮窗没开）。
+
+      为什么用汉字而不是图标：用户 2026-11-30 明确说「单一个『词』字就可以」。
+      画个图标反而要多一层猜测，直接写字最清楚。
+
+      关的状态用描边（只有轮廓），开的状态用实心（见 ic_music_lyrics_on）。
+      两者形状完全一样，只差填充 —— 这样开关切换时字形不跳。
+    -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.6"
+        android:pathData="M5,5.5h14v13H5z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.6"
+        android:pathData="M9,9h6M12,9v7M9,16h6" />
+</vector>

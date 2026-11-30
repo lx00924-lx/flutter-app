@@ -17,6 +17,13 @@ const String kCmdPrevious = 'previous';
 const String kCmdStop = 'stop';
 const String kCmdSeek = 'seek';
 
+/// 切换**桌面歌词**浮窗（通知栏那颗「词」按钮）。
+///
+/// ⚠️ 注意它**不是**「让通知栏显示歌词」。用户 2026-11-30 明确说过：
+/// 「不是通知栏歌词，是桌面歌词，通知栏不显示歌词，太挤了」。
+/// 所以这颗按钮的作用是开关桌面上那个浮窗，通知栏正文只显示歌手。
+const String kCmdToggleDesktopLyrics = 'toggle_lyrics';
+
 /// 通知栏回传的命令字面量 —— **Dart 侧的唯一来源**。
 ///
 /// ## 为什么要把它们从散落的字符串收成常量
@@ -39,6 +46,7 @@ const List<String> kMusicCommands = <String>[
   kCmdPrevious,
   kCmdStop,
   kCmdSeek,
+  kCmdToggleDesktopLyrics,
 ];
 
 /// 上面那组的查表版（判断"这个命令认不认识"用）。
@@ -129,11 +137,12 @@ class MusicNotificationService {
   /// [positionMs] 不进指纹 —— 那是每秒都变的东西。只有换歌、播放/暂停、
   /// 进度被拖动（[forceSync] 为 true）时才真的发一次。
   ///
-  /// [artwork] / [lyricLine] / [lyricNext] 是用户 2026-11-30 要的
-  /// 「通知栏要专辑封面 + 歌词开关」。三条都**不进指纹**：
-  /// - artwork 换歌才变，而换歌已经由 title 体现在指纹里，
-  ///   算进指纹会让每次 title 变化都重传几十 KB；
-  /// - 歌词每句都在变，进指纹等于每秒一次跨平台调用（正是那个老坑）。
+  /// [artwork] 不进指纹：换歌才变，而换歌已经由 title 体现在指纹里，
+  /// 算进去会让每次 title 变化都重传几十 KB。
+  ///
+  /// ⚠️ **没有歌词参数了**。用户 2026-11-30 明确说：
+  /// 「不是通知栏歌词，是桌面歌词，通知栏不显示歌词，太挤了」。
+  /// 通知栏正文只显示歌手。歌词归桌面浮窗，由「词」按钮控制。
   Future<void> sync({
     required bool hasTrack,
     required String title,
@@ -142,8 +151,6 @@ class MusicNotificationService {
     required int durationMs,
     required int positionMs,
     Uint8List? artwork,
-    String lyricLine = '',
-    String lyricNext = '',
     bool forceSync = false,
   }) async {
     if (!_available) return;
@@ -168,36 +175,27 @@ class MusicNotificationService {
         'positionMs': positionMs,
         // 只有真带图时才放进 map —— 省一次序列化。
         if (artwork != null && artwork.isNotEmpty) 'artwork': artwork,
-        'lyricLine': lyricLine,
-        'lyricNext': lyricNext,
       });
     } catch (e) {
       debugPrint('[MusicNotification] 同步状态失败: $e');
     }
   }
 
-  String _lastLyricLine = '';
-  String _lastLyricNext = '';
-
-  /// 单独推一次歌词。
+  /// 把**桌面歌词开关的当前状态**推给原生，让「词」按钮显示成开/关。
   ///
-  /// 为什么不能复用 [sync]：`sync` 的指纹挡住了「同一首歌里的下一句」——
-  /// 唱到下一句时 title / isPlaying 都没变，指纹相同直接 return，
-  /// 歌词就永远停在第一句。所以歌词必须有自己的一路。
-  Future<void> syncLyric({required String line, required String next}) async {
+  /// 只影响那颗按钮的图标，不影响正文（正文永远是歌手）。
+  Future<void> setDesktopLyricsOn(bool on) async {
     if (!_available) return;
-    if (line == _lastLyricLine && next == _lastLyricNext) return;
-    _lastLyricLine = line;
-    _lastLyricNext = next;
+    if (on == _lastLyricsOn) return;
+    _lastLyricsOn = on;
     try {
-      await _channel.invokeMethod('updateLyric', <String, Object?>{
-        'line': line,
-        'next': next,
-      });
+      await _channel.invokeMethod('setLyricsOn', <String, Object?>{'on': on});
     } catch (e) {
-      debugPrint('[MusicNotification] 同步歌词失败: $e');
+      debugPrint('[MusicNotification] 同步「词」按钮状态失败: $e');
     }
   }
+
+  bool _lastLyricsOn = false;
 
   /// 用户划掉通知 / 曲库清空时收起通知。
   Future<void> dismiss() async {

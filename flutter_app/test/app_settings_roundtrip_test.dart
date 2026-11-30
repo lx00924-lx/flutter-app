@@ -11,7 +11,7 @@ import 'package:lxai_app/models/app_settings.dart';
 /// - 运行不报错
 /// - 用户看到的是「设置改了，重开 App 又变回去」
 ///
-/// 2026-11-30 这轮加了两个字段（`musicNotificationLyric` /
+/// 2026-11-30 这轮加了两个字段（`musicWidgetLyric` /
 /// `musicNotificationArtwork`），正好把这条守起来。
 ///
 /// ⚠️ 这里**故意不做「用反射遍历所有字段」**：Dart 没反射，
@@ -26,9 +26,9 @@ void main() {
 
       // 这次新增的两个字段
       expect(
-        round.musicNotificationLyric,
-        original.musicNotificationLyric,
-        reason: 'musicNotificationLyric 往返丢失 —— 多半是 fromMap 少读了一行',
+        round.musicWidgetLyric,
+        original.musicWidgetLyric,
+        reason: 'musicWidgetLyric 往返丢失 —— 多半是 fromMap 少读了一行',
       );
       expect(
         round.musicNotificationArtwork,
@@ -49,7 +49,7 @@ void main() {
       // fromMap 也读错同一个键名，两边一起错仍然相等 —— 测不出来。
       // 必须改成与默认相反的值，才能证明这条线路真的在传。
       final original = AppSettings(
-        musicNotificationLyric: true, // 默认 false
+        musicWidgetLyric: true, // 默认 false
         musicNotificationArtwork: false, // 默认 true
         musicShowOnLockScreen: false, // 默认 true
         desktopLyricsEnabled: true, // 默认 false
@@ -57,7 +57,7 @@ void main() {
       );
       final round = AppSettings.fromMap(original.toMap());
 
-      expect(round.musicNotificationLyric, isTrue);
+      expect(round.musicWidgetLyric, isTrue);
       expect(round.musicNotificationArtwork, isFalse);
       expect(round.musicShowOnLockScreen, isFalse);
       expect(round.desktopLyricsEnabled, isTrue);
@@ -67,9 +67,9 @@ void main() {
     test('toMap 里确实写了这两个新键', () {
       final map = AppSettings().toMap();
       expect(
-        map.containsKey('musicNotificationLyric'),
+        map.containsKey('musicWidgetLyric'),
         isTrue,
-        reason: 'toMap 漏写 musicNotificationLyric，值永远不会落盘',
+        reason: 'toMap 漏写 musicWidgetLyric，值永远不会落盘',
       );
       expect(
         map.containsKey('musicNotificationArtwork'),
@@ -81,7 +81,7 @@ void main() {
     test('缺键时走默认值，不崩', () {
       // 老版本 App 存的 map 里没有这两个键 —— 升级后第一次启动会读它。
       final round = AppSettings.fromMap(<dynamic, dynamic>{});
-      expect(round.musicNotificationLyric, isFalse);
+      expect(round.musicWidgetLyric, isFalse);
       expect(round.musicNotificationArtwork, isTrue);
     });
   });

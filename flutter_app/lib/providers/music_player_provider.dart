@@ -552,8 +552,32 @@ class MusicPlayerProvider extends ChangeNotifier {
     );
   }
 
+  /// 加载一首歌的超时。
+  ///
+  /// ⚠️ 这个超时是**防死锁**的，不是"优化"。
+  ///
+  /// 用户 2026-11-30 报了两个症状，其实是同一个根因：
+  /// - 「上一首下一首无法切歌」
+  /// - 「app 音乐无法点击播放……强制停止应用后再打开就可以了」
+  ///
+  /// 根因：`_playIndex` 开头的 `if (_busy) return` + 下面几个 `await`。
+  /// 其中 `setAudioSource` 对 `LockCachingAudioSource` 要等网络下载，
+  /// **网络差时可能很久不返回**；一旦永不返回，`finally` 不会执行，
+  /// `_busy` 就永远是 `true` —— 之后每一次切歌/播放都被那句 `return` 静默吞掉。
+  /// 「强制停止再打开」能好，正是因为重启把 `_busy` 重置成 false。
+  ///
+  /// 所以关键 await 必须有上限：超时就抛 → `finally` 执行 → `_busy` 复位 →
+  /// 用户看到明确错误、并且可以立刻重试，而不是整个播放器假死。
+  static const Duration _loadTimeout = Duration(seconds: 30);
+
   Future<void> _playIndex(int index) async {
-    if (index < 0 || index >= _tracks.length || _busy) return;
+    if (index < 0 || index >= _tracks.length) return;
+    if (_busy) {
+      // 不再静默丢弃 —— 这是「点了没反应」最难查的形状。
+      debugPrint('[Music][WARN] 上一次加载还没结束（_busy=true），忽略这次切歌。'
+          '如果反复出现说明加载卡住了，看 _loadTimeout。');
+      return;
+    }
     _busy = true;
     _clearError();
     _currentIndex = index;
@@ -570,10 +594,20 @@ class MusicPlayerProvider extends ChangeNotifier {
         notifyListeners();
         unawaited(_loadLyrics(track));
       }
-      final source = await _buildSource(track);
+      final source = await _buildSource(track).timeout(
+        _loadTimeout,
+        onTimeout: () => throw TimeoutException('解析音源超时（${_loadTimeout.inSeconds} 秒）'),
+      );
       // `useLazyPreparation: false` 不设 —— 默认行为就是"设源即开始缓冲"，
       // 我们要的就是立刻能听到，而不是等下一帧。
-      await _player.setAudioSource(source);
+      //
+      // ⚠️ 这个 await 是死锁的主要来源：`LockCachingAudioSource` 要等网络，
+      // 服务器曲目在弱网下可能长时间不返回。必须设上限。
+      await _player.setAudioSource(source).timeout(
+        _loadTimeout,
+        onTimeout: () => throw TimeoutException(
+            '加载音频超时（${_loadTimeout.inSeconds} 秒），可能是网络问题或文件读不到'),
+      );
       await _player.setVolume(_volume);
       await _player.play();
 
@@ -706,7 +740,7 @@ class MusicPlayerProvider extends ChangeNotifier {
       // 用户 2026-11-30：小组件要「控件播放 + 上一首下一首 + 歌词 + 专辑背景图」。
       // 控件那三颗在 Kotlin 侧（走广播），这里只喂数据。
       artwork: _artworkBytes,
-      lyric: _settings.settings.musicNotificationLyric ? _currentLyricLine : '',
+      lyric: _settings.settings.musicWidgetLyric ? _currentLyricLine : '',
     ));
     if (state.processingState == ProcessingState.completed) {
       unawaited(_onCompleted());
@@ -727,27 +761,17 @@ class MusicPlayerProvider extends ChangeNotifier {
       position: value,
       settings: _settings.settings,
     ));
-    // 通知栏歌词**必须自己一路**。
-    //
-    // ⚠️ 不能指望 `_syncNotification`：它的指纹由 title/isPlaying 组成，
-    // 同一首歌唱到下一句时那两个都没变，指纹相同直接 return ——
-    // 歌词会永远停在换歌那一刻那一句。这就是「加了歌词开关但只有第一句」的形状。
-    //
-    // `syncLyric` 内部有 `_lastLyricLine` 判重，所以这里每帧调不会每次过通道。
-    if (_settings.settings.musicNotificationLyric) {
-      unawaited(MusicNotificationService.instance.syncLyric(
-        line: _currentLyricLine,
-        next: _currentLyricNext,
-      ));
-    }
     // 小组件只写入秒级位置，不每帧写 SharedPreferences。
+    //
+    // 小组件上的歌词是**另一回事**：它由用户 2026-11-30 要的「桌面小组件加
+    // 显示歌词按钮」控制，跟通知栏无关（通知栏不放歌词，太挤）。
     unawaited(MusicWidgetService.instance.sync(
       track: currentTrack,
       isPlaying: _playing,
       position: value,
       duration: _duration,
       artwork: _artworkBytes,
-      lyric: _settings.settings.musicNotificationLyric ? _currentLyricLine : '',
+      lyric: _settings.settings.musicWidgetLyric ? _currentLyricLine : '',
     ));
   }
 
@@ -815,6 +839,12 @@ class MusicPlayerProvider extends ChangeNotifier {
         unawaited(previous());
       case kCmdStop:
         unawaited(stopPlayback());
+      case kCmdToggleDesktopLyrics:
+        // 通知栏那颗「词」按钮：开关**桌面歌词浮窗**。
+        //
+        // ⚠️ 不是「通知栏显示歌词」—— 用户 2026-11-30 明确说通知栏别放歌词（太挤），
+        // 「词」是控制桌面上那个浮窗的。
+        unawaited(toggleDesktopLyrics());
       case kCmdSeek:
         if (arg is num) {
           unawaited(seek(Duration(milliseconds: arg.toInt())));
@@ -829,6 +859,44 @@ class MusicPlayerProvider extends ChangeNotifier {
         debugPrint('[Music][WARN] 未知的通知命令 "$command"'
             '（原生加了命令但 Dart 没接？请看 kMusicCommands）');
     }
+  }
+
+  /// 切换桌面歌词浮窗（通知栏那颗「词」按钮、以及小组件的「词」按钮都走这里）。
+  ///
+  /// ## 没有悬浮窗权限时怎么办
+  ///
+  /// 通知栏/小组件按钮触发时**没有 Activity context**，弹不出系统授权页。
+  /// 所以这里不尝试申请，而是：
+  /// - 仍然把开关打开（用户明确点了，意图清楚）
+  /// - 但浮窗显示不出来时给一条**明确错误**，告诉他去设置里给权限
+  ///
+  /// 不给错误的话就是「点了没反应」，正是最难查的形状。
+  Future<void> toggleDesktopLyrics() async {
+    final next = !_settings.settings.desktopLyricsEnabled;
+    _settings.setDesktopLyricsEnabled(next);
+    if (!next) {
+      await DesktopLyricsService.instance.hide();
+      _syncNotification(force: true);
+      return;
+    }
+    // 要打开：先确认权限在不在。
+    //
+    // 用 `refreshAvailability()` 而不是 `ensurePermission()` —— 后者会**跳系统设置页**，
+    // 那需要 Activity context，而且用户只是点了通知栏一颗按钮，
+    // 突然被弹去系统设置会很突兀。这里只查，不申请。
+    final ok = await DesktopLyricsService.instance.refreshAvailability();
+    if (!ok) {
+      _error = '桌面歌词需要「显示在其他应用上层」权限，请到 设置 → 音乐 里打开';
+      notifyListeners();
+      return;
+    }
+    await DesktopLyricsService.instance.applyStyle(_settings.settings);
+    await DesktopLyricsService.instance.sync(
+      lyrics: _lyrics,
+      position: _position,
+      settings: _settings.settings,
+    );
+    _syncNotification(force: true);
   }
 
   /// 把当前状态推给通知栏。
@@ -846,15 +914,16 @@ class MusicPlayerProvider extends ChangeNotifier {
       isPlaying: _playing,
       durationMs: _duration.inMilliseconds,
       positionMs: _position.inMilliseconds,
-      // 封面只在**开了开关且真拿到图**时才传。传空串会让 kotlin 侧白解码一次。
+      // 封面只在**开了开关且真拿到图**时才传。传空会让 kotlin 侧白解码一次。
       artwork: s.musicNotificationArtwork ? _artworkBytes : null,
-      lyricLine: s.musicNotificationLyric ? _currentLyricLine : '',
-      lyricNext: s.musicNotificationLyric ? _currentLyricNext : '',
       forceSync: force,
     ));
+    // 「词」按钮的开关状态 —— 只影响那颗按钮的图标，不影响正文。
+    unawaited(MusicNotificationService.instance
+        .setDesktopLyricsOn(s.desktopLyricsEnabled));
   }
 
-  /// 当前这一句歌词（通知栏用）。歌词没加载 / 没开开关时是空串。
+  /// 当前这一句歌词（小组件用）。歌词没加载时是空串。
   String get _currentLyricLine {
     if (_lyrics.isEmpty) return '';
     final idx = activeLyricIndex(_lyrics, _position);
@@ -959,17 +1028,8 @@ class MusicPlayerProvider extends ChangeNotifier {
     await MusicNotificationService.instance
         .setLockScreenVisible(_settings.settings.musicShowOnLockScreen);
     await _enforceCacheCap();
-    // 通知栏歌词：开关**关掉时**要把已经显示的那句清掉。
-    //
-    // ⚠️ 光靠 `_onPosition` 里的 `if` 不够 —— 关掉之后那条路径不再被走，
-    // 通知栏会一直挂着最后一句歌词，直到下次换歌/暂停才刷掉。
-    // 所以这里无论开还是关，都主动推一次（关就推空串）。
-    final lyricOn = _settings.settings.musicNotificationLyric;
-    unawaited(MusicNotificationService.instance.syncLyric(
-      line: lyricOn ? _currentLyricLine : '',
-      next: lyricOn ? _currentLyricNext : '',
-    ));
     // 封面开关同理：关掉要让它立刻消失，而不是留到下一首歌。
+    // 这里顺带把「词」按钮的开关状态也推一次（桌面歌词开关变了要反映到那颗按钮上）。
     _syncNotification(force: true);
     // 桌面歌词：开关关了要立刻收起来，字号/颜色改了要立刻应用。
     if (_settings.settings.desktopLyricsEnabled) {

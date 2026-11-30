@@ -379,9 +379,9 @@ class SettingsProvider extends ChangeNotifier {
   ///
   /// 改了立刻生效：`MusicPlayerProvider` 监听 SettingsProvider，
   /// `_applySettings()` 里会重推一次通知。
-  void setMusicNotificationLyric(bool enabled) {
-    if (_settings.musicNotificationLyric == enabled) return;
-    _settings.musicNotificationLyric = enabled;
+  void setMusicWidgetLyric(bool enabled) {
+    if (_settings.musicWidgetLyric == enabled) return;
+    _settings.musicWidgetLyric = enabled;
     _save();
   }
 

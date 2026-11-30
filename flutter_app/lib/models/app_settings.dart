@@ -240,14 +240,18 @@ class AppSettings {
   /// 由 `MusicPlaybackService` 直接映射到通知上。
   bool musicShowOnLockScreen;
 
-  /// 通知栏里显示歌词（当前句 · 下一句），而不是只显示歌手。
+  /// 桌面**小组件**上显示歌词（当前这一句）。
   ///
-  /// 用户 2026-11-30 报「通知栏没有歌词开关按钮」—— 注意他要的是
-  /// **App 设置里的一个开关**，不是通知栏上再放一颗按钮（通知栏已经
-  /// 三颗了，再加会挤成一排图标）。
+  /// ⚠️ 这是**小组件**的开关，不是通知栏的。
   ///
-  /// 默认关：通知栏地方小，多数时候看歌名歌手就够；他自己开了才显示。
-  bool musicNotificationLyric;
+  /// 历史：一开始（`a59fb09`）做的是「通知栏显示歌词」，因为我把用户那句
+  /// 「通知栏没有歌词开关按钮」理解成了「让通知栏显示歌词」。
+  /// 用户 2026-11-30 21:05 澄清：**「不是通知栏歌词，是桌面歌词，
+  /// 通知栏不显示歌词，太挤了」** —— 他要的是通知栏那颗「词」按钮去开关
+  /// 桌面浮窗。所以通知栏歌词这套逻辑已全部删除，这个字段改给小组件用。
+  ///
+  /// 默认关：小组件本来就矮，加一行歌词会再高一点，用户点了才显示。
+  bool musicWidgetLyric;
 
   /// 通知栏显示专辑封面。
   ///
@@ -364,7 +368,7 @@ class AppSettings {
     this.showDebugFab = false,
     this.musicCacheCapMb = 512,
     this.musicShowOnLockScreen = true,
-    this.musicNotificationLyric = false,
+    this.musicWidgetLyric = false,
     this.musicNotificationArtwork = true,
     this.desktopLyricsEnabled = false,
     this.desktopLyricsTextScale = 100,
@@ -454,7 +458,7 @@ class AppSettings {
       'showDebugFab': showDebugFab,
       'musicCacheCapMb': musicCacheCapMb,
       'musicShowOnLockScreen': musicShowOnLockScreen,
-      'musicNotificationLyric': musicNotificationLyric,
+      'musicWidgetLyric': musicWidgetLyric,
       'musicNotificationArtwork': musicNotificationArtwork,
       'desktopLyricsEnabled': desktopLyricsEnabled,
       'desktopLyricsTextScale': desktopLyricsTextScale,
@@ -616,7 +620,7 @@ class AppSettings {
       // 上限缺键时才用 512；0 是合法值（不限），不能用 `?? 512` 那种写法把 0 抹掉。
       musicCacheCapMb: (map['musicCacheCapMb'] as num?)?.toInt() ?? 512,
       musicShowOnLockScreen: map['musicShowOnLockScreen'] as bool? ?? true,
-      musicNotificationLyric: map['musicNotificationLyric'] as bool? ?? false,
+      musicWidgetLyric: map['musicWidgetLyric'] as bool? ?? false,
       musicNotificationArtwork:
           map['musicNotificationArtwork'] as bool? ?? true,
       desktopLyricsEnabled: map['desktopLyricsEnabled'] as bool? ?? false,

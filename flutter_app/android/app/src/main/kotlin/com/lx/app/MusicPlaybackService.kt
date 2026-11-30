@@ -268,22 +268,20 @@ class MusicPlaybackService : Service() {
         val playing = MusicNotificationBridge.isPlaying
         val title = MusicNotificationBridge.title.ifEmpty { "未知曲目" }
         val artist = MusicNotificationBridge.artist
-        val lyric = MusicNotificationBridge.lyricLine
-        val lyricNext = MusicNotificationBridge.lyricNext
+        val lyricsOn = MusicNotificationBridge.lyricsOn
 
-        // 歌词开着时，正文显示「当前句 · 下一句」；关着时 lyric 为空，
-        // 自动退回显示歌手。
+        // ⚠️ 通知栏**不显示歌词** —— 用户 2026-11-30 21:05 明确说的：
+        // 「不是通知栏歌词，是桌面歌词，通知栏不显示歌词，太挤了」。
+        // 所以正文只显示歌手，歌词归桌面浮窗，由下面那颗「词」按钮控制。
         //
-        // ⚠️ 最后一层兜底不能少：`artist` 常常是空串 —— 本地导入的歌只从文件名
-        // 取了 title，没填 artist（`music_library_service.dart` 的 `_titleFromPath`）。
-        // 2026-11-30 真机 dumpsys 实测：通知的 `android.text` 就是 **空字符串**，
-        // 通知栏上标题下面那行一片空白。空正文比显示"未知歌手"更糟，
-        // 因为用户会以为通知坏了。
-        val contentText = when {
-            lyric.isNotEmpty() && lyricNext.isNotEmpty() -> "$lyric  ·  $lyricNext"
-            lyric.isNotEmpty() -> lyric
-            artist.isNotBlank() -> artist
-            else -> if (playing) "正在播放" else "已暂停"
+        // 兜底不能少：`artist` 常常是空串 —— 本地导入的歌只从文件名取了 title，
+        // 没填 artist（`music_library_service.dart` 的 `_titleFromPath`）。
+        // 2026-11-30 真机 dumpsys 实测 `android.text` 就是空字符串，
+        // 通知栏标题下面一片空白。空正文比显示"未知歌手"更糟，用户会以为通知坏了。
+        val contentText = if (artist.isNotBlank()) {
+            artist
+        } else {
+            if (playing) "正在播放" else "已暂停"
         }
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -327,6 +325,14 @@ class MusicPlaybackService : Service() {
             "下一首",
             controlIntent(MusicNotificationBridge.CMD_NEXT)
         )
+        // 第四颗：「词」—— 开关**桌面歌词浮窗**（不是让通知栏显示歌词）。
+        // 用户 2026-11-30：「通知栏加显示歌词按钮，单一个『词』字就可以」。
+        // 开着时给个高亮图标，关着时用暗的那个。
+        builder.addAction(
+            if (lyricsOn) R.drawable.ic_music_lyrics_on else R.drawable.ic_music_lyrics_off,
+            "词",
+            controlIntent(MusicNotificationBridge.CMD_LYRICS)
+        )
 
         if (MusicNotificationBridge.durationMs > 0) {
             builder.setProgress(
@@ -339,20 +345,19 @@ class MusicPlaybackService : Service() {
             )
         }
 
-        // ⚠️ MediaStyle 和 BigTextStyle 只能二选一 —— 后 setStyle 的会覆盖先前的。
+        // 只挂 MediaStyle。
         //
-        // 有歌词时用 BigText：用户要看的正是那一句，MediaStyle 的收起态布局
-        // 没法显示第二行。三颗按钮仍然在（addAction 是通知本身的属性，
-        // 不依赖 MediaStyle）。
-        // 没有歌词时挂 MediaStyle，让它接管收起态的按钮排布。
-        if (lyric.isNotEmpty()) {
-            builder.setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
-        } else {
-            val style = MediaStyle()
-                .setMediaSession(session?.sessionToken)
-                .setShowActionsInCompactView(0, 1, 2)
-            builder.setStyle(style)
-        }
+        // 原来这里有个 `if (lyric.isNotEmpty()) BigTextStyle else MediaStyle` ——
+        // 已删除，因为通知栏不再显示歌词（用户 2026-11-30：「通知栏不显示歌词，
+        // 太挤了」）。而且那个分支还有个隐患：BigTextStyle 会**盖掉** MediaStyle，
+        // 一盖就丢了 MediaSession 的收起态按钮排布。
+        //
+        // 收起态只放前 3 颗（上一首 / 播放 / 下一首）——「词」留到展开态。
+        // MediaStyle 的 compact view 最多 3 个，塞 4 个会挤成一排小点。
+        val style = MediaStyle()
+            .setMediaSession(session?.sessionToken)
+            .setShowActionsInCompactView(0, 1, 2)
+        builder.setStyle(style)
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIFICATION_ID, builder.build())

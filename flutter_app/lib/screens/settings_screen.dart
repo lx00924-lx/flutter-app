@@ -408,22 +408,12 @@ class _SettingsScreenState extends State<SettingsScreen>
                   value: s.musicShowOnLockScreen,
                   onChanged: settingsProvider.setMusicShowOnLockScreen,
                 ),
-                // 用户 2026-11-30 要的「通知栏没有歌词开关按钮」。
-                // 注意：他要的是**在这里给一个开关**，不是通知栏上再加一颗按钮 ——
-                // 通知栏已经三颗（上一首/播放/下一首），再加就挤成图标墙了。
-                const Divider(height: 1),
-                SwitchListTile(
-                  secondary: const Icon(Icons.subtitles_outlined,
-                      color: Color(0xFF0284C7)),
-                  title: const Text('通知栏显示歌词'),
-                  subtitle: Text(
-                    s.musicNotificationLyric
-                        ? '通知正文显示「当前句 · 下一句」'
-                        : '通知正文显示歌手名',
-                  ),
-                  value: s.musicNotificationLyric,
-                  onChanged: settingsProvider.setMusicNotificationLyric,
-                ),
+                // ⚠️ 这里原本有个「通知栏显示歌词」开关，已删除。
+                //
+                // 用户 2026-11-30 21:05 澄清：「不是通知栏歌词，是桌面歌词，
+                // 通知栏不显示歌词，太挤了」。他当初说的「歌词开关按钮」指的是
+                // **通知栏上那颗「词」按钮**（控制桌面浮窗），不是设置项。
+                // 所以通知栏正文现在只显示歌手，歌词只归桌面浮窗。
                 const Divider(height: 1),
                 SwitchListTile(
                   secondary: const Icon(Icons.album_outlined,
@@ -432,6 +422,15 @@ class _SettingsScreenState extends State<SettingsScreen>
                   subtitle: const Text('读取音频文件里内嵌的封面图；没有就不显示'),
                   value: s.musicNotificationArtwork,
                   onChanged: settingsProvider.setMusicNotificationArtwork,
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.widgets_outlined,
+                      color: Color(0xFF0284C7)),
+                  title: const Text('小组件显示歌词'),
+                  subtitle: const Text('桌面上那个音乐小组件多显示一行当前歌词'),
+                  value: s.musicWidgetLyric,
+                  onChanged: settingsProvider.setMusicWidgetLyric,
                 ),
                 // 桌面歌词只在手机端有意义：电脑端没有「悬浮在其他窗口上层」
                 // 这件事（要做也是 Win32 置顶窗口，属于另一批）。

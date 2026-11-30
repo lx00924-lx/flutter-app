@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFFFF">
+    <!--
+      通知栏「词」按钮 —— **开**的状态（桌面歌词浮窗正在显示）。
+
+      和 ic_music_lyrics_off 形状完全一致，只把描边换成实心背景块 ——
+      开关切换时字形不跳，只有填充变化，一眼能看出当前是开着的。
+    -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillAlpha="0.28"
+        android:pathData="M5,5.5h14v13H5z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.0"
+        android:pathData="M9,9h6M12,9v7M9,16h6" />
+</vector>

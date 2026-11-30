@@ -104,7 +104,15 @@ class DesktopLyricsService {
     final String text;
     final String next;
     if (lines.isEmpty) {
-      text = '';
+      // 用户 2026-11-30：「没有歌词的曲开桌面歌词就显示展示没有歌词」。
+      //
+      // ⚠️ 这里**不能留空串**。原来 `text = ''` 会撞上下面的判重
+      // （`_lastText` 初始也是空串 → 直接 return），结果是：
+      // - 第一次开开关、这首歌没词 → 浮窗**根本不出现**，用户以为开关坏了；
+      // - 上一首有词、切到没词的歌 → 浮窗**留着上一首最后一句**，显示的是错的词。
+      //
+      // 显示一句明确的话，比空着或者串词都强。
+      text = '没有歌词';
       next = '';
     } else {
       // 用唯一的 `activeLyricIndex`，不要在这里再写一遍扫描 ——
