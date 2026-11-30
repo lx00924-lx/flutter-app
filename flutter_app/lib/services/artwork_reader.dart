@@ -1,22 +1,37 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 
-/// 从音频文件里抠**内嵌封面**（ID3 APIC 帧 / FLAC PICTURE 块）。
+/// 从音频文件里抠**内嵌封面**。
+///
+/// ## 支持哪些格式（2026-11-30 补齐）
+///
+/// | 容器 | 封面在哪 |
+/// |---|---|
+/// | MP3 | ID3v2 的 `APIC` 帧 |
+/// | FLAC | metadata block type 6（`PICTURE`） |
+/// | M4A / MP4 | `moov/udta/meta/ilst` 里的 `covr` atom |
+/// | OGG / Opus | Vorbis comment 的 `METADATA_BLOCK_PICTURE`（Base64） |
+///
+/// ⚠️ **按文件头（魔数）判断格式，不看扩展名**。扩展名写错、或者
+/// `.m4a` 其实是 MP4 的情况很常见；文件头不会骗人。
+///
+/// ## 为什么之前只认 MP3（历史）
+///
+/// 第一版只写了 ID3v2 APIC，理由是「FLAC/M4A 的结构更花，先不做」。
+/// 用户 2026-11-30 报「有的歌读不到封面」—— 不是偶发，**是按格式整类失败**：
+/// 一个 FLAC 能正常播放出声（ExoPlayer 解码没问题），但封面显示不出来。
+/// 所以补齐这三种是必须的，不是优化。
 ///
 /// ## 为什么要自己读，而不是加依赖
 ///
-/// 用户 2026-11-30 要「通知栏要专辑背景图」。能干的包不少
-/// （`audio_metadata_reader`、`flutter_media_metadata` 等），但：
+/// 能干的包不少（`audio_metadata_reader`、`flutter_media_metadata` 等），但：
 /// - 他定过「引新依赖要先问」；
 /// - 我们只需要**一张内嵌缩略图**，不需要完整的标签解析；
 /// - 拿不到就显示默认图标，属于「有更好、没有也能用」的功能。
-///
-/// 所以这里手写最小解析：**只认 MP3 的 ID3v2 APIC 帧**。FLAC/M4A 的封面
-/// 结构更花（多个 metadata block / ilst atom），先不做 —— 拿不到就是没有，
-/// 不假装有。
 ///
 /// ## 为什么不联网去搜封面
 ///
@@ -24,8 +39,7 @@ import 'package:flutter/foundation.dart';
 ///
 /// ## 性能与尺寸
 ///
-/// [read] 只在**换歌时**调一次，且读的是文件头（ID3v2 就在开头几 KB~几 MB），
-/// 可以在后台 isolate 里跑。
+/// [read] 只在**换歌时**调一次，且读的是文件头，可以在后台 isolate 里跑。
 ///
 /// ⚠️ [read] **只负责抠字节，不做缩放**。要用在 RemoteViews / 通知栏上之前
 /// 必须先过 [scaleToPng] —— 原因写在那个方法的注释里（Binder 1 MB 上限）。
@@ -119,7 +133,7 @@ class ArtworkReader {
 
     Uint8List? bytes;
     try {
-      bytes = _readId3Apic(file);
+      bytes = _readCover(file);
     } catch (e) {
       // 坏文件 / 半截下载都可能抛，统一吞掉：封面缺失不是错误。
       debugPrint('[Artwork] 读取失败 $path: $e');
@@ -128,6 +142,265 @@ class ArtworkReader {
     // 缓存上限：几十首歌的封面加起来也就几 MB，超过就整批清掉重来。
     if (_cache.length > 60) _cache.clear();
     return bytes;
+  }
+
+  /// 按**文件头魔数**分派到对应的解析器。
+  ///
+  /// 不看扩展名：`.m4a` 里装的可能是 MP4、`.flac` 被改成 `.mp3` 都见过。
+  /// 文件头骗不了人。
+  Uint8List? _readCover(File file) {
+    final raf = file.openSync();
+    final Uint8List head;
+    try {
+      head = raf.readSync(12);
+    } finally {
+      raf.closeSync();
+    }
+    if (head.length < 4) return null;
+
+    // "ID3" —— MP3 带 ID3v2
+    if (head[0] == 0x49 && head[1] == 0x44 && head[2] == 0x33) {
+      return _readId3Apic(file);
+    }
+    // "fLaC"
+    if (head[0] == 0x66 && head[1] == 0x4C &&
+        head[2] == 0x61 && head[3] == 0x43) {
+      return _readFlacPicture(file);
+    }
+    // "OggS"
+    if (head[0] == 0x4F && head[1] == 0x67 &&
+        head[2] == 0x67 && head[3] == 0x53) {
+      return _readOggPicture(file);
+    }
+    // ISO-BMFF（M4A / MP4）：第 4~8 字节是 "ftyp"
+    if (head.length >= 8 &&
+        head[4] == 0x66 && head[5] == 0x74 &&
+        head[6] == 0x79 && head[7] == 0x70) {
+      return _readMp4Cover(file);
+    }
+    return null;
+  }
+
+  /// FLAC：遍历 metadata block，找 type 6（`PICTURE`）。
+  ///
+  /// 结构：
+  /// ```
+  /// "fLaC"
+  /// block: isLast(1 bit) + type(7 bits) + size(3 bytes big-endian) + data
+  /// ```
+  Uint8List? _readFlacPicture(File file) {
+    final raf = file.openSync();
+    try {
+      raf.setPositionSync(4); // 跳过 "fLaC"
+      // 一块一块往下走，最多 64 块 —— 防坏文件死循环。
+      for (var guard = 0; guard < 64; guard++) {
+        final h = raf.readSync(4);
+        if (h.length < 4) return null;
+        final isLast = (h[0] & 0x80) != 0;
+        final type = h[0] & 0x7F;
+        final size = (h[1] << 16) | (h[2] << 8) | h[3];
+        if (size < 0) return null;
+        if (type == 6) {
+          final block = raf.readSync(size);
+          return _parseFlacPictureBlock(block);
+        }
+        if (isLast) return null;
+        raf.setPositionSync(raf.positionSync() + size);
+      }
+      return null;
+    } finally {
+      raf.closeSync();
+    }
+  }
+
+  /// FLAC 的 `PICTURE` block（OGG 的 `METADATA_BLOCK_PICTURE` 解出来后也是这个结构）。
+  ///
+  /// ```
+  /// pictureType(4) mimeLen(4) mime descLen(4) desc
+  /// width(4) height(4) depth(4) colors(4) dataLen(4) data
+  /// ```
+  Uint8List? _parseFlacPictureBlock(Uint8List b) {
+    if (b.length < 8) return null;
+    var o = 4; // 跳过 pictureType
+    final mimeLen = _be32(b, o);
+    if (mimeLen < 0) return null;
+    o += 4 + mimeLen;
+    if (o + 4 > b.length) return null;
+    final descLen = _be32(b, o);
+    if (descLen < 0) return null;
+    o += 4 + descLen;
+    o += 16; // width + height + depth + colors
+    if (o + 4 > b.length) return null;
+    final dataLen = _be32(b, o);
+    o += 4;
+    if (dataLen <= 0 || o + dataLen > b.length) return null;
+    return Uint8List.sublistView(b, o, o + dataLen);
+  }
+
+  /// M4A / MP4：在 box 树里递归找 `covr`。
+  ///
+  /// 路径通常是 `moov > udta > meta > ilst > covr`，但不同封装器的层级
+  /// 不完全一致，所以逐层递归而不是写死路径。
+  Uint8List? _readMp4Cover(File file) {
+    final raf = file.openSync();
+    try {
+      return _findMp4Cover(raf, 0, raf.lengthSync(), 0);
+    } finally {
+      raf.closeSync();
+    }
+  }
+
+  /// 递归找 `covr`。`depth` 限深防止畸形文件把栈打爆。
+  Uint8List? _findMp4Cover(
+      RandomAccessFile raf, int start, int end, int depth) {
+    if (depth > 6) return null;
+    var pos = start;
+    while (pos + 8 <= end) {
+      raf.setPositionSync(pos);
+      final h = raf.readSync(8);
+      if (h.length < 8) return null;
+      var size = _be32(h, 0);
+      final type = String.fromCharCodes(h.sublist(4, 8));
+      var headerSize = 8;
+      if (size == 1) {
+        // largesize：后面跟 8 字节的 64 位长度
+        final ext = raf.readSync(8);
+        if (ext.length < 8) return null;
+        size = _be64(ext, 0);
+        headerSize = 16;
+      } else if (size == 0) {
+        // 0 = 一直到文件尾
+        size = end - pos;
+      }
+      if (size < headerSize) return null;
+      final boxEnd = pos + size;
+      if (boxEnd > end || boxEnd <= pos) return null;
+
+      if (type == 'covr') {
+        final r = _readMp4CovrData(raf, pos + headerSize, boxEnd);
+        if (r != null) return r;
+      } else if (type == 'meta') {
+        // meta 是 full box：header 之后还有 version+flags(4)
+        final r = _findMp4Cover(raf, pos + headerSize + 4, boxEnd, depth + 1);
+        if (r != null) return r;
+      } else if (type == 'moov' ||
+          type == 'udta' ||
+          type == 'ilst' ||
+          type == 'trak' ||
+          type == 'mdia' ||
+          type == 'minf' ||
+          type == 'stbl') {
+        final r = _findMp4Cover(raf, pos + headerSize, boxEnd, depth + 1);
+        if (r != null) return r;
+      }
+      pos = boxEnd;
+    }
+    return null;
+  }
+
+  /// `covr` 里面是一串 `data` atom，取第一个非空的负载。
+  ///
+  /// ```
+  /// data: size(4) "data"(4) type(4) locale(4) payload
+  /// ```
+  Uint8List? _readMp4CovrData(RandomAccessFile raf, int start, int end) {
+    var pos = start;
+    while (pos + 8 <= end) {
+      raf.setPositionSync(pos);
+      final h = raf.readSync(8);
+      if (h.length < 8) return null;
+      final size = _be32(h, 0);
+      final type = String.fromCharCodes(h.sublist(4, 8));
+      if (size < 8 || pos + size > end) return null;
+      if (type == 'data') {
+        final payloadLen = size - 16; // 8 头 + type(4) + locale(4)
+        if (payloadLen > 0) {
+          raf.setPositionSync(pos + 16);
+          final data = raf.readSync(payloadLen);
+          if (data.isNotEmpty) return data;
+        }
+      }
+      pos += size;
+    }
+    return null;
+  }
+
+  /// OGG / Opus：Vorbis comment 里的 `METADATA_BLOCK_PICTURE=`。
+  ///
+  /// 做法是**在文件前 256 KB 里直接搜这个 ASCII 标记**，再把后面的 Base64
+  /// 解出来。不做完整的 Ogg 页解析 —— 那个要处理 lacing、分包、续页，
+  /// 而封面标记本身在明文里，搜到就够了。
+  ///
+  /// 解出来的字节是 FLAC 的 `PICTURE` block 结构，复用
+  /// [_parseFlacPictureBlock] 即可（这是 Vorbis 规范定的，不是巧合）。
+  Uint8List? _readOggPicture(File file) {
+    const marker = 'METADATA_BLOCK_PICTURE=';
+    const scanLimit = 256 * 1024;
+    final raf = file.openSync();
+    try {
+      final len = raf.lengthSync();
+      final toRead = len < scanLimit ? len : scanLimit;
+      raf.setPositionSync(0);
+      final buf = raf.readSync(toRead);
+      final idx = _indexOfAscii(buf, marker);
+      if (idx < 0) return null;
+
+      var i = idx + marker.length;
+      final b64 = StringBuffer();
+      while (i < buf.length) {
+        final c = buf[i];
+        final isB64 = (c >= 0x41 && c <= 0x5A) || // A-Z
+            (c >= 0x61 && c <= 0x7A) || // a-z
+            (c >= 0x30 && c <= 0x39) || // 0-9
+            c == 0x2B || // +
+            c == 0x2F || // /
+            c == 0x3D; // =
+        if (!isB64) break;
+        b64.writeCharCode(c);
+        i++;
+      }
+      if (b64.isEmpty) return null;
+      final decoded = base64Decode(b64.toString());
+      return _parseFlacPictureBlock(decoded);
+    } finally {
+      raf.closeSync();
+    }
+  }
+
+  /// 大端 32 位。越界返回 -1（调用方一律当"读不到"处理）。
+  int _be32(Uint8List b, int o) {
+    if (o < 0 || o + 4 > b.length) return -1;
+    return (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3];
+  }
+
+  /// 大端 64 位。只用于 MP4 的 largesize，超过 int 范围就当读不到。
+  int _be64(Uint8List b, int o) {
+    if (o < 0 || o + 8 > b.length) return -1;
+    final hi = _be32(b, o);
+    final lo = _be32(b, o + 4);
+    if (hi < 0 || lo < 0) return -1;
+    final v = (hi << 32) | lo;
+    if (v < 0) return -1; // 溢出
+    return v;
+  }
+
+  /// 在字节流里找一段 ASCII 标记，返回起始下标，找不到返回 -1。
+  int _indexOfAscii(Uint8List haystack, String needle) {
+    final n = needle.length;
+    if (n == 0 || n > haystack.length) return -1;
+    final first = needle.codeUnitAt(0);
+    for (var i = 0; i <= haystack.length - n; i++) {
+      if (haystack[i] != first) continue;
+      var ok = true;
+      for (var j = 1; j < n; j++) {
+        if (haystack[i + j] != needle.codeUnitAt(j)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return i;
+    }
+    return -1;
   }
 
   /// 最小 ID3v2 APIC 解析。

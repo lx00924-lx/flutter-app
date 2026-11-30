@@ -44,7 +44,7 @@ object MusicNotificationBridge {
     const val CMD_SEEK = "seek"
 
     /** 通知栏「词」按钮：切换桌面歌词浮窗（不是让通知栏显示歌词）。 */
-    const val CMD_LYRICS = "toggle_lyrics"
+    const val CMD_LYRICS = "lyrics"
 
     /** 桌面小组件的「循环」按钮：在 全部循环 / 单曲循环 / 不循环 之间轮换。 */
     const val CMD_REPEAT = "repeat"

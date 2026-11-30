@@ -22,7 +22,7 @@ const String kCmdSeek = 'seek';
 /// ⚠️ 注意它**不是**「让通知栏显示歌词」。用户 2026-11-30 明确说过：
 /// 「不是通知栏歌词，是桌面歌词，通知栏不显示歌词，太挤了」。
 /// 所以这颗按钮的作用是开关桌面上那个浮窗，通知栏正文只显示歌手。
-const String kCmdToggleDesktopLyrics = 'toggle_lyrics';
+const String kCmdToggleDesktopLyrics = 'lyrics';
 
 /// 桌面小组件的「循环」按钮：全部循环 → 单曲循环 → 不循环，循环轮换。
 const String kCmdRepeat = 'repeat';

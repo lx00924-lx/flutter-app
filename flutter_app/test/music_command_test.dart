@@ -128,10 +128,18 @@ void main() {
       expect(kMusicCommandSet, equals(kMusicCommands.toSet()));
     });
 
-    test('长度是 7（toggle/play/pause/next/previous/stop/seek）', () {
+    test('长度是 10（7 个原有 + 今日新增的 3 个）', () {
       // 这个数字本身不是契约，是"有人偷偷加/删了一个"的提醒。
       // 真要增减命令，改这里 + Kotlin，并想清楚 Dart 侧要不要接。
-      expect(kMusicCommands.length, 7);
+      //
+      // 2026-11-30 从 7 涨到 10，新增的三个都是当天用户要的：
+      // - lyrics：通知栏「词」按钮，开关**桌面歌词浮窗**
+      //   （⚠️ 不是「通知栏显示歌词」—— 他明确说过通知栏别放歌词，太挤）
+      //   ⚠️ 原本叫 toggle_lyrics，被下面「纯小写字母」那条测试拦下了 ——
+      //      命名规则既然定了就遵守，改命令名而不是放宽测试。
+      // - repeat：小组件「循环」按钮，全部循环 → 单曲循环 → 不循环
+      // - shuffle：小组件「随机」按钮
+      expect(kMusicCommands.length, 10);
     });
   });
 }
