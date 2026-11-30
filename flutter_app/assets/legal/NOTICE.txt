@@ -51,3 +51,11 @@ https://github.com/lx00924-lx/flutter-app
   Copyright (c) caniuse-lite contributors
   依 Creative Commons Attribution 4.0 International（CC BY 4.0）授权，
   许可全文：https://creativecommons.org/licenses/by/4.0/
+
+* home_widget（Dart/Flutter 包，用于手机桌面窗口小部件的数据通道）
+  Copyright (c) 2020, Anton Borries
+  依 BSD 3-Clause 许可授权。该许可要求在源码与二进制形式的分发中保留上述
+  版权声明、条件列表与免责声明。许可全文随包分发，亦可在 pub.dev 查看：
+  https://pub.dev/packages/home_widget/license
+  ⚠️ BSD-3 还禁止在未获书面许可时用作者名义为衍生作品背书 —— 本项目仅为
+  使用者，未获此类许可，相关表述中不得暗示原作者为本项目背书。
