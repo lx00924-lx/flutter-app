@@ -1,0 +1,19 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#0284C7">
+    <!--
+      循环 —— **点亮**态（循环模式不是 off）。
+
+      ⚠️ 为什么要有 on/off 两张图，而不是一张图改 tint：
+      `RemoteViews` 只允许反射调用带 `@RemotableViewMethod` 注解的方法，
+      `ImageView.setColorFilter` **没有**这个注解 —— 用 `setInt(id, "setColorFilter", ...)`
+      在真机上会被拒绝（Android 7 起收紧）。所以只能用
+      `setImageViewResource` 换整张图，这是唯一可靠的路。
+    -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M7,7h10v3l4,-4l-4,-4v3H5v6h2V7zM17,17H7v-3l-4,4l4,4v-3h12v-6h-2v4z" />
+</vector>

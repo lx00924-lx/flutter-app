@@ -4,8 +4,12 @@
   音乐小组件。
 
   ⚠️ 尺寸约束：AppWidget 的初始布局在部分启动器上会被裁，所以这里用
-  `layout_weight` 让中间文字区自适应，两侧按钮固定宽度 —— 不要给根布局
+  `layout_weight` 让中间文字区自适应、按钮固定权重 —— 不要给根布局
   写死总宽度，否则加到桌面后会显示不全。
+
+  ⚠️ 配色：背景是**灰白半透明**（`music_widget_background.xml`），
+  所以文字和图标**必须用深色**。这一层原来全是浅色（`#F8FAFC` 之类的近白），
+  背景一改就彻底看不见 —— 改背景时必须连带检查这里每一处 `textColor` / `tint`。
 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/music_widget_root"
@@ -17,7 +21,7 @@
     android:background="@drawable/music_widget_background"
     android:padding="10dp">
 
-    <!-- 第一行：封面 + 标题/歌手 -->
+    <!-- 第一行：封面 + 标题/歌手/歌词 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -46,7 +50,7 @@
                 android:layout_height="wrap_content"
                 android:maxLines="1"
                 android:ellipsize="end"
-                android:textColor="#F8FAFC"
+                android:textColor="#0F172A"
                 android:textSize="13sp"
                 android:textStyle="bold" />
 
@@ -57,7 +61,7 @@
                 android:layout_marginTop="2dp"
                 android:maxLines="1"
                 android:ellipsize="end"
-                android:textColor="#CBD5E1"
+                android:textColor="#475569"
                 android:textSize="11sp" />
 
             <!-- 歌词行：默认隐藏（没有歌词或没开开关时），有内容才可见。 -->
@@ -68,54 +72,96 @@
                 android:layout_marginTop="2dp"
                 android:maxLines="1"
                 android:ellipsize="end"
-                android:textColor="#7DD3FC"
+                android:textColor="#0284C7"
                 android:textSize="11sp"
                 android:visibility="gone" />
         </LinearLayout>
     </LinearLayout>
 
     <!--
-      第二行：三颗控件。
+      第二行：六颗控件。
       ⚠️ 用户 2026-11-30 报「桌面小组件没有控件播放，点击只能进app，
-      播放暂停是假的，没有上一首下一首」。这三颗**真的会控制播放**
-      （见 LxMusicWidgetProvider 里 controlIntent 的注释 —— 走的是和通知栏
-      按钮完全相同的广播路径）。
+      播放暂停是假的，没有上一首下一首」。这六颗**都会真的控制播放**
+      （见 LxMusicWidgetProvider 的 controlIntent —— 走和通知栏按钮
+      完全相同的广播路径）。
+
+      2026-11-30 晚补的三颗：单曲循环 / 随机播放 / 显示歌词（「词」）。
+
+      六颗挤在一行会不会太小：4x1 的小组件约 250dp 宽，六颗各 ~41dp，
+      图标 24dp 居中够按。所以不拆两行 —— 拆了两行会顶高，部分启动器
+      默认给的高度装不下。
     -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="6dp"
         android:orientation="horizontal"
         android:gravity="center">
 
         <ImageButton
             android:id="@+id/music_widget_prev"
             android:layout_width="0dp"
-            android:layout_height="38dp"
+            android:layout_height="36dp"
             android:layout_weight="1"
             android:background="@android:color/transparent"
             android:padding="6dp"
             android:src="@drawable/ic_music_prev"
+            android:tint="#0F172A"
             android:contentDescription="上一首" />
 
         <ImageButton
             android:id="@+id/music_widget_play"
             android:layout_width="0dp"
-            android:layout_height="42dp"
+            android:layout_height="40dp"
             android:layout_weight="1"
             android:background="@android:color/transparent"
-            android:padding="6dp"
+            android:padding="5dp"
             android:src="@drawable/ic_music_play"
+            android:tint="#0F172A"
             android:contentDescription="播放/暂停" />
 
         <ImageButton
             android:id="@+id/music_widget_next"
             android:layout_width="0dp"
-            android:layout_height="38dp"
+            android:layout_height="36dp"
             android:layout_weight="1"
             android:background="@android:color/transparent"
             android:padding="6dp"
             android:src="@drawable/ic_music_next"
+            android:tint="#0F172A"
             android:contentDescription="下一首" />
+
+        <ImageButton
+            android:id="@+id/music_widget_repeat"
+            android:layout_width="0dp"
+            android:layout_height="34dp"
+            android:layout_weight="1"
+            android:background="@android:color/transparent"
+            android:padding="7dp"
+            android:src="@drawable/ic_music_repeat"
+            android:tint="#94A3B8"
+            android:contentDescription="单曲循环" />
+
+        <ImageButton
+            android:id="@+id/music_widget_shuffle"
+            android:layout_width="0dp"
+            android:layout_height="34dp"
+            android:layout_weight="1"
+            android:background="@android:color/transparent"
+            android:padding="7dp"
+            android:src="@drawable/ic_music_shuffle"
+            android:tint="#94A3B8"
+            android:contentDescription="随机播放" />
+
+        <ImageButton
+            android:id="@+id/music_widget_lyrics"
+            android:layout_width="0dp"
+            android:layout_height="34dp"
+            android:layout_weight="1"
+            android:background="@android:color/transparent"
+            android:padding="7dp"
+            android:src="@drawable/ic_music_lyrics_off"
+            android:tint="#94A3B8"
+            android:contentDescription="显示歌词" />
     </LinearLayout>
 </LinearLayout>

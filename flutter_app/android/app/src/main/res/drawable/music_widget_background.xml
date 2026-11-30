@@ -1,6 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="#16263D" />
+    <!--
+      灰白半透明，模仿 LG 自带的音乐桌面组件（用户 2026-11-30：
+      「背景灰白半透明，透明的和 lg 的音乐桌面组件一样就行」）。
+
+      `#D9F8FAFC` = 石板灰白 + 85% 不透明。
+
+      不做成更透的原因：RemoteViews **做不到真正的磨砂/高斯模糊** ——
+      那是需要合成器实时的效果，Android 的 AppWidget 只能往壁纸上贴一层半透明色块。
+      85% 是「看得出壁纸、又不至于文字看不清」的平衡点；再透下去遇到浅色壁纸
+      会和背景糊在一起。
+    -->
+    <solid android:color="#D9F8FAFC" />
     <corners android:radius="18dp" />
-    <stroke android:width="1dp" android:color="#334E68" />
+    <stroke android:width="1dp" android:color="#33FFFFFF" />
 </shape>

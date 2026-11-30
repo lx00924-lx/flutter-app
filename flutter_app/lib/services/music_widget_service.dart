@@ -32,6 +32,9 @@ class MusicWidgetService {
     required Duration duration,
     Uint8List? artwork,
     String lyric = '',
+    bool shuffle = false,
+    String repeatMode = 'all',
+    bool lyricsOn = false,
   }) async {
     if (kIsWeb || !Platform.isAndroid) return;
     await init();
@@ -50,7 +53,7 @@ class MusicWidgetService {
     // ⚠️ 歌词用**内容**进指纹（不是"有没有"）：换句必须重画，
     // 否则小组件上的歌词会一直停在第一句。
     final fingerprint = '${track?.id}|${track?.title}|${track?.artist}|'
-        '$isPlaying|${artwork?.length ?? 0}|$lyric';
+        '$isPlaying|${artwork?.length ?? 0}|$lyric|$shuffle|$repeatMode|$lyricsOn';
     if (fingerprint == _lastFingerprint) return;
     _lastFingerprint = fingerprint;
 
@@ -64,6 +67,10 @@ class MusicWidgetService {
       await HomeWidget.saveWidgetData<int>(
           'music_position_ms', position.inMilliseconds);
       await HomeWidget.saveWidgetData<String>('music_lyric', lyric);
+      // 三颗新按钮的状态（用户 2026-11-30 晚要的）。
+      await HomeWidget.saveWidgetData<bool>('music_shuffle', shuffle);
+      await HomeWidget.saveWidgetData<String>('music_repeat', repeatMode);
+      await HomeWidget.saveWidgetData<bool>('music_lyrics_on', lyricsOn);
 
       // 封面存 Base64 而不是 Uint8List：SharedPreferences 只吃基础类型，
       // 直接存字节数组读出来会变成 List<int>，Kotlin 那边还得再转一次。

@@ -3,7 +3,7 @@
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24"
-    android:tint="#FFFFFFFF">
+    android:tint="#0284C7">
     <!--
       通知栏「词」按钮 —— **开**的状态（桌面歌词浮窗正在显示）。
 
@@ -11,12 +11,12 @@
       开关切换时字形不跳，只有填充变化，一眼能看出当前是开着的。
     -->
     <path
-        android:fillColor="#FFFFFFFF"
+        android:fillColor="#0284C7"
         android:fillAlpha="0.28"
         android:pathData="M5,5.5h14v13H5z" />
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#FFFFFFFF"
+        android:strokeColor="#0284C7"
         android:strokeWidth="2.0"
         android:pathData="M9,9h6M12,9v7M9,16h6" />
 </vector>

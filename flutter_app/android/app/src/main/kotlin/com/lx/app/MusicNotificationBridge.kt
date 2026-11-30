@@ -46,6 +46,12 @@ object MusicNotificationBridge {
     /** 通知栏「词」按钮：切换桌面歌词浮窗（不是让通知栏显示歌词）。 */
     const val CMD_LYRICS = "toggle_lyrics"
 
+    /** 桌面小组件的「循环」按钮：在 全部循环 / 单曲循环 / 不循环 之间轮换。 */
+    const val CMD_REPEAT = "repeat"
+
+    /** 桌面小组件的「随机」按钮：开关随机播放。 */
+    const val CMD_SHUFFLE = "shuffle"
+
     /** 当前订阅的 MethodChannel。App 重启后会被换成新的实例。 */
     @Volatile
     var channel: MethodChannel? = null

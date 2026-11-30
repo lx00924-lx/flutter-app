@@ -741,6 +741,10 @@ class MusicPlayerProvider extends ChangeNotifier {
       // 控件那三颗在 Kotlin 侧（走广播），这里只喂数据。
       artwork: _artworkBytes,
       lyric: _settings.settings.musicWidgetLyric ? _currentLyricLine : '',
+      // 三颗新按钮的状态（用户 2026-11-30 晚要的循环 / 随机 / 词）。
+      shuffle: _shuffle,
+      repeatMode: _repeatMode.name,
+      lyricsOn: _settings.settings.desktopLyricsEnabled,
     ));
     if (state.processingState == ProcessingState.completed) {
       unawaited(_onCompleted());
@@ -772,6 +776,9 @@ class MusicPlayerProvider extends ChangeNotifier {
       duration: _duration,
       artwork: _artworkBytes,
       lyric: _settings.settings.musicWidgetLyric ? _currentLyricLine : '',
+      shuffle: _shuffle,
+      repeatMode: _repeatMode.name,
+      lyricsOn: _settings.settings.desktopLyricsEnabled,
     ));
   }
 
@@ -845,6 +852,12 @@ class MusicPlayerProvider extends ChangeNotifier {
         // ⚠️ 不是「通知栏显示歌词」—— 用户 2026-11-30 明确说通知栏别放歌词（太挤），
         // 「词」是控制桌面上那个浮窗的。
         unawaited(toggleDesktopLyrics());
+      case kCmdRepeat:
+        // 桌面小组件的「循环」按钮：全部循环 → 单曲循环 → 不循环。
+        cycleRepeatMode();
+      case kCmdShuffle:
+        // 桌面小组件的「随机」按钮。
+        toggleShuffle();
       case kCmdSeek:
         if (arg is num) {
           unawaited(seek(Duration(milliseconds: arg.toInt())));

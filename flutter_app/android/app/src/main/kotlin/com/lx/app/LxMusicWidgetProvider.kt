@@ -69,7 +69,7 @@ class LxMusicWidgetProvider : HomeWidgetProvider() {
                 setOnClickPendingIntent(R.id.music_widget_title, openMusic)
                 setOnClickPendingIntent(R.id.music_widget_artist, openMusic)
 
-                // 三颗真正的控制按钮。
+                // 六颗真正的控制按钮。
                 setOnClickPendingIntent(
                     R.id.music_widget_prev,
                     controlIntent(context, MusicNotificationBridge.CMD_PREV)
@@ -82,6 +82,20 @@ class LxMusicWidgetProvider : HomeWidgetProvider() {
                     R.id.music_widget_next,
                     controlIntent(context, MusicNotificationBridge.CMD_NEXT)
                 )
+                // 以下三颗是 2026-11-30 晚用户要的：
+                // 「桌面小组件加单曲循环随机播放按钮显示歌词按钮」
+                setOnClickPendingIntent(
+                    R.id.music_widget_repeat,
+                    controlIntent(context, MusicNotificationBridge.CMD_REPEAT)
+                )
+                setOnClickPendingIntent(
+                    R.id.music_widget_shuffle,
+                    controlIntent(context, MusicNotificationBridge.CMD_SHUFFLE)
+                )
+                setOnClickPendingIntent(
+                    R.id.music_widget_lyrics,
+                    controlIntent(context, MusicNotificationBridge.CMD_LYRICS)
+                )
 
                 val hasTrack = widgetData.getBoolean(KEY_HAS_TRACK, false)
                 val title = widgetData.getString(KEY_TITLE, null)
@@ -90,6 +104,11 @@ class LxMusicWidgetProvider : HomeWidgetProvider() {
                     ?.takeIf { it.isNotBlank() } ?: "点这里打开音乐播放器"
                 val playing = widgetData.getBoolean(KEY_PLAYING, false)
                 val lyric = widgetData.getString(KEY_LYRIC, null) ?: ""
+                val shuffle = widgetData.getBoolean(KEY_SHUFFLE, false)
+                // 「循环」在这个 App 里是三态（全部循环 / 单曲循环 / 不循环），
+                // 小组件只区分「有没有循环」—— 有循环就点亮。
+                val repeatOn = (widgetData.getString(KEY_REPEAT, null) ?: "all") != "off"
+                val lyricsOn = widgetData.getBoolean(KEY_LYRICS_ON, false)
 
                 setTextViewText(R.id.music_widget_title, title)
                 setTextViewText(R.id.music_widget_artist, artist)
@@ -106,6 +125,28 @@ class LxMusicWidgetProvider : HomeWidgetProvider() {
                 setImageViewResource(
                     R.id.music_widget_play,
                     if (playing) R.drawable.ic_music_pause else R.drawable.ic_music_play
+                )
+
+                // 循环 / 随机 / 词 三颗的「亮/暗」状态。
+                //
+                // ⚠️ 不用 `setInt(id, "setColorFilter", ...)`：`RemoteViews` 只允许
+                // 反射调用带 `@RemotableViewMethod` 注解的方法，而
+                // `ImageView.setColorFilter` **没有**那个注解 —— 真机上会被拒绝
+                // （Android 7 起收紧，症状是「那颗按钮点了没反应」而且没有异常弹出来）。
+                //
+                // 所以用 `setImageViewResource` 换整张图：每颗按钮备 on/off 两张，
+                // 只差 tint 颜色。这是 RemoteViews 唯一可靠的做法。
+                setImageViewResource(
+                    R.id.music_widget_repeat,
+                    if (repeatOn) R.drawable.ic_music_repeat_on else R.drawable.ic_music_repeat
+                )
+                setImageViewResource(
+                    R.id.music_widget_shuffle,
+                    if (shuffle) R.drawable.ic_music_shuffle_on else R.drawable.ic_music_shuffle
+                )
+                setImageViewResource(
+                    R.id.music_widget_lyrics,
+                    if (lyricsOn) R.drawable.ic_music_lyrics_on else R.drawable.ic_music_lyrics_off
                 )
 
                 // 专辑封面：从 SharedPreferences 里取 PNG 字节。
@@ -135,9 +176,10 @@ class LxMusicWidgetProvider : HomeWidgetProvider() {
                     )
                 }
                 // 没歌时把标题颜色调淡，比 alpha 兼容性更好。
+                // ⚠️ 背景已改成灰白半透明，所以这里用**深色**而不是原来的近白。
                 setTextColor(
                     R.id.music_widget_title,
-                    if (hasTrack) Color.parseColor("#F8FAFC")
+                    if (hasTrack) Color.parseColor("#0F172A")
                     else Color.parseColor("#94A3B8")
                 )
             }
@@ -182,5 +224,17 @@ class LxMusicWidgetProvider : HomeWidgetProvider() {
         /// 是 SharedPreferences，只支持基础类型；`Uint8List` 存进去再读出来
         /// 会变成 `List<int>`，跨语言取用还得再转一次，不如一开始就 Base64。
         const val KEY_ART_PNG = "music_art_png"
+
+        /// 随机播放开着没有。
+        const val KEY_SHUFFLE = "music_shuffle"
+
+        /// 循环模式：`all` / `one` / `off`。
+        ///
+        /// 存的是一串而不是布尔 —— 播放器那边是三态，小组件虽然只画
+        /// 「亮/暗」两态，但数据不能丢：`one` 和 `all` 都是亮，`off` 是暗。
+        const val KEY_REPEAT = "music_repeat"
+
+        /// 桌面歌词浮窗当前开着没有（决定「词」那颗按钮画成实心还是空心）。
+        const val KEY_LYRICS_ON = "music_lyrics_on"
     }
 }

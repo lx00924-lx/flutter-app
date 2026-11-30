@@ -24,6 +24,12 @@ const String kCmdSeek = 'seek';
 /// 所以这颗按钮的作用是开关桌面上那个浮窗，通知栏正文只显示歌手。
 const String kCmdToggleDesktopLyrics = 'toggle_lyrics';
 
+/// 桌面小组件的「循环」按钮：全部循环 → 单曲循环 → 不循环，循环轮换。
+const String kCmdRepeat = 'repeat';
+
+/// 桌面小组件的「随机」按钮：开关随机播放。
+const String kCmdShuffle = 'shuffle';
+
 /// 通知栏回传的命令字面量 —— **Dart 侧的唯一来源**。
 ///
 /// ## 为什么要把它们从散落的字符串收成常量
@@ -47,6 +53,8 @@ const List<String> kMusicCommands = <String>[
   kCmdStop,
   kCmdSeek,
   kCmdToggleDesktopLyrics,
+  kCmdRepeat,
+  kCmdShuffle,
 ];
 
 /// 上面那组的查表版（判断"这个命令认不认识"用）。
