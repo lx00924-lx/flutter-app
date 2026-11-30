@@ -371,6 +371,9 @@ class _HarnessSettingsScreenState extends State<HarnessSettingsScreen> {
       final newToken = await SyncService.instance.rotateAgentToken(
         userId: s.loginAccount,
         oldToken: oldToken,
+        // ⚠️ 必须传：服务端「换发桥接凭证」要过 verifyUserIdentity（审计 #42 ②），
+        // 缺 session id 会回 403，症状是「点了没反应 / 桥接再也连不上」。
+        clientSessionId: s.clientSessionId,
       );
       if (!mounted) return;
 

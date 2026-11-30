@@ -2141,10 +2141,26 @@ class SyncService {
   /// 插话发送与「停止生成」都调用它。以前 App 只断开自己的 SSE，服务端那一轮
   /// 照跑不误（本地宿主也继续执行），跑完的结果过一会儿又同步回来 ——
   /// 这就是"点了停止，答案还诈尸"的原因。
+  /// 通知服务端中止当前这一轮生成（含电脑上正在跑的宿主任务）。
+  ///
+  /// ## ⚠️ 必须带身份头，否则服务端直接 403
+  ///
+  /// `/api/chat/cancel` 自 2026-11-17（审计 #42 ㉕）起要过 `verifyUserIdentity` ——
+  /// 原因写在服务端那段注释里：原来只校验「userId 非空」，而 userId 是公开可猜的，
+  /// 于是**任何知道别人账号名的人都能把对方正在生成的那一轮掐掉**，
+  /// 一个零成本的 DoS，症状还是「AI 突然不回了」，完全看不出是被人打断的。
+  ///
+  /// 缺 `x-client-session-id` 时服务端回 **403 `SESSION_ID_REQUIRED`**，
+  /// 表现就是「点停止没反应、答案还在长」。
+  ///
+  /// ⚠️ 服务端那处注释曾写着「App 侧走 `_dio`，**拦截器**统一带头」——
+  /// **这句是错的**：`_dio` 只有 `BaseOptions`（三个超时），没有任何拦截器。
+  /// 所以这里必须显式传 `_createOptions(...)`。2026-12-01 复查时发现并补上。
   Future<bool> cancelServerGeneration({
     required String userId,
     String assistantMessageId = '',
     String sessionId = '',
+    String clientSessionId = '',
   }) async {
     final cleanUserId = userId.trim();
     if (cleanUserId.isEmpty || cleanUserId == 'guest') return false;
@@ -2156,7 +2172,13 @@ class SyncService {
           if (assistantMessageId.isNotEmpty) 'assistantMessageId': assistantMessageId,
           if (sessionId.isNotEmpty) 'sessionId': sessionId,
         },
+        options: _createOptions(userId: cleanUserId, clientSessionId: clientSessionId),
       );
+      if (resp.statusCode != 200) {
+        // 不静默吞掉：这条失败意味着「用户点了停止但服务端还在跑」，
+        // 过一会儿答案会诈尸回来，最容易被误判成"AI 自己又说话了"。
+        debugPrint('[SyncService] cancelServerGeneration 被拒绝: HTTP ${resp.statusCode} ${resp.data}');
+      }
       return resp.statusCode == 200;
     } catch (e) {
       debugPrint('[SyncService] cancelServerGeneration error: $e');
@@ -2169,9 +2191,22 @@ class SyncService {
   /// "重新生成"必须调用它而不是本地随机：服务端会生成新 token、踢掉旧连接，
   /// 并广播给该用户所有设备，保证手机与电脑始终使用同一枚 token。
   /// 成功返回新 token，失败返回 null。
+  ///
+  /// ## ⚠️ 必须带身份头 —— 这是**换发凭证**，最敏感的一类操作
+  ///
+  /// `/api/agent/rotate-token` 自 2026-11-17（审计 #42 ②）起要过 `verifyUserIdentity`。
+  /// 服务端那段注释记着原实现的问题：只校验「这个账号存在」，而账号名是公开可猜的，
+  /// 于是任何人发一个 `{userId:"123"}` 就能**把别人电脑的桥接 Token 换掉、把对方踢下线**。
+  ///
+  /// 缺 `x-client-session-id` → **403 `SESSION_ID_REQUIRED`**，
+  /// 表现是「点重新生成 Token 没反应 / 桥接再也连不上」。
+  ///
+  /// ⚠️ 服务端注释里「App 侧 `_dio` 有拦截器带头」是错的假设，`_dio` 没有拦截器，
+  /// 必须显式 `_createOptions(...)`。2026-12-01 复查时发现并补上。
   Future<String?> rotateAgentToken({
     required String userId,
     String oldToken = '',
+    String clientSessionId = '',
   }) async {
     final cleanUserId = userId.trim();
     if (cleanUserId.isEmpty || cleanUserId == 'guest') return null;
@@ -2183,10 +2218,14 @@ class SyncService {
           'oldToken': oldToken.trim(),
           'device': AppSettings.currentDeviceType,
         },
+        options: _createOptions(userId: cleanUserId, clientSessionId: clientSessionId),
       );
       if (resp.statusCode == 200 && resp.data is Map) {
         final token = resp.data['token']?.toString().trim();
         if (token != null && token.isNotEmpty) return token;
+      } else {
+        // 不静默吞：失败时用户会以为"重置成功了但桥接还是连不上"，查不出方向。
+        debugPrint('[SyncService] rotateAgentToken 被拒绝: HTTP ${resp.statusCode} ${resp.data}');
       }
     } catch (e) {
       debugPrint('[SyncService] rotateAgentToken error: $e');

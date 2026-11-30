@@ -954,6 +954,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         userId: settingsProvider.syncUserId,
         assistantMessageId: streaming?.id ?? '',
         sessionId: _currentSession?.id ?? '',
+        // ⚠️ 必须传：服务端 /api/chat/cancel 要过 verifyUserIdentity（审计 #42 ㉕），
+        // 缺 session id 会回 403，表现为「点了停止、答案还在长」。
+        clientSessionId: settingsProvider.clientSessionId,
       );
     } catch (e) {
       debugPrint('[ChatProvider] 插话时取消上一轮失败（继续发送）: $e');
@@ -3220,6 +3223,8 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         userId: settingsProvider.syncUserId,
         assistantMessageId: streamingId,
         sessionId: _currentSession?.id ?? '',
+        // ⚠️ 同上：缺 session id 会被服务端 403，停止不生效。
+        clientSessionId: settingsProvider.clientSessionId,
       ));
     }
     _cancelToken?.cancel('Generation stopped by user');
