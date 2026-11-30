@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../home/home_screen.dart';
 import '../modules/module_registry.dart';
+import '../providers/music_player_provider.dart';
 import '../providers/settings_provider.dart';
 import '../services/widget_deep_link_service.dart';
 import 'login_screen.dart';
@@ -54,6 +55,7 @@ class _SplashScreenState extends State<SplashScreen> {
           ),
         );
         _openDeepLinkModule(deepLinkModule);
+        _resumeFromWidgetIfAsked();
         return;
       }
 
@@ -70,6 +72,7 @@ class _SplashScreenState extends State<SplashScreen> {
             ),
           );
           _openDeepLinkModule(deepLinkModule);
+          _resumeFromWidgetIfAsked();
         }
       });
     });
@@ -93,6 +96,30 @@ class _SplashScreenState extends State<SplashScreen> {
         return;
       }
       openModule(context, moduleId);
+    });
+  }
+
+  /// 冷启动时点的是小组件那颗**播放键**（`lxai://music?play=1`）→ 起来后自己续播。
+  ///
+  /// ## 为什么这条必须单独处理
+  ///
+  /// 用户 2026-12-01 00:24 的原话：
+  /// > 「因为放音乐需要 app 运行，没运行点小组件播放没反应，
+  /// >   所以才需要点击播放能唤醒 app」
+  ///
+  /// 播放器实例在 Dart 侧，App 没跑就没人接那颗键的广播。所以播放键改走
+  /// `PendingIntent.getActivity` 把 App 拉起来 —— 但**拉起不等于在放**。
+  /// 不补这一步，用户看到的仍是「点播放 → App 打开了 → 还是没声音」，
+  /// 和原来一样是「点了没反应」，只是换了个失败的样子。
+  ///
+  /// ⚠️ 必须等 `HomeScreen` 那一层压好之后再续播：`resumeForWidget` 内部会
+  /// `init()` 读曲库、再 `_playIndex`，那里面会 `notifyListeners()`。
+  /// 如果此时音乐页还没挂上，通知栏/小组件读到的仍是旧状态。
+  void _resumeFromWidgetIfAsked() {
+    if (!WidgetDeepLinkService.instance.consumePendingPlay()) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(context.read<MusicPlayerProvider>().resumeForWidget());
     });
   }
 

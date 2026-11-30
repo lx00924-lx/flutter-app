@@ -87,4 +87,57 @@ void main() {
       }
     });
   });
+
+  /// `?play=1` 的解析（用户 2026-12-01 00:24 的需求）。
+  ///
+  /// 背景：播放器实例在 **Dart 侧**，App 没跑时小组件那颗播放键发的广播
+  /// 没人接，表现成「点了没反应」。所以播放键改走 `getActivity` 拉起 App，
+  /// Uri 带 `?play=1`，App 起来后自己续播。
+  ///
+  /// ⚠️ 这里守的是「**只有点那颗键才自动放**」：
+  /// 点封面/标题进音乐页时**不该**突然开始放歌 —— 那属于替用户做决定。
+  /// 所以解析必须**严格认参数**，不能退化成「只要进音乐页就放」。
+  group('?play=1 只在点播放键时才算数', () {
+    test('带 play=1 才算要求播放', () {
+      expect(
+        WidgetDeepLinkService.wantsPlay(Uri.parse('lxai://music?play=1')),
+        isTrue,
+      );
+    });
+
+    test('点封面（不带参数）不算 —— 不能替用户自动放歌', () {
+      expect(
+        WidgetDeepLinkService.wantsPlay(Uri.parse('lxai://music')),
+        isFalse,
+      );
+    });
+
+    test('play=0 / false / 空值都不算', () {
+      for (final v in ['0', 'false', 'FALSE', '', ' ']) {
+        expect(
+          WidgetDeepLinkService.wantsPlay(Uri.parse('lxai://music?play=$v')),
+          isFalse,
+          reason: 'play=$v 不该被当成"要播放"',
+        );
+      }
+    });
+
+    test('path 形式的 music 带 play=1 也认', () {
+      expect(
+        WidgetDeepLinkService.wantsPlay(Uri.parse('lxai:///music?play=1')),
+        isTrue,
+      );
+    });
+
+    test('解析只看参数，模块白名单是另一层的事（别混成一处）', () {
+      // wantsPlay 不负责判断模块；限定模块由 _routeFor 的白名单做。
+      // 这条钉住这个分工 —— 一旦有人把模决判断塞进 wantsPlay，
+      // 以后加新入口就会猜错。
+      expect(
+        WidgetDeepLinkService.wantsPlay(Uri.parse('lxai://chat?play=1')),
+        isTrue,
+        reason: 'wantsPlay 只解析 play 参数；是否合法模块由白名单决定',
+      );
+    });
+  });
 }

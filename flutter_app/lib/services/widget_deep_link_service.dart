@@ -31,6 +31,21 @@ class WidgetDeepLinkService {
   /// 冷启动时拿到、还没被消费的模块 id。null = 没有待处理的深链。
   String? _pendingModuleId;
 
+  /// 冷启动时拿到、还没被消费的「要开始播放」标志。
+  ///
+  /// ## 为什么需要它（用户 2026-12-01 00:24 的原话）
+  ///
+  /// > 「因为放音乐需要 app 运行，没运行点小组件播放没反应，
+  /// >   所以才需要点击播放能唤醒 app」
+  ///
+  /// 播放器实例活在 **Dart 侧**，App 进程被杀就没有活的播放器 ——
+  /// 小组件那颗播放键发的广播没人接，看起来就是「点了没反应」。
+  ///
+  /// 所以播放键改走 `PendingIntent.getActivity`（拉起 App），
+  /// Uri 带 `?play=1`。App 起来后读这个标志，自己把歌续上。
+  /// 光把 App 拉到前台是不够的 —— 那只是「打开了音乐页」，还是没在放。
+  bool _pendingPlay = false;
+
   bool _inited = false;
 
   /// 当前待处理的模块 id（供启动页读取后决定落到哪一页）。
@@ -42,6 +57,13 @@ class WidgetDeepLinkService {
     final id = _pendingModuleId;
     _pendingModuleId = null;
     return id;
+  }
+
+  /// 消费掉待处理的「要开始播放」标志。同样读一次就清空。
+  bool consumePendingPlay() {
+    final p = _pendingPlay;
+    _pendingPlay = false;
+    return p;
   }
 
   /// 在 `runApp` 之后尽早调用一次（见 `main.dart`）。
@@ -86,18 +108,36 @@ class WidgetDeepLinkService {
     if (uri == null) return;
     final id = _routeFor(uri);
     if (id == null) return;
-    debugPrint('[WidgetDeepLink] 收到深链 $uri → 模块 $id');
+
+    // `?play=1` = 用户点的是小组件那颗**播放键**，不是封面/标题。
+    // 只有点那颗键才该顺手开播；点封面进音乐页不该替人自动放歌。
+    final wantsPlay = _wantsPlay(uri);
+    debugPrint('[WidgetDeepLink] 收到深链 $uri → 模块 $id'
+        '${wantsPlay ? '（要求开始播放）' : ''}');
 
     // 热路径：App 已经在跑。直接交给 UI 层去导航，**不写 _pendingModuleId**
     // —— 那只给冷启动用，写进去反而会让下次正常启动突然跳音乐。
     final hot = onHotDeepLink;
     if (hot != null) {
+      // ⚠️ `play` 标志必须在**调用 hot 之前**放进队列：热路径没有
+      // `_pendingModuleId` 那一层缓冲，UI 层收到导航请求后会立刻去问
+      // 「要不要放」，晚一步写就永远读不到了。
+      if (wantsPlay) _pendingPlay = true;
       hot(id);
       return;
     }
 
-    // 冷启动路径：还没挂回调，先存着等 SplashScreen 来取。
+    // 冷启动路径：还没挂回调，先存着等启动页来取。
     _pendingModuleId = id;
+    if (wantsPlay) _pendingPlay = true;
+  }
+
+  /// Uri 里有没有 `play=1`（或任意非空/非 0 值）。
+  bool _wantsPlay(Uri uri) {
+    final v = uri.queryParameters['play'];
+    if (v == null) return false;
+    final t = v.trim().toLowerCase();
+    return t.isNotEmpty && t != '0' && t != 'false';
   }
 
   /// URI → 模块 id。**只认 [_moduleRoutes] 里登记过的**，其余一律返回 null。
@@ -125,4 +165,11 @@ class WidgetDeepLinkService {
   /// 给测试用的白名单只读副本。
   @visibleForTesting
   static Set<String> get moduleRoutes => Set.unmodifiable(_moduleRoutes);
+
+  /// 给测试用：某个 Uri 算不算「要求开始播放」。
+  ///
+  /// 抽成静态入口而不是让测试去想办法调私有方法 —— 后者要么改可见性、
+  /// 要么用反射，两种都会让测试和实现耦合得更紧。
+  @visibleForTesting
+  static bool wantsPlay(Uri uri) => instance._wantsPlay(uri);
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -5,6 +6,7 @@ import 'package:provider/provider.dart';
 
 import '../main.dart' show rootNavigatorKey;
 import '../modules/module_registry.dart';
+import '../providers/music_player_provider.dart';
 import '../providers/settings_provider.dart';
 import '../services/widget_deep_link_service.dart';
 import '../utils/app_colors.dart';
@@ -72,6 +74,15 @@ class _HomeScreenState extends State<HomeScreen> {
     // 这样「返回」永远是回主界面，不会一层层退回旧的音乐页。
     nav.popUntil((route) => route.isFirst);
     nav.push(MaterialPageRoute<void>(builder: moduleById(moduleId)!.builder));
+
+    // 点的是小组件那颗**播放键**（Uri 带 ?play=1）→ 顺手把歌续上。
+    //
+    // 用户 2026-12-01 00:24：「因为放音乐需要 app 运行，没运行点小组件播放
+    // 没反应，所以才需要点击播放能唤醒 app」。热路径下 App 是在跑的，
+    // 但**不一定在放**（可能刚切走、可能播完了），所以这里也要续。
+    if (WidgetDeepLinkService.instance.consumePendingPlay()) {
+      unawaited(context.read<MusicPlayerProvider>().resumeForWidget());
+    }
   }
 
   @override

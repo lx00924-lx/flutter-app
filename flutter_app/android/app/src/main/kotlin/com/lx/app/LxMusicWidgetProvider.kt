@@ -74,9 +74,25 @@ class LxMusicWidgetProvider : HomeWidgetProvider() {
                     R.id.music_widget_prev,
                     controlIntent(context, MusicNotificationBridge.CMD_PREV)
                 )
+                // ⚠️ **播放键例外：它走 getActivity，不走广播。**
+                //
+                // 用户 2026-12-01 00:24 的原话：
+                //   「因为放音乐需要 app 运行，没运行点小组件播放没反应，
+                //     所以才需要点击播放能唤醒 app」
+                //
+                // 播放器实例活在 Dart 侧，App 进程被杀之后就没有活的播放器了 ——
+                // 这时 `controlIntent` 发的广播**没有任何人接**，症状正是
+                // 「点了没反应」。广播永远叫不醒一个没跑的 App。
+                //
+                // 所以这颗键改成拉起 MainActivity 并带上 `?play=1`，
+                // App 起来后由 `WidgetDeepLinkService` 读那个标志、自己续播
+                // （见 `MusicPlayerProvider.resumeForWidget`）。
+                //
+                // 其余五颗保持广播：它们只在「已经在放」时才有意义，
+                // 那个时刻 App 必然在跑。
                 setOnClickPendingIntent(
                     R.id.music_widget_play,
-                    controlIntent(context, MusicNotificationBridge.CMD_TOGGLE)
+                    playIntent(context)
                 )
                 setOnClickPendingIntent(
                     R.id.music_widget_next,
@@ -194,6 +210,25 @@ class LxMusicWidgetProvider : HomeWidgetProvider() {
      * PendingIntent 覆盖先前的（`FLAG_UPDATE_CURRENT` 的语义），
      * 表现成「三颗按钮全都执行同一个动作」。用 `cmd.hashCode()` 区分。
      */
+    // 播放键专用：拉起 App 并带 `?play=1`，**不发广播**。
+    //
+    // 为什么不用 `controlIntent`：广播只能送到活着的进程。App 没跑时
+    // 那颗键发出去就是石沉大海 —— 用户看到的是"点了没反应"，
+    // 而日志里连一条错都没有（这正是它难查的地方）。
+    //
+    // 为什么 `getActivity` 能成：这是**用户手指点在桌面小组件上**发起的
+    // PendingIntent，属于明确的前台交互，不受后台启动 Activity 的限制。
+    //
+    // ⚠️ requestCode 用固定值（不是 cmd.hashCode()）：这个 PendingIntent
+    // 只有一个用途，且必须和 `openMusic` 的 Uri **区分开** —— 同 requestCode
+    // 同 Intent 会被 PendingIntent 复用到同一个实例上，导致播放键变成"打开音乐页"。
+    private fun playIntent(context: Context): PendingIntent {
+        return HomeWidgetLaunchIntent.getActivity(
+            context,
+            MainActivity::class.java,
+            Uri.parse("lxai://music?play=1")
+        )
+    }
     private fun controlIntent(context: Context, cmd: String): PendingIntent {
         val intent = Intent(context, MusicControlReceiver::class.java).apply {
             action = MusicPlaybackService.ACTION_CONTROL
@@ -218,23 +253,23 @@ class LxMusicWidgetProvider : HomeWidgetProvider() {
         /** 歌词（一行）。空 = 不显示。 */
         const val KEY_LYRIC = "music_lyric"
 
-        /// 专辑封面（Base64 编码的 PNG）。
-        ///
-        /// 为什么用 Base64 而不是直接存字节：`HomeWidget.saveWidgetData` 底层
-        /// 是 SharedPreferences，只支持基础类型；`Uint8List` 存进去再读出来
-        /// 会变成 `List<int>`，跨语言取用还得再转一次，不如一开始就 Base64。
+        // 专辑封面（Base64 编码的 PNG）。
+        //
+        // 为什么用 Base64 而不是直接存字节：`HomeWidget.saveWidgetData` 底层
+        // 是 SharedPreferences，只支持基础类型；`Uint8List` 存进去再读出来
+        // 会变成 `List<int>`，跨语言取用还得再转一次，不如一开始就 Base64。
         const val KEY_ART_PNG = "music_art_png"
 
-        /// 随机播放开着没有。
+        // 随机播放开着没有。
         const val KEY_SHUFFLE = "music_shuffle"
 
-        /// 循环模式：`all` / `one` / `off`。
-        ///
-        /// 存的是一串而不是布尔 —— 播放器那边是三态，小组件虽然只画
-        /// 「亮/暗」两态，但数据不能丢：`one` 和 `all` 都是亮，`off` 是暗。
+        // 循环模式：`all` / `one` / `off`。
+        //
+        // 存的是一串而不是布尔 —— 播放器那边是三态，小组件虽然只画
+        // 「亮/暗」两态，但数据不能丢：`one` 和 `all` 都是亮，`off` 是暗。
         const val KEY_REPEAT = "music_repeat"
 
-        /// 桌面歌词浮窗当前开着没有（决定「词」那颗按钮画成实心还是空心）。
+        // 桌面歌词浮窗当前开着没有（决定「词」那颗按钮画成实心还是空心）。
         const val KEY_LYRICS_ON = "music_lyrics_on"
     }
 }

@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/music_track.dart';
 import '../services/artwork_reader.dart';
@@ -100,6 +101,70 @@ class MusicPlayerProvider extends ChangeNotifier {
   bool get hasServerAccess =>
       _settings.settings.loginAccount.trim().isNotEmpty &&
       _settings.settings.clientSessionId.trim().isNotEmpty;
+
+  /// 「上次播到哪首」的持久化键。存 **track.id** 而不是下标 ——
+  /// 下标会随「删掉一首歌 / 导入新文件夹」整体错位，那会让点播放键
+  /// 放出一首完全不相干的歌。
+  static const String _kLastTrackId = 'music_last_track_id';
+
+  /// 记住当前曲目，供「App 被系统杀掉后点小组件播放键」续上。
+  ///
+  /// 用户 2026-12-01 00:24 解释得很清楚：
+  /// > 「因为放音乐需要 app 运行，没运行点小组件播放没反应，
+  /// >   所以才需要点击播放能唤醒 app」
+  ///
+  /// 光把 App 拉起来不够 —— 起来之后得知道**放哪首**。所以换歌时落一次盘。
+  /// 只在换歌时写，不跟 position（那会把 SharedPreferences 写成高频写盘）。
+  Future<void> _rememberTrack(MusicTrack? t) async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      if (t == null) {
+        await sp.remove(_kLastTrackId);
+        return;
+      }
+      if (sp.getString(_kLastTrackId) == t.id) return; // 没变就别写
+      await sp.setString(_kLastTrackId, t.id);
+    } catch (e) {
+      // 落盘失败不该影响播放本身 —— 大不了下次从第一首开始。
+      debugPrint('[Music] 记住上次曲目失败: $e');
+    }
+  }
+
+  /// 小组件播放键把 App 拉起来之后调用：接着上次那首放。
+  ///
+  /// 取歌顺序：**上次播的那首 → 曲库第一首 → 什么都不做**。
+  /// 一条都没有时必须有声音以外的反馈，否则又会变成「点了没反应」——
+  /// 这里设 [_error] 让界面能显示出来。
+  Future<void> resumeForWidget() async {
+    await init();
+    if (_tracks.isEmpty) {
+      _error = '曲库是空的，先导入歌曲再点播放';
+      notifyListeners();
+      debugPrint('[Music] 小组件要求播放，但曲库为空');
+      return;
+    }
+
+    String? lastId;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      lastId = sp.getString(_kLastTrackId);
+    } catch (_) {
+      // 读不到就当没有
+    }
+
+    var index = 0;
+    if (lastId != null && lastId.isNotEmpty) {
+      final found = _tracks.indexWhere((t) => t.id == lastId);
+      if (found >= 0) index = found;
+    }
+
+    // 已经在放同一首就别重头再来 —— 否则「点一下小组件播放键」
+    // 会把人正在听的那首从 3:20 打回 0:00，这是最容易被忽略的手感问题。
+    if (_currentIndex == index && _playing) return;
+
+    debugPrint('[Music] 小组件续播：index=$index (lastId=${lastId ?? "无"})');
+    await _playIndex(index);
+  }
 
   Future<void> init() async {
     if (_initialized) return;
@@ -585,6 +650,8 @@ class MusicPlayerProvider extends ChangeNotifier {
     _position = Duration.zero;
     _duration = Duration.zero;
     notifyListeners();
+    // 记下落盘的「上次曲目」，供小组件播放键把 App 拉起来后续播。
+    unawaited(_rememberTrack(_tracks[index]));
     try {
       final track = _tracks[index];
       // 切歌先把上一首的歌词清掉：不清的话在新歌词读完之前，界面上会挂着
