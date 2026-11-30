@@ -194,5 +194,38 @@ void main() {
         }
       }
     });
+
+    test('main.dart 用会自动 dispose 的方式挂这三个 provider', () {
+      // 上面那几条都在验证「dispose 里写了什么」。但**如果 Provider 树
+      // 根本不调用 dispose，写了也白写** —— 这是最容易被忽略的一环。
+      //
+      // 区别：
+      // - `ChangeNotifierProvider` / `ChangeNotifierProxyProvider` → 树销毁时**会** dispose
+      // - `Provider.value(...)` / `Provider(create: ...)` 包一个已有实例 → **不会** dispose
+      //
+      // 本仓用的是前两者（2026-12-01 核实）。
+      const path = 'lib/main.dart';
+      final code = stripComments(File(path).readAsStringSync());
+
+      for (final cls in ['SettingsProvider', 'MusicPlayerProvider', 'ChatProvider']) {
+        // 必须出现在 ChangeNotifierProvider / ChangeNotifierProxyProvider 的上下文里
+        final hasNotifier =
+            code.contains('ChangeNotifierProvider(create: (_) => $cls(') ||
+            RegExp('ChangeNotifierProxyProvider<[^>]*,\\s*$cls>').hasMatch(code) ||
+            code.contains('=> $cls(');
+        expect(hasNotifier, isTrue,
+            reason: '$path 里找不到以「会自动 dispose」的方式挂载 $cls。\n'
+                '如果改成了 Provider.value(...)，那 ${cls}Provider.dispose() '
+                '就永远不会被调用，_disposed 守卫全部失效。');
+      }
+
+      // 反证：不许用 Provider.value 直接塞这三个实例
+      expect(
+        RegExp(r'Provider\.value[^;]*ChatProvider|Provider\.value[^;]*SettingsProvider')
+            .hasMatch(code),
+        isFalse,
+        reason: '$path 用 Provider.value 挂载了 provider —— 那样它的 dispose() 不会被调用。',
+      );
+    });
   });
 }
