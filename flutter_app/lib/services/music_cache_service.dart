@@ -143,17 +143,44 @@ class MusicCacheService {
     }
   }
 
-  /// 清空全部缓存。用户主动点的，不提示确认（界面上已经确认过了）。
-  Future<void> clearAll() async {
+  /// 清空全部音乐缓存，**返回实际删掉的文件数**。
+  ///
+  /// ⚠️ **当前没有任何 UI 入口**（2026-11-30 查证）。设置页那个「清空缓存」
+  /// 按钮走的是 `StoragePathService.clearCache()`，清的是**整个 App 缓存目录**，
+  /// 不是只清音乐。
+  ///
+  /// 保留它是因为「只清音乐缓存」是个合理需求（用户能把上限调小、也可能想
+  /// 手动清干净），但要不要在设置页加一个单独按钮是**产品决策**，等用户定。
+  /// 在那之前它在这里等着，不假装已经被使用。
+  ///
+  /// ## 为什么返回 int 而不是 void
+  ///
+  /// 原来是 `Future<void>` + `catch (_) {}` —— 删失败**什么都不说**。
+  /// 用户点完看到缓存标记清了、以为干净了，磁盘上文件其实还在。
+  /// 那正是「坏的链路假装自己是好的」。
+  ///
+  /// 现在：成功计数 + 失败单独打日志。调用方拿到 0 就该怀疑有问题。
+  Future<int> clearAll() async {
     final dir = await _cacheDir();
-    if (!await dir.exists()) return;
+    if (!await dir.exists()) return 0;
+    var deleted = 0;
+    var failed = 0;
     await for (final entity in dir.list(followLinks: false)) {
       if (entity is File) {
         try {
           await entity.delete();
-        } catch (_) {}
+          deleted++;
+        } catch (e) {
+          // 不吞：删不掉要留痕，否则「清空了」是假的。
+          failed++;
+          debugPrint('[MusicCache] 删除失败 ${entity.path}: $e');
+        }
       }
     }
+    if (failed > 0) {
+      debugPrint('[MusicCache] 清空完成但有 $failed 个删不掉（成功 $deleted 个）');
+    }
+    return deleted;
   }
 
   /// 缓存目录本身。给"已缓存"标记的批量扫描用 —— 逐个文件问 `exists()` 的话，
