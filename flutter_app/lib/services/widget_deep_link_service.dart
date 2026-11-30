@@ -70,12 +70,34 @@ class WidgetDeepLinkService {
     }
   }
 
+  /// App 已经在跑时，点小组件要走的处理 —— 由 `HomeScreen`/`main` 挂进来。
+  ///
+  /// ## 为什么必须有这个回调（用户 2026-11-30 报的「页面叠加」）
+  ///
+  /// `MainActivity` 是 `singleTop`：App 已经在后台时点小组件，系统只是把
+  /// **已有的那个 Activity 拉回前台**，`main()` 不会重跑、`SplashScreen` 也不会重建。
+  /// 于是「[pendingModuleId] 存了值」这件事**没有任何人去读** ——
+  /// 用户看到的就是：停在音乐页 → 点小组件 → 回到主界面 → 再按返回又是一层音乐。
+  ///
+  /// 这里存一个「怎么导航」的闭包，App 在前台/后台时由它直接压栈。
+  void Function(String moduleId)? onHotDeepLink;
+
   void _absorb(Uri? uri) {
     if (uri == null) return;
     final id = _routeFor(uri);
     if (id == null) return;
-    _pendingModuleId = id;
     debugPrint('[WidgetDeepLink] 收到深链 $uri → 模块 $id');
+
+    // 热路径：App 已经在跑。直接交给 UI 层去导航，**不写 _pendingModuleId**
+    // —— 那只给冷启动用，写进去反而会让下次正常启动突然跳音乐。
+    final hot = onHotDeepLink;
+    if (hot != null) {
+      hot(id);
+      return;
+    }
+
+    // 冷启动路径：还没挂回调，先存着等 SplashScreen 来取。
+    _pendingModuleId = id;
   }
 
   /// URI → 模块 id。**只认 [_moduleRoutes] 里登记过的**，其余一律返回 null。

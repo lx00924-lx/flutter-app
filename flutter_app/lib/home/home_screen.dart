@@ -3,8 +3,10 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../main.dart' show rootNavigatorKey;
 import '../modules/module_registry.dart';
 import '../providers/settings_provider.dart';
+import '../services/widget_deep_link_service.dart';
 import '../utils/app_colors.dart';
 import '../widgets/app_avatar.dart';
 import '../widgets/music_mini_player.dart';
@@ -25,8 +27,52 @@ import '../widgets/music_mini_player.dart';
 /// 它只做三件事：读设置显示问候、按 [appModules] 画网格、点开就 push。
 /// **不 import 任何具体页面**（那会重新把模块焊死在一起），跳转一律走
 /// [openModule]。加功能 = 改 `module_registry.dart`，这个文件不用动。
-class HomeScreen extends StatelessWidget {
+class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  @override
+  void initState() {
+    super.initState();
+    // App 已经在跑时点桌面小组件 → 走这里。
+    //
+    // 用 `rootNavigatorKey` 而不是 `context`：小组件点击可能在 App 处于后台时
+    // 到达，那一刻本 State 的 context 未必可用；全局 key 指向 MaterialApp 的
+    // 根 Navigator，一直在。
+    //
+    // ⚠️ 必须先把栈**弹回主界面**再压目标模块 —— 否则会出现用户报的那个
+    // 「像浏览器叠加页面一样」：停在音乐页 → 点小组件 → 又压一层音乐 →
+    // 返回一次回到主界面、再返回又是一层音乐。
+    WidgetDeepLinkService.instance.onHotDeepLink = _openFromWidget;
+  }
+
+  @override
+  void dispose() {
+    // 和 initState 成对：不摘的话 HomeScreen 被销毁后这个闭包还会被调用，
+    // 而那时它捕获的对象已经不在了。
+    if (WidgetDeepLinkService.instance.onHotDeepLink == _openFromWidget) {
+      WidgetDeepLinkService.instance.onHotDeepLink = null;
+    }
+    super.dispose();
+  }
+
+  /// 小组件热深链：先把导航栈清到最底（主界面），再压目标模块。
+  void _openFromWidget(String moduleId) {
+    final nav = rootNavigatorKey.currentState;
+    if (nav == null) return;
+    if (moduleById(moduleId) == null) {
+      debugPrint('[HomeScreen] 深链模块 $moduleId 不在注册表里，忽略');
+      return;
+    }
+    // 弹到最底 —— 保证栈里只有主界面这一层，然后再压一个模块。
+    // 这样「返回」永远是回主界面，不会一层层退回旧的音乐页。
+    nav.popUntil((route) => route.isFirst);
+    nav.push(MaterialPageRoute<void>(builder: moduleById(moduleId)!.builder));
+  }
 
   @override
   Widget build(BuildContext context) {
