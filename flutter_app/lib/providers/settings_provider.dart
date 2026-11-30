@@ -1816,4 +1816,36 @@ class SettingsProvider extends ChangeNotifier {
       _debouncePushSettings();
     }
   }
+
+  /// provider 是否已经销毁。
+  ///
+  /// 这个类原来**连 `dispose()` 都没有** —— 意味着两个定时器一旦挂上就没人取消：
+  ///
+  /// - `_cloudPushDebounceTimer`（1.2 秒后触发）：回调会去**发一次网络推送**。
+  ///   provider 已经销毁了还往外推，等于拿一份可能已经过期的设置去覆盖云端。
+  /// - `_pushErrorExpiryTimer`（60 秒后触发）：回调会 `notifyListeners()`，
+  ///   在已销毁的 provider 上抛「used after being disposed」。
+  ///
+  /// 触发场景并不罕见：热重载、换账号重建 provider、退出登录。
+  bool _disposed = false;
+
+  @override
+  void notifyListeners() {
+    // 与 `MusicPlayerProvider` / `ChatProvider` 同一套做法：
+    // 一处挡全部异步回调，比在每个方法里各写一遍 if 可靠。
+    if (_disposed) return;
+    super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    // ⚠️ 第一行必须是置位：下面的 cancel 会让定时器回调立刻回来，
+    // 那时 [notifyListeners] 的 override 才有东西可挡。
+    _disposed = true;
+    _cloudPushDebounceTimer?.cancel();
+    _cloudPushDebounceTimer = null;
+    _pushErrorExpiryTimer?.cancel();
+    _pushErrorExpiryTimer = null;
+    super.dispose();
+  }
 }

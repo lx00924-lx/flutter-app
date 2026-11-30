@@ -1189,7 +1189,6 @@ class MusicPlayerProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  @override
   /// provider 是否已经销毁。
   ///
   /// 这个类里有**好几条异步链路**（读封面、刷缓存标记、延迟同步小组件），
@@ -1208,6 +1207,7 @@ class MusicPlayerProvider extends ChangeNotifier {
     super.notifyListeners();
   }
 
+  @override
   void dispose() {
     // ⚠️ 必须是**第一行**：下面几行都会触发异步收尾（hide / cancel / dispose），
     // 而它们的回调可能立刻就回到 notifyListeners。

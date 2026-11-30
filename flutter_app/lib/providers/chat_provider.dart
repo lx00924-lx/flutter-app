@@ -59,6 +59,33 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   final Set<String> _dispatchStatusChecksCompleted = <String>{};
   bool _isDisposed = false;
 
+  /// 统一挡住「provider 已销毁之后还来通知界面」。
+  ///
+  /// ## 为什么改成在这里挡（2026-12-01）
+  ///
+  /// 这个类里有**好几条异步链路**：流式增量（`_notifyThrottled` 的 50ms 定时器）、
+  /// 12 秒一次的后台同步、派发状态查询、SSE 订阅回调……它们都会 `await` 才回来。
+  /// 用户在等待期间退出 App / 热重载 / 换账号时，provider 已被 dispose，
+  /// 回调里的 `notifyListeners()` 会抛
+  /// **「A ChatProvider was used after being disposed」**。
+  ///
+  /// 原来的做法是**在调用点各自判断** `_isDisposed` —— 但全类
+  /// `notifyListeners()` 有 **75 处**调用，而判断只有 **2 处**（现在这两处仍保留，
+  /// 因为它们在判断之后还有别的逻辑，不只是"要不要通知"）。
+  /// 靠逐处补 if 是不可能补全的，漏一处就是一条运行时异常。
+  ///
+  /// `MusicPlayerProvider` 早就用同一招解决过同一个问题，那里注释写得很准：
+  /// 「一处挡全部异步回调，比在 10 个方法里各写一遍 if 可靠」。
+  ///
+  /// ⚠️ 安全性：`ChatProvider` 的 `notifyListeners` 没有被外部直接调用
+  /// （全仓搜过，唯一一处 `super.notifyListeners()` 是 `MusicPlayerProvider` 自己的），
+  /// 所以这个 override 只影响类内部，不会改变任何外部行为。
+  @override
+  void notifyListeners() {
+    if (_isDisposed) return;
+    super.notifyListeners();
+  }
+
   List<ChatSession> _sessions = [];
   ChatSession? _currentSession;
   List<ChatMessage> _messages = [];
@@ -821,8 +848,25 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    // ⚠️ `_isDisposed = true` 必须是**第一行**：下面几行都会触发取消动作，
+    // 而它们的回调可能立刻就回来调 `notifyListeners()`。
+    // 先置位，[notifyListeners] 的 override 就会把这些迟到通知挡掉。
     _isDisposed = true;
     _periodicSyncTimer?.cancel();
+    _periodicSyncTimer = null;
+    // 2026-12-01 补：原来只取消了 `_periodicSyncTimer`，另外两个资源漏了 ——
+    // ① `_uiFlushTimer`：流式增量的 50ms 合并定时器，它的回调会
+    //    `notifyListeners()`（见 `_notifyThrottled`）。不取消的话，
+    //    dispose 后最多再跑一次，抛出「used after being disposed」。
+    // ② `_streamSub`：SSE 订阅。不取消的话流还开着，服务端继续推、
+    //    我们继续处理一个已经没人看的会话 —— 白耗流量，且回调会踩空状态。
+    _uiFlushTimer?.cancel();
+    _uiFlushTimer = null;
+    _uiDirty = false;
+    _streamSub?.cancel();
+    _streamSub = null;
+    _cancelToken?.cancel('provider disposed');
+    _cancelToken = null;
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
