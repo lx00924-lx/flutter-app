@@ -984,7 +984,28 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   @override
+  /// provider 是否已经销毁。
+  ///
+  /// 这个类里有**好几条异步链路**（读封面、刷缓存标记、延迟同步小组件），
+  /// 它们都要 `await` 才回来。如果用户在等待期间退出 App / 热重载 / 换账号，
+  /// provider 已经被 dispose，回调里的 `notifyListeners()` 就会抛
+  /// **「A MusicPlayerProvider was used after being disposed」**。
+  ///
+  /// 症状不难查（日志里一句话），但要靠人工在每条异步链路后面各补一个 if，
+  /// 迟早漏一条 —— 所以改成在 [notifyListeners] 里统一挡。
+  bool _disposed = false;
+
+  @override
+  void notifyListeners() {
+    // 一处挡全部异步回调，比在 10 个方法里各写一遍 if 可靠。
+    if (_disposed) return;
+    super.notifyListeners();
+  }
+
   void dispose() {
+    // ⚠️ 必须是**第一行**：下面几行都会触发异步收尾（hide / cancel / dispose），
+    // 而它们的回调可能立刻就回到 notifyListeners。
+    _disposed = true;
     _settings.removeListener(_onSettingsChanged);
     MusicNotificationService.instance.onCommand = null;
     // 浮窗是原生 View，**不属于这个 widget 树**，provider 销毁不会连带收掉它。
