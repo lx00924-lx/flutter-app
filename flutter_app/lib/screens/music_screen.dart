@@ -13,6 +13,12 @@ class MusicScreen extends StatefulWidget {
 }
 
 class _MusicScreenState extends State<MusicScreen> {
+  /// 被折叠起来的文件夹名。
+  ///
+  /// 默认全展开 —— 第一次进来看得到全部歌，符合「我要找歌」的实际心情；
+  /// 折起来是为了「列表太长时先把不听的专辑收走」，是个减法操作。
+  final Set<String> _collapsedFolders = <String>{};
+
   @override
   void initState() {
     super.initState();
@@ -92,36 +98,90 @@ class _MusicScreenState extends State<MusicScreen> {
           Expanded(
             child: player.tracks.isEmpty
                 ? _EmptyMusicLibrary(onImport: player.importFiles)
-                : ListView.separated(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-                    itemCount: player.tracks.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 8),
-                    itemBuilder: (context, index) {
-                      final item = player.tracks[index];
-                      return _TrackTile(
-                        track: item,
-                        selected: item.id == track?.id,
-                        playing: item.id == track?.id && player.isPlaying,
-                        cached: player.isCached(item),
-                        onTap: () => player.playTrack(item),
-                        onDelete: () => player.removeTrack(item),
-                        onDownload: () async {
-                          final saved =
-                              await player.downloadToMusicFolder(item);
-                          if (!context.mounted) return;
-                          ScaffoldMessenger.of(context)
-                            ..clearSnackBars()
-                            ..showSnackBar(SnackBar(
-                              content: Text(saved != null
-                                  ? '已保存到 $saved'
-                                  : (player.error ?? '下载失败')),
-                            ));
-                        },
-                      );
-                    },
-                  ),
+                : _buildGroupedList(context, player, track, isDark),
           ),
         ],
+      ),
+    );
+  }
+
+  /// 按文件夹分组的曲库列表（用户 2026-11-30 借鉴 LG 的交互）。
+  ///
+  /// ## 为什么分组而不是平铺
+  ///
+  /// 他的歌按专辑/歌手分目录放，平铺几百首根本找不到。LG 的做法是
+  /// 「文件夹 → 里面的歌」，这里照做。
+  ///
+  /// ## 折叠而不是二级页面
+  ///
+  /// 每组的折叠状态存在本地 State 里（[_collapsedFolders]），不跳新页面 ——
+  /// 跳页面会打断「边翻边听」，而且返回时滚动位置要另做保存。
+  Widget _buildGroupedList(
+    BuildContext context,
+    MusicPlayerProvider player,
+    MusicTrack? current,
+    bool isDark,
+  ) {
+    final grouped = player.tracksByFolder;
+    // 扁平化成一条 item 流：文件夹头 + 未折叠时的歌。
+    final rows = <Widget>[];
+    grouped.forEach((folder, items) {
+      final collapsed = _collapsedFolders.contains(folder);
+      final playingHere =
+          current != null && items.any((t) => t.id == current.id);
+      rows.add(_FolderHeader(
+        name: folder,
+        count: items.length,
+        collapsed: collapsed,
+        highlight: playingHere,
+        isDark: isDark,
+        onToggle: () => setState(() {
+          if (collapsed) {
+            _collapsedFolders.remove(folder);
+          } else {
+            _collapsedFolders.add(folder);
+          }
+        }),
+        onPlayAll: () {
+          // 整个文件夹按顺序播：从第一首开始，之后的「下一首」自然接下去
+          // （播放器本来就是按 _tracks 顺序走，同目录的歌不一定相邻，
+          //  所以这里只保证"起播第一首"，不强求连播整个目录 ——
+          //  硬要连播就得另做播放队列，那是另一批的事）。
+          if (items.isNotEmpty) player.playTrack(items.first);
+        },
+      ));
+      if (!collapsed) {
+        for (final item in items) {
+          rows.add(_TrackTile(
+            track: item,
+            selected: item.id == current?.id,
+            playing: item.id == current?.id && player.isPlaying,
+            cached: player.isCached(item),
+            onTap: () => player.playTrack(item),
+            onDelete: () => player.removeTrack(item),
+            onDownload: () async {
+              final saved = await player.downloadToMusicFolder(item);
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context)
+                ..clearSnackBars()
+                ..showSnackBar(SnackBar(
+                  content: Text(saved != null
+                      ? '已保存到 $saved'
+                      : (player.error ?? '下载失败')),
+                ));
+            },
+          ));
+        }
+      }
+      rows.add(const SizedBox(height: 4));
+    });
+
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+      itemCount: rows.length,
+      itemBuilder: (_, i) => Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: rows[i],
       ),
     );
   }
@@ -305,6 +365,97 @@ class _LyricsSheet extends StatelessWidget {
   }
 }
 
+/// 文件夹分组头：文件夹名 + 歌数 + 折叠箭头 + 一键播放本文件夹。
+class _FolderHeader extends StatelessWidget {
+  const _FolderHeader({
+    required this.name,
+    required this.count,
+    required this.collapsed,
+    required this.highlight,
+    required this.isDark,
+    required this.onToggle,
+    required this.onPlayAll,
+  });
+
+  final String name;
+  final int count;
+  final bool collapsed;
+
+  /// 这个文件夹里有正在播/正在选中的那首 —— 给个淡色底标出来。
+  final bool highlight;
+  final bool isDark;
+  final VoidCallback onToggle;
+  final VoidCallback onPlayAll;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
+    final bg = highlight
+        ? accent.withOpacity(isDark ? 0.16 : 0.10)
+        : (isDark ? const Color(0xFF1E293B) : const Color(0xFFF1F5F9));
+    return Material(
+      color: bg,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        // 整行点击切折叠 —— 比只点那个小箭头好按得多。
+        onTap: onToggle,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            children: [
+              AnimatedRotation(
+                turns: collapsed ? -0.25 : 0,
+                duration: const Duration(milliseconds: 180),
+                child: Icon(Icons.keyboard_arrow_down,
+                    size: 20, color: accent),
+              ),
+              const SizedBox(width: 6),
+              Icon(Icons.folder_outlined, size: 18, color: accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: isDark
+                        ? const Color(0xFFE2E8F0)
+                        : const Color(0xFF0F172A),
+                  ),
+                ),
+              ),
+              Text(
+                '$count 首',
+                style: TextStyle(
+                  fontSize: 11,
+                  color: isDark
+                      ? const Color(0xFF94A3B8)
+                      : const Color(0xFF64748B),
+                ),
+              ),
+              const SizedBox(width: 4),
+              // 一键播这个文件夹。用 IconButton 会吃掉整行的 tap 区域，
+              // 所以单独包一层 GestureDetector 并 stop 传播。
+              GestureDetector(
+                onTap: onPlayAll,
+                behavior: HitTestBehavior.opaque,
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Icon(Icons.play_circle_outline,
+                      size: 22, color: accent),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _MusicHero extends StatelessWidget {
   const _MusicHero(
       {required this.track, required this.player, required this.isDark});
@@ -339,14 +490,27 @@ class _MusicHero extends StatelessWidget {
         children: [
           Row(
             children: [
-              Container(
-                width: 72,
-                height: 72,
-                decoration: BoxDecoration(
-                  color: accent.withOpacity(0.16),
-                  borderRadius: BorderRadius.circular(20),
+              // 真封面。以前这里是个 `Icons.album_outlined` 图标冒充封面 ——
+              // 那正是用户 2026-11-30 说「对现在音乐ui界面不太喜欢」的一部分：
+              // 每首歌长得一模一样，看不出在放哪张专辑。
+              //
+              // 没有内嵌图时退回图标（不联网搜封面，和「不能搜歌」同口径）。
+              ClipRRect(
+                borderRadius: BorderRadius.circular(18),
+                child: SizedBox(
+                  width: 84,
+                  height: 84,
+                  child: player.artwork != null
+                      ? Image.memory(
+                          player.artwork!,
+                          fit: BoxFit.cover,
+                          // 换歌时不要闪一下白 —— 解码期间保持上一帧。
+                          gaplessPlayback: true,
+                          errorBuilder: (_, __, ___) =>
+                              _albumPlaceholder(accent),
+                        )
+                      : _albumPlaceholder(accent),
                 ),
-                child: Icon(Icons.album_outlined, size: 38, color: accent),
               ),
               const SizedBox(width: 16),
               Expanded(
@@ -469,6 +633,23 @@ class _MusicHero extends StatelessWidget {
     final seconds = value.inSeconds;
     final minutes = seconds ~/ 60;
     return '$minutes:${(seconds % 60).toString().padLeft(2, '0')}';
+  }
+
+  /// 没有封面时的占位块。
+  ///
+  /// 不用 `Icons.album_outlined` 那种「一个唱片图标」，而是画一个
+  /// 渐变 + 音符的组合 —— 一排歌里即使都没有封面，也不会认成同一个方块。
+  Widget _albumPlaceholder(Color accent) {
+    return Container(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: [accent.withOpacity(0.22), accent.withOpacity(0.08)],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+      ),
+      child: Icon(Icons.music_note, size: 40, color: accent.withOpacity(0.75)),
+    );
   }
 }
 

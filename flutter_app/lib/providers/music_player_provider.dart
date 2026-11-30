@@ -868,6 +868,28 @@ class MusicPlayerProvider extends ChangeNotifier {
     return null; // 还没提取好，先不传
   }
 
+  /// 给界面用的封面（公开版）。
+  ///
+  /// 和 [_artworkBytes] 是同一份数据，但**不受 `musicNotificationArtwork`
+  /// 开关影响** —— 那个开关管的是「通知栏要不要显示封面」，
+  /// 而 App 内的播放器界面本来就该显示封面。
+  Uint8List? get artwork => _artworkBytes;
+
+  /// 曲目按文件夹分组。key = 文件夹名，value = 那个文件夹里的曲目。
+  ///
+  /// 用户 2026-11-30：「lg 是展示文件夹，交互也不错，所以我才想借鉴一下」。
+  ///
+  /// 用 `LinkedHashMap` 的插入序（Dart 的 Map 字面量天然保序）——
+  /// 按曲库里的先后分组，不会每次重建都跳来跳去。
+  Map<String, List<MusicTrack>> get tracksByFolder {
+    final grouped = <String, List<MusicTrack>>{};
+    for (final t in _tracks) {
+      final key = t.folderName.isEmpty ? '其他' : t.folderName;
+      (grouped[key] ??= <MusicTrack>[]).add(t);
+    }
+    return grouped;
+  }
+
   Uint8List? _artworkCache;
   String? _artworkFor;
 
