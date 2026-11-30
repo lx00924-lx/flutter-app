@@ -13,6 +13,12 @@ import 'package:lxai_app/services/artwork_reader.dart';
 /// 所以这里**手工构造真实的 ID3v2 头部**去喂它，而不是拿真 MP3 文件
 /// （仓库里不该塞几 MB 的音频，而且测试要能在任何机器上跑）。
 void main() {
+  // ⚠️ 必须初始化 binding：`scaleToPng` 用 `ui.instantiateImageCodec`，
+  // 那依赖引擎的图片解码器。不初始化的话解码会报
+  // "Invalid image data" —— 看起来像「PNG 字节错了」，其实是环境没起来。
+  // （我第一版就是被这个假象骗了一轮，去重算 PNG 字节。）
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   /// 造一个最小的 ID3v2.3 标签，只含一个 APIC 帧。
   Uint8List buildId3WithApic(Uint8List image) {
     // APIC payload: encoding(1)=0, mime="image/jpeg"\0, picType(1)=3,
@@ -120,6 +126,51 @@ void main() {
       final b = ArtworkReader.instance.read(f.path);
       expect(a, equals(b));
       expect(a, equals(image));
+    });
+  });
+
+  // ───────────────────────────────────────────────────────────────────────
+  // 缩放这一步的测试单独一组，因为它和「抠字节」是两件事：
+  // 抠字节在后台 isolate 跑（不碰 dart:ui），缩放在主 isolate 跑。
+  // ───────────────────────────────────────────────────────────────────────
+  group('scaleToPng（RemoteViews 的尺寸约束）', () {
+    // PNG 文件头是固定的 8 字节，用来确认产物确实是 PNG。
+    bool isPng(Uint8List b) =>
+        b.length > 8 &&
+        b[0] == 0x89 &&
+        b[1] == 0x50 &&
+        b[2] == 0x4E &&
+        b[3] == 0x47;
+
+    test('合法 PNG 进来，出去还是 PNG', () async {
+      // 1×1 红色 PNG。字节是用 Python 的 zlib + struct 现算出来的**真 PNG**，
+      // 不是手敲的 —— 手敲的那种我在第一版里写错了一个长度字段，
+      // 结果解码直接报 "Invalid image data"。
+      final tiny = Uint8List.fromList([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, //
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, //
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, //
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, //
+        0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, //
+        0x54, 0x78, 0xDA, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, //
+        0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x56, 0xC7, //
+        0x2F, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, //
+        0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+      ]);
+      final out = await ArtworkReader.scaleToPng(tiny);
+      expect(out, isNotNull, reason: '合法 PNG 不该缩失败');
+      expect(isPng(out!), isTrue, reason: '产物不是 PNG');
+    });
+
+    test('垃圾字节返回 null（不抛）', () async {
+      final junk = Uint8List.fromList(List.filled(64, 0xAB));
+      final out = await ArtworkReader.scaleToPng(junk);
+      // 解不出来就返回 null —— 宁可没封面，也不要塞原始字节进去撑爆 Binder。
+      expect(out, isNull);
+    });
+
+    test('空字节返回 null', () async {
+      expect(await ArtworkReader.scaleToPng(Uint8List(0)), isNull);
     });
   });
 }

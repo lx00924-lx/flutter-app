@@ -898,17 +898,39 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// ⚠️ 会判「抠完时还是不是这首歌」—— 抠图期间用户可能已经切歌了，
   /// 那时把旧封面推到通知栏就是错的（通知显示 A 的封面、实际在放 B）。
   Future<void> _loadArtwork(MusicTrack track) async {
-    if (!_settings.settings.musicNotificationArtwork) return;
     if (track.isServer || track.path.trim().isEmpty) {
       // 服务器曲目没有本地文件可读内嵌图，直接清掉旧封面。
       _artworkCache = null;
       _artworkFor = track.id;
+      notifyListeners();
       return;
     }
-    final bytes = await compute(_readArtworkIsolate, track.path);
+    // ① 后台 isolate 只抠字节（读文件，慢，不能占主线程）。
+    final raw = await compute(_readArtworkIsolate, track.path);
     if (currentTrack?.id != track.id) return; // 已经切走了，丢弃
-    _artworkCache = bytes;
+    if (raw == null || raw.isEmpty) {
+      _artworkCache = null;
+      _artworkFor = track.id;
+      notifyListeners();
+      _syncNotification(force: true);
+      return;
+    }
+
+    // ② 回主 isolate 缩放 + 重编码成 PNG。
+    //
+    // ⚠️ 这一步**必须有**，不是装饰：RemoteViews 传 Bitmap 受 Binder
+    // 约 1 MB 的事务上限约束，原始内嵌封面（几百 KB）Base64 再塞进
+    // SharedPreferences，很容易超 —— 超了 `updateAppWidget` 直接抛，
+    // 表现是「小组件不更新」，而报错淹在系统日志里根本看不到。
+    //
+    // 必须在主 isolate：`ui.instantiateImageCodec` 依赖引擎的图片解码器，
+    // compute 起的后台 isolate 里用不了。
+    final scaled = await ArtworkReader.scaleToPng(raw);
+    if (currentTrack?.id != track.id) return;
+    _artworkCache = scaled;
     _artworkFor = track.id;
+    // 界面（播放器区的大封面）也要跟着刷新，不只是通知栏。
+    notifyListeners();
     _syncNotification(force: true);
   }
 

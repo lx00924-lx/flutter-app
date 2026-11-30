@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 
@@ -21,10 +22,14 @@ import 'package:flutter/foundation.dart';
 ///
 /// 和「不能搜歌」是同一条：曲库是他自己放的歌，封面也该来自文件本身。
 ///
-/// ## 性能
+/// ## 性能与尺寸
 ///
-/// 只在**换歌时**调一次，且读的是文件头（ID3v2 就在开头几 KB~几 MB）。
-/// 返回前会缩到 [maxSide] 以内 —— 通知栏的 largeIcon 不需要原图。
+/// [read] 只在**换歌时**调一次，且读的是文件头（ID3v2 就在开头几 KB~几 MB），
+/// 可以在后台 isolate 里跑。
+///
+/// ⚠️ [read] **只负责抠字节，不做缩放**。要用在 RemoteViews / 通知栏上之前
+/// 必须先过 [scaleToPng] —— 原因写在那个方法的注释里（Binder 1 MB 上限）。
+/// 这一条曾经只写在注释里、代码没做，等于空头承诺。
 class ArtworkReader {
   ArtworkReader._();
 
@@ -35,6 +40,68 @@ class ArtworkReader {
 
   /// 封面最长边上限。通知栏 largeIcon 是 64dp 级别，512 已经绰绰有余。
   static const int maxSide = 512;
+
+  /// 把 [read] 抠出来的原始字节**缩放并重新编码**成 PNG。
+  ///
+  /// ⚠️ 这一步不是可选的装饰。两个硬约束：
+  ///
+  /// 1. **RemoteViews 传 Bitmap 有 Binder 事务上限（约 1 MB）** ——
+  ///    一张 1000×1000 的 JPEG 内嵌图可能 300~600 KB，Base64 后 ×1.33，
+  ///    再塞进 SharedPreferences 再传给小组件，很容易超。超了
+  ///    `updateAppWidget` 直接抛，表现是「小组件不更新」。
+  /// 2. 通知栏的 `setLargeIcon` 只需要几十 dp 的图，原图纯属浪费内存。
+  ///
+  /// ⚠️ **必须在主 isolate 调用**（`ui.instantiateImageCodec` 依赖引擎的
+  /// 图片解码器，`compute` 起的后台 isolate 里用不了）。所以 [read] 在后台
+  /// 只负责抠字节，缩放放回主线程做。
+  ///
+  /// 解码失败返回 null 而不是原图 —— 宁可没有封面，也不要塞一张
+  /// 可能撑爆 Binder 的原始字节进去。
+  static Future<Uint8List?> scaleToPng(Uint8List raw) async {
+    try {
+      // 先解一次只为拿到原始尺寸 —— 不知道尺寸就定不了 targetWidth/Height。
+      final probe = await ui.instantiateImageCodec(raw);
+      final probeFrame = await probe.getNextFrame();
+      final w = probeFrame.image.width;
+      final h = probeFrame.image.height;
+      if (w <= 0 || h <= 0) {
+        probeFrame.image.dispose();
+        return null;
+      }
+
+      // ⚠️ 小图时直接用**已经在手上**的这一帧编码，**不能**再把同一个 Codec
+      // 拿去 `getNextFrame()` 第二次 —— 单帧图片的 Codec 只给一帧，
+      // 第二次调用会抛 "Invalid image data"。
+      // （第一版就是这么写的，测试报的错看起来像"PNG 字节坏了"，
+      //   害我去重算了 PNG，实际是 Codec 复用错了。）
+      final ui.Image image;
+      if (w <= maxSide && h <= maxSide) {
+        image = probeFrame.image;
+      } else {
+        // 按最长边缩到 maxSide，等比。
+        final scale = maxSide / (w > h ? w : h);
+        final targetW = (w * scale).round().clamp(1, maxSide);
+        final targetH = (h * scale).round().clamp(1, maxSide);
+        probeFrame.image.dispose();
+        // 用 targetWidth/Height 让引擎**在解码时就缩** ——
+        // 比「解全图再 resize」省内存（原图可能是 2000×2000）。
+        final codec = await ui.instantiateImageCodec(
+          raw,
+          targetWidth: targetW,
+          targetHeight: targetH,
+        );
+        final frame = await codec.getNextFrame();
+        image = frame.image;
+      }
+
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      image.dispose();
+      return data?.buffer.asUint8List();
+    } catch (e) {
+      debugPrint('[Artwork] 缩放失败: $e');
+      return null;
+    }
+  }
 
   /// 读 [path] 的内嵌封面。没有 / 读失败都返回 null（**不抛**）。
   ///
