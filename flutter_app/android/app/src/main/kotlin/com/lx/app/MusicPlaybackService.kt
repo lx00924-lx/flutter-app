@@ -272,11 +272,18 @@ class MusicPlaybackService : Service() {
         val lyricNext = MusicNotificationBridge.lyricNext
 
         // 歌词开着时，正文显示「当前句 · 下一句」；关着时 lyric 为空，
-        // 自动退回显示歌手 —— 不需要另设分支。
+        // 自动退回显示歌手。
+        //
+        // ⚠️ 最后一层兜底不能少：`artist` 常常是空串 —— 本地导入的歌只从文件名
+        // 取了 title，没填 artist（`music_library_service.dart` 的 `_titleFromPath`）。
+        // 2026-11-30 真机 dumpsys 实测：通知的 `android.text` 就是 **空字符串**，
+        // 通知栏上标题下面那行一片空白。空正文比显示"未知歌手"更糟，
+        // 因为用户会以为通知坏了。
         val contentText = when {
             lyric.isNotEmpty() && lyricNext.isNotEmpty() -> "$lyric  ·  $lyricNext"
             lyric.isNotEmpty() -> lyric
-            else -> artist
+            artist.isNotBlank() -> artist
+            else -> if (playing) "正在播放" else "已暂停"
         }
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
