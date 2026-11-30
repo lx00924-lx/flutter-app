@@ -152,11 +152,7 @@ class MusicPlayerProvider extends ChangeNotifier {
       // 读不到就当没有
     }
 
-    var index = 0;
-    if (lastId != null && lastId.isNotEmpty) {
-      final found = _tracks.indexWhere((t) => t.id == lastId);
-      if (found >= 0) index = found;
-    }
+    final index = pickResumeIndex(_tracks, lastId);
 
     // 已经在放同一首就别重头再来 —— 否则「点一下小组件播放键」
     // 会把人正在听的那首从 3:20 打回 0:00，这是最容易被忽略的手感问题。
@@ -164,6 +160,34 @@ class MusicPlayerProvider extends ChangeNotifier {
 
     debugPrint('[Music] 小组件续播：index=$index (lastId=${lastId ?? "无"})');
     await _playIndex(index);
+  }
+
+  /// 从曲库里挑「该接着放哪一首」——**纯函数，不碰播放器也不碰磁盘**。
+  ///
+  /// ## 为什么单独抽出来
+  ///
+  /// 这段规则本身有真实的分支，而它原来埋在 [resumeForWidget] 里，
+  /// 和 `init()` / SharedPreferences / `_playIndex` 缠在一起 ——
+  /// 想测「上次那首被删了会怎样」就得 mock 一整个 provider，代价大到没人会写。
+  /// 抽成纯函数之后，`test/music_resume_index_test.dart` 能直接把每条分支钉住。
+  ///
+  /// ## 规则
+  ///
+  /// | 情况 | 选谁 | 为什么 |
+  /// |---|---|---|
+  /// | 上次那首还在 | 它 | 用户预期「接着上次听」 |
+  /// | 上次那首**已被删**（id 找不到） | 第 0 首 | ⚠️ 这是最容易写错的一格：<br>不能因为找不到就播最后一首或原地不动 |
+  /// | 从没记过（`lastId` 为 null / 空） | 第 0 首 | 首次使用 |
+  /// | 曲库为空 | -1 | 调用方必须先判空，返回值不给下标 |
+  ///
+  /// ⚠️ **按 id 匹配而不是按下标**：曲库会变（导入文件夹、删歌），
+  /// 下标会整体错位 —— 用下标会「接着上次」放出一首完全不相干的歌。
+  @visibleForTesting
+  static int pickResumeIndex(List<MusicTrack> tracks, String? lastId) {
+    if (tracks.isEmpty) return -1;
+    if (lastId == null || lastId.isEmpty) return 0;
+    final found = tracks.indexWhere((t) => t.id == lastId);
+    return found >= 0 ? found : 0;
   }
 
   Future<void> init() async {
