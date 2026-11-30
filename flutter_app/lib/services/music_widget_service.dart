@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:home_widget/home_widget.dart';
@@ -28,6 +30,8 @@ class MusicWidgetService {
     required bool isPlaying,
     required Duration position,
     required Duration duration,
+    Uint8List? artwork,
+    String lyric = '',
   }) async {
     if (kIsWeb || !Platform.isAndroid) return;
     await init();
@@ -35,19 +39,18 @@ class MusicWidgetService {
     // ⚠️ 指纹里**不能带秒级 position**（2026-11-30 复查时改的）。
     //
     // 原来把 `position.inMilliseconds ~/ 1000` 塞进了指纹，结果是**每秒都变**：
-    // 一秒钟要写 5 次 SharedPreferences（6 个 key）+ 调 1 次 updateWidget
-    // 让系统重画 RemoteViews。而小组件上**根本没有进度条**（`lx_music_widget.xml`
-    // 只有图标 + 歌名 + 歌手 + 一个播放态图标），position 写进去没有任何人读。
+    // 一秒钟要写 5 次 SharedPreferences + 调 1 次 updateWidget 让系统重画
+    // RemoteViews。代价不是"性能优化"级别的：SharedPreferences 会持锁，
+    // updateWidget 是跨进程调 AppWidgetManager、要 IPC 到 launcher。
     //
-    // 代价不是"性能优化"级别的：SharedPreferences 是 apply() 异步落盘但会持锁，
-    // updateWidget 是跨进程调 AppWidgetManager、要 IPC 到 launcher。每秒各几次，
-    // 在 V60 上会看出主线程掉帧，而且徒增功耗 —— 为了一个没人显示的字段。
+    // 现在指纹只含"变了才需要重画"的东西：哪首歌、什么标题歌手、放没放、
+    // 有没有封面、歌词第几句。position / duration 仍写进去（以后加进度条时
+    // 不用改这里），但只在上面那些变化时才顺手写一次。
     //
-    // 现在指纹只含"变了才需要重画"的东西：哪首歌、什么标题歌手、放没放。
-    // position / duration 仍然写进去（以后加进度条时不用改这里），但**只在
-    // 上面那些东西变化时才顺手写一次**。
-    final fingerprint =
-        '${track?.id}|${track?.title}|${track?.artist}|$isPlaying';
+    // ⚠️ 歌词用**内容**进指纹（不是"有没有"）：换句必须重画，
+    // 否则小组件上的歌词会一直停在第一句。
+    final fingerprint = '${track?.id}|${track?.title}|${track?.artist}|'
+        '$isPlaying|${artwork?.length ?? 0}|$lyric';
     if (fingerprint == _lastFingerprint) return;
     _lastFingerprint = fingerprint;
 
@@ -60,6 +63,17 @@ class MusicWidgetService {
           'music_duration_ms', duration.inMilliseconds);
       await HomeWidget.saveWidgetData<int>(
           'music_position_ms', position.inMilliseconds);
+      await HomeWidget.saveWidgetData<String>('music_lyric', lyric);
+
+      // 封面存 Base64 而不是 Uint8List：SharedPreferences 只吃基础类型，
+      // 直接存字节数组读出来会变成 List<int>，Kotlin 那边还得再转一次。
+      if (artwork != null && artwork.isNotEmpty) {
+        await HomeWidget.saveWidgetData<String>(
+            'music_art_png', base64Encode(artwork));
+      } else {
+        await HomeWidget.saveWidgetData<String>('music_art_png', '');
+      }
+
       await HomeWidget.updateWidget(
         qualifiedAndroidName: 'com.lx.app.LxMusicWidgetProvider',
       );
@@ -77,6 +91,10 @@ class MusicWidgetService {
       await HomeWidget.saveWidgetData<String>('music_title', '');
       await HomeWidget.saveWidgetData<String>('music_artist', '');
       await HomeWidget.saveWidgetData<bool>('music_is_playing', false);
+      // 歌词和封面也要清 —— 不清的话「停止播放」后小组件上还挂着上一首的
+      // 歌词行和封面图，看起来像还在放。
+      await HomeWidget.saveWidgetData<String>('music_lyric', '');
+      await HomeWidget.saveWidgetData<String>('music_art_png', '');
       await HomeWidget.updateWidget(
         qualifiedAndroidName: 'com.lx.app.LxMusicWidgetProvider',
       );

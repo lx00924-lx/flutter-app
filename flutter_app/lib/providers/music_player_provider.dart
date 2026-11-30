@@ -703,6 +703,10 @@ class MusicPlayerProvider extends ChangeNotifier {
       isPlaying: _playing,
       position: _position,
       duration: _duration,
+      // 用户 2026-11-30：小组件要「控件播放 + 上一首下一首 + 歌词 + 专辑背景图」。
+      // 控件那三颗在 Kotlin 侧（走广播），这里只喂数据。
+      artwork: _artworkBytes,
+      lyric: _settings.settings.musicNotificationLyric ? _currentLyricLine : '',
     ));
     if (state.processingState == ProcessingState.completed) {
       unawaited(_onCompleted());
@@ -729,6 +733,8 @@ class MusicPlayerProvider extends ChangeNotifier {
       isPlaying: _playing,
       position: value,
       duration: _duration,
+      artwork: _artworkBytes,
+      lyric: _settings.settings.musicNotificationLyric ? _currentLyricLine : '',
     ));
   }
 

@@ -1,56 +1,121 @@
 <?xml version="1.0" encoding="utf-8"?>
 
+<!--
+  音乐小组件。
+
+  ⚠️ 尺寸约束：AppWidget 的初始布局在部分启动器上会被裁，所以这里用
+  `layout_weight` 让中间文字区自适应，两侧按钮固定宽度 —— 不要给根布局
+  写死总宽度，否则加到桌面后会显示不全。
+-->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/music_widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:layout_margin="6dp"
-    android:orientation="horizontal"
+    android:orientation="vertical"
     android:gravity="center_vertical"
     android:background="@drawable/music_widget_background"
-    android:padding="12dp">
+    android:padding="10dp">
 
-    <ImageView
-        android:id="@+id/music_widget_icon"
-        android:layout_width="38dp"
-        android:layout_height="38dp"
-        android:src="@drawable/ic_stat_music"
-        android:contentDescription="音乐" />
-
+    <!-- 第一行：封面 + 标题/歌手 -->
     <LinearLayout
-        android:layout_width="0dp"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_weight="1"
-        android:layout_marginStart="10dp"
-        android:orientation="vertical">
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
 
-        <TextView
-            android:id="@+id/music_widget_title"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:maxLines="1"
-            android:ellipsize="end"
-            android:textColor="#F8FAFC"
-            android:textSize="14sp"
-            android:textStyle="bold" />
+        <!-- 专辑封面。没有封面时由 Provider 换回默认音乐图标。 -->
+        <ImageView
+            android:id="@+id/music_widget_art"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:scaleType="centerCrop"
+            android:src="@drawable/ic_stat_music"
+            android:contentDescription="专辑封面" />
 
-        <TextView
-            android:id="@+id/music_widget_artist"
-            android:layout_width="match_parent"
+        <LinearLayout
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:maxLines="1"
-            android:ellipsize="end"
-            android:textColor="#CBD5E1"
-            android:textSize="11sp" />
+            android:layout_weight="1"
+            android:layout_marginStart="10dp"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/music_widget_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:maxLines="1"
+                android:ellipsize="end"
+                android:textColor="#F8FAFC"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/music_widget_artist"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:maxLines="1"
+                android:ellipsize="end"
+                android:textColor="#CBD5E1"
+                android:textSize="11sp" />
+
+            <!-- 歌词行：默认隐藏（没有歌词或没开开关时），有内容才可见。 -->
+            <TextView
+                android:id="@+id/music_widget_lyric"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:maxLines="1"
+                android:ellipsize="end"
+                android:textColor="#7DD3FC"
+                android:textSize="11sp"
+                android:visibility="gone" />
+        </LinearLayout>
     </LinearLayout>
 
-    <ImageButton
-        android:id="@+id/music_widget_play"
-        android:layout_width="42dp"
-        android:layout_height="42dp"
-        android:background="@android:color/transparent"
-        android:padding="8dp"
-        android:src="@drawable/ic_music_play"
-        android:contentDescription="打开音乐播放器" />
+    <!--
+      第二行：三颗控件。
+      ⚠️ 用户 2026-11-30 报「桌面小组件没有控件播放，点击只能进app，
+      播放暂停是假的，没有上一首下一首」。这三颗**真的会控制播放**
+      （见 LxMusicWidgetProvider 里 controlIntent 的注释 —— 走的是和通知栏
+      按钮完全相同的广播路径）。
+    -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal"
+        android:gravity="center">
+
+        <ImageButton
+            android:id="@+id/music_widget_prev"
+            android:layout_width="0dp"
+            android:layout_height="38dp"
+            android:layout_weight="1"
+            android:background="@android:color/transparent"
+            android:padding="6dp"
+            android:src="@drawable/ic_music_prev"
+            android:contentDescription="上一首" />
+
+        <ImageButton
+            android:id="@+id/music_widget_play"
+            android:layout_width="0dp"
+            android:layout_height="42dp"
+            android:layout_weight="1"
+            android:background="@android:color/transparent"
+            android:padding="6dp"
+            android:src="@drawable/ic_music_play"
+            android:contentDescription="播放/暂停" />
+
+        <ImageButton
+            android:id="@+id/music_widget_next"
+            android:layout_width="0dp"
+            android:layout_height="38dp"
+            android:layout_weight="1"
+            android:background="@android:color/transparent"
+            android:padding="6dp"
+            android:src="@drawable/ic_music_next"
+            android:contentDescription="下一首" />
+    </LinearLayout>
 </LinearLayout>
