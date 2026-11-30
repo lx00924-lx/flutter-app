@@ -718,25 +718,34 @@ class MusicPlayerProvider extends ChangeNotifier {
   // --------------------------------------------------------- 通知栏 / 设置
 
   void _handleNotificationCommand(String command, Object? arg) {
+    // 值域见 `music_notification_service.dart` 的 [kMusicCommands]。
+    // 用常量而不是字面量：两边漂了会被 `test/music_command_test.dart` 抓到。
     switch (command) {
-      case 'toggle':
+      case kCmdToggle:
         unawaited(togglePlayPause());
-      case 'play':
+      case kCmdPlay:
         unawaited(play());
-      case 'pause':
+      case kCmdPause:
         unawaited(pause());
-      case 'next':
+      case kCmdNext:
         unawaited(next());
-      case 'previous':
+      case kCmdPrevious:
         unawaited(previous());
-      case 'stop':
+      case kCmdStop:
         unawaited(stopPlayback());
-      case 'seek':
+      case kCmdSeek:
         if (arg is num) {
           unawaited(seek(Duration(milliseconds: arg.toInt())));
         }
       default:
-        debugPrint('[Music] 未知通知命令: $command');
+        // ⚠️ 这里原本只是一行 debugPrint。真出现「按了没反应」时，
+        // 一行 debugPrint 淹没在日志里基本等于没有 —— 加个显眼前缀，
+        // 而且 `main()` 已把 debugPrint 桥接进 AppLogger，所以日志页里也看得到。
+        //
+        // （不 import AppLogger：它定义在 log_console_screen.dart 里，
+        //   让 provider 反向依赖一个 screen 会造成语义倒挂。桥接已经在 main 做了。）
+        debugPrint('[Music][WARN] 未知的通知命令 "$command"'
+            '（原生加了命令但 Dart 没接？请看 kMusicCommands）');
     }
   }
 

@@ -4,6 +4,45 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
+/// 各命令的具名常量。**改这里就不用改 switch**（switch 直接引用这些名字）。
+///
+/// 名字和 Kotlin 侧的 `CMD_*` 一一对应，`test/music_command_test.dart`
+/// 会去读 Kotlin 源码交叉核对 —— 少一个、多一个都会失败。
+const String kCmdToggle = 'toggle';
+const String kCmdPlay = 'play';
+const String kCmdPause = 'pause';
+const String kCmdNext = 'next';
+const String kCmdPrevious = 'previous';
+const String kCmdStop = 'stop';
+const String kCmdSeek = 'seek';
+
+/// 通知栏回传的命令字面量 —— **Dart 侧的唯一来源**。
+///
+/// ## 为什么要把它们从散落的字符串收成常量
+///
+/// 这些值原本只以字面量出现两处：Kotlin 的 `MusicNotificationBridge.CMD_*`，
+/// 和 `MusicPlayerProvider._handleNotificationCommand` 里的一串 `case '...'`。
+/// 两边**没有任何东西把它们绑在一起** —— 以后有人在 Kotlin 加一个
+/// `CMD_SHUFFLE = "shuffle"`、忘了在 Dart 加分支，症状是「按了没反应」，
+/// 而 `default` 只打一行 debugPrint，几乎查不出来。
+///
+/// ## 为什么是 `const` 列表 + 集合，而不是 enum
+///
+/// 跨 MethodChannel 传过来的是**字符串**，enum 要先 `.name` 再转回来，
+/// 多一层转换就多一个可能漂移的地方。直接拿 String 更贴近真相。
+const List<String> kMusicCommands = <String>[
+  kCmdToggle,
+  kCmdPlay,
+  kCmdPause,
+  kCmdNext,
+  kCmdPrevious,
+  kCmdStop,
+  kCmdSeek,
+];
+
+/// 上面那组的查表版（判断"这个命令认不认识"用）。
+final Set<String> kMusicCommandSet = Set<String>.unmodifiable(kMusicCommands);
+
 /// 通知栏音乐控件（Android）。
 ///
 /// 分工很明确：
@@ -26,8 +65,7 @@ class MusicNotificationService {
 
   /// 通知栏/线控/锁屏按钮回来的命令。
   ///
-  /// 值域见原生 `MusicNotificationBridge` 的 `CMD_*`：
-  /// `toggle` / `play` / `pause` / `next` / `previous` / `stop` / `seek`。
+  /// 值域见原生 `MusicNotificationBridge` 的 `CMD_*`，即下面 [kMusicCommands]。
   void Function(String command, Object? arg)? onCommand;
 
   bool _wired = false;
