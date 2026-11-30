@@ -4,7 +4,13 @@
     android:viewportWidth="24"
     android:viewportHeight="24"
     android:tint="#FFFFFFFF">
+    <!--
+      「下一首」= 尖朝右的三角形 + 右边竖条（▶|）。
+
+      ⚠️ 和 ic_music_prev 成对，别只改一个 —— 2026-11-30 用户报「图标反了」，
+      根因就是这两个文件的内容整个互换了。
+    -->
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M6,6h2v12H6zM9.5,12l8.5,6V6z" />
+        android:pathData="M6,18l8.5,-6L6,6zM16,6h2v12h-2z" />
 </vector>

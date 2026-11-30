@@ -41,6 +41,13 @@ class MusicPlayerProvider extends ChangeNotifier {
   final MusicCacheService _cache = MusicCacheService.instance;
   final AudioPlayer _player = AudioPlayer();
 
+  /// 「音频输出断开」事件的订阅（耳机拔了 / 蓝牙断了）。
+  ///
+  /// 必须存下来在 [dispose] 里 cancel —— 不 cancel 的话订阅会活过 provider，
+  /// 热重载后会叠出第二条，一次断连触发两次 pause（虽然 pause 幂等，
+  /// 但订阅泄漏本身是隐患）。
+  StreamSubscription<void>? _noisySub;
+
   List<MusicTrack> _tracks = [];
   int _currentIndex = -1;
   bool _playing = false;
@@ -110,6 +117,23 @@ class MusicPlayerProvider extends ChangeNotifier {
     try {
       final session = await AudioSession.instance;
       await session.configure(const AudioSessionConfiguration.music());
+
+      // 耳机/蓝牙断开就暂停 —— 用户 2026-11-30 报「蓝牙断开不会自动暂停」。
+      //
+      // ⚠️ 只 `configure()` **不够**。configure 只是声明"这个会话是放音乐的"，
+      // 系统不会因此替我们暂停。Android 发的是 `ACTION_AUDIO_BECOMING_NOISY`
+      // 广播（拔耳机、蓝牙断连、切到外放都算），必须**自己订阅**
+      // `becomingNoisyEventStream` 并主动 pause。
+      //
+      // 不加的后果很具体：蓝牙耳机一断开，声音立刻从手机外放喷出来 ——
+      // 在办公室/地铁上这是很难堪的事，而且用户以为"断了就会停"。
+      _noisySub = session.becomingNoisyEventStream.listen(
+        (_) {
+          debugPrint('[Music] 音频输出断开（耳机/蓝牙），自动暂停');
+          if (_playing) unawaited(pause());
+        },
+        onError: (Object e) => debugPrint('[Music] becomingNoisy 订阅出错: $e'),
+      );
     } catch (e) {
       debugPrint('[Music] 音频会话配置失败: $e');
     }
@@ -820,6 +844,8 @@ class MusicPlayerProvider extends ChangeNotifier {
     // 不收的话：热重载 / 退出登录换账号之后，桌面上会永久挂着一行停住不动的歌词，
     // 而且新 provider 的 `_lastText` 是空串，得等下一句歌词才会重新接管它。
     unawaited(DesktopLyricsService.instance.hide());
+    unawaited(_noisySub?.cancel());
+    _noisySub = null;
     unawaited(_player.dispose());
     super.dispose();
   }
