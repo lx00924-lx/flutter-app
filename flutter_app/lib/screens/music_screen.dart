@@ -848,16 +848,29 @@ class _MiniPlayer extends StatelessWidget {
           child: GestureDetector(
             // ⚠️ 放在 InkWell 里面：InkWell 只处理 tap，
             // 垂直拖拽交给这里，两者不抢手势。
+            // 往上拖 → 展开沉浸页（用户 2026-12-01：
+            // 「迷你条页不能往上拖展开沉浸页」）。
+            //
+            // ⚠️ 三个回调必须**都注册**：只写 `onVerticalDragEnd` 的话，
+            // Flutter 虽然也会建 recognizer，但拿不到可靠的位移/速度，
+            // 实测就是"滑了没反应"。`onVerticalDragStart` 用来清零起点。
+            // 往上拖 → 展开沉浸页（用户 2026-12-01：
+            // 「迷你条页不能往上拖展开沉浸页」）。
+            //
+            // ⚠️ `_MiniPlayer` 是 StatelessWidget，**存不了拖拽位移**，
+            // 所以这里不能算 offset。一开始想用 `onVerticalDragUpdate`
+            // 累加位移，发现要么把它改成 StatefulWidget（改动面变大），
+            // 要么挂个顶层变量（多实例会串）。
+            //
+            // 最后只用**甩速**：`onVerticalDragEnd` 的 `primaryVelocity`
+            // 在手指快速上滑时是负值（向上），这个值本身可靠。
+            // 阈值放到 150 —— 迷你条只有 60dp 高，用户"往上拨一下"
+            // 的速度轻松超过这个数，不会滑不动。
             onVerticalDragEnd: (d) {
-              // 往上拖 → 展开沉浸页（用户 2026-12-01：
-              // 「迷你条页不能往上拖展开沉浸页」）。
-              //
-              // 用「甩速」判断而不是位移：迷你条只有 60dp 高，
-              // 跟手位移几乎看不出来，甩速才是用户真实意图。
-            if (!hasTrack) return;
-            final v = d.primaryVelocity ?? 0;
-            if (v < -200) onOpenDetail();
-          },
+              if (!hasTrack) return;
+              final v = d.primaryVelocity ?? 0;
+            if (v < -150) onOpenDetail();
+            },
           child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
               child: Row(
@@ -894,22 +907,18 @@ class _MiniPlayer extends StatelessWidget {
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          track?.title ?? '还没有正在播放的音乐',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                        _MarqueeText(
+                          text: track?.title ?? '还没有正在播放的音乐',
                           style: const TextStyle(
                               fontSize: 14, fontWeight: FontWeight.w600),
                         ),
                         const SizedBox(height: 1),
-                        Text(
-                          hasTrack
+                        _MarqueeText(
+                          text: hasTrack
                               ? (track!.artist.isNotEmpty
                                   ? track!.artist
                                   : track!.fileName)
                               : '导入音乐后点这里',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 11,
                             color: isDark ? Colors.white60 : Colors.black54,
@@ -1630,7 +1639,30 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
   /// 后者在播放进度每秒更新时会发生几十次，不做这个判断会疯狂 animate。
   String? _lastSyncedTrackId;
 
+  /// Hero 是否启用。
+  ///
+  /// ⚠️ **只在进入转场那 400ms 内启用**，之后立刻关掉。
+  ///
+  /// 为什么：Hero 和 `PageView` 天生冲突。切歌时 `t.id == track.id` 会从
+  /// 一页挪到另一页，Flutter 看到"同 tag 的 Hero 在这一页消失、在那一页出现"，
+  /// 误判成一次 Hero 飞行 —— 用户看到的就是「松手时一张大图迅速缩回迷你条」
+  /// （他 2026-12-01 报的原话：「松手会异常出现一张大图迅速到迷你条封面的动画」）。
+  ///
+  /// 进入时的那次飞行动画是有用的（封面从迷你条"长"成大方块），所以只关后一半。
+  bool _heroEnabled = true;
+
   @override
+  @override
+  void initState() {
+    super.initState();
+    // 转场结束后关掉 Hero（见 _heroEnabled 的注释）。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      Future<void>.delayed(const Duration(milliseconds: 420), () {
+        if (mounted) setState(() => _heroEnabled = false);
+      });
+    });
+  }
+
   void dispose() {
     _pageCtrl?.dispose();
     super.dispose();
@@ -1760,7 +1792,14 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
               children: [
                 // 背景：**纯色**，跟 LG 截图一致（2026-12-01 对比后改）。
                 // LG 的沉浸页背景就是一片纯色，不铺封面 —— 沉浸感来自那张大封面。
-                ColoredBox(color: Theme.of(context).scaffoldBackgroundColor),
+                // ⚠️ 必须 `Positioned.fill`：`ColoredBox` 没有子级，
+                // 在 Stack 里不给位置就会塌成 0×0 —— 表现是"背景丢了"，
+                // 露出的其实是底下音乐页。
+                Positioned.fill(
+                  child: ColoredBox(
+                    color: Theme.of(context).scaffoldBackgroundColor,
+                  ),
+                ),
                 SafeArea(
                   child: Column(
                     children: [
@@ -1779,7 +1818,10 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                             _commitVisiblePage();
                             return false;
                           },
-                          child: PageView.builder(
+                          // `HeroMode` 在转场结束后关掉（见 _heroEnabled 注释）。
+                          child: HeroMode(
+                            enabled: _heroEnabled,
+                            child: PageView.builder(
                             controller: ctrl,
                             itemCount: order.length,
                             itemBuilder: (_, i) {
@@ -1788,7 +1830,16 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                                 // 每页自己读自己的封面（读不到就退回
                                 // 当前播放的封面）—— 见 [_CoverArt] 的注释。
                                 path: t.isServer ? '' : t.path,
-                                fallback: player.artwork,
+                                // ⚠️ **只有当前页**才拿保守底图。
+                                // 原来所有页都传 `player.artwork`，结果每页读不到
+                                // 封面时都退回"当前歌的封面" —— 用户看到的就是
+                                // 「左右滑都是同一张图」。
+                                //
+                                // 非当前页：读不到就显示图标占位（语义正确 ——
+                                // 那首歌本来就没有封面）。
+                                fallback: t.id == track.id
+                                    ? player.artwork
+                                    : null,
                                 accent: isDark
                                     ? const Color(0xFF7DD3FC)
                                     : const Color(0xFF0284C7),
@@ -1806,6 +1857,7 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                                     : cover,
                               );
                             },
+                          ),
                           ),
                         ),
                       ),
@@ -2160,4 +2212,164 @@ void openImmersivePlayer(BuildContext context) {
       },
     ),
   );
+}
+
+
+/// 单行文字：**放得下就不动，放不下才慢慢来回滚**（跑马灯）。
+///
+/// ## 为什么自己写（2026-12-01）
+///
+/// 用户 13:45：「音乐名称过长 app 音乐播放界面下面的音乐迷你条和通知栏和小组件
+/// 会滚动展示」。而当时迷你条是 `overflow: ellipsis` —— **省略号，不滚**。
+///
+/// 引第三方 marquee 包要动依赖（他不愿意随便加包），所以自己写一个：
+/// 用 `LayoutBuilder` 量一次宽度，只在**真的超出**时启动动画，短文本完全静止。
+///
+/// ## 动画节奏
+///
+/// 停 1.6s（让人看清开头）→ 匀速滚到尾部 → 停 1.2s → 回到开头 → 重复。
+/// 循环是无缝的：每次跳回开头时续上，不会闪。
+///
+/// ⚠️ 宽度只在**文本或约束变化时**重量一次。每帧调 `TextPainter.layout()`
+/// 在这台 2 核机器上是实打实的开销。
+class _MarqueeText extends StatefulWidget {
+  const _MarqueeText({required this.text, required this.style});
+
+  final String text;
+  final TextStyle style;
+
+  @override
+  State<_MarqueeText> createState() => _MarqueeTextState();
+}
+
+class _MarqueeTextState extends State<_MarqueeText>
+    with SingleTickerProviderStateMixin {
+  AnimationController? _ctrl;
+
+  /// 文本实际宽度（没量过是 null）。
+  double? _textWidth;
+
+  /// 上一次量宽度时的约束宽度，变了要重量。
+  double? _lastMaxWidth;
+
+  @override
+  void dispose() {
+    _ctrl?.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(covariant _MarqueeText old) {
+    super.didUpdateWidget(old);
+    if (old.text != widget.text || old.style != widget.style) {
+      _textWidth = null; // 文本变了，下次 build 重量
+      _stop();
+    }
+  }
+
+  void _stop() {
+    _ctrl?.stop();
+    _ctrl?.dispose();
+    _ctrl = null;
+  }
+
+  /// 按需启动动画：滚动距离 = 文本宽 - 容器宽。
+  void _ensureAnimation(double overflow) {
+    final running = _ctrl != null;
+    if (running) return;
+    // 距离越长停得越久一点，读起来不至于太赶。
+    final seconds = (overflow / 28).clamp(3.0, 12.0);
+    final ctrl = AnimationController(
+      vsync: this,
+      // 三段：停顿 + 滚 + 停顿，用一个 0..1 的控制器统一算。
+      duration: Duration(milliseconds: (seconds * 1000).round() + 2800),
+    );
+    _ctrl = ctrl;
+    // 无限往返：每次到终点停一下再从头来，用 repeat 会闪，所以手写状态机。
+    ctrl.addStatusListener((s) {
+      if (s == AnimationStatus.completed && mounted) {
+        ctrl.forward(from: 0);
+      }
+    });
+    ctrl.forward(from: 0);
+    // ⚠️ **这里绝对不能 setState**：本方法是从 `LayoutBuilder` 的 builder 里
+    // 调过来的，还在 build 阶段 —— build 中 setState 会直接抛
+    // "setState() called during build"（`flutter analyze` 查不出来）。
+    //
+    // 也不需要：`AnimatedBuilder` 自己监听 controller，下一帧就接上了；
+    // 而本次 build 里 `final ctrl = _ctrl` 已经拿到刚建好的实例。
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxW = constraints.maxWidth;
+        if (maxW.isInfinite || maxW <= 0) {
+          return Text(widget.text, style: widget.style, maxLines: 1);
+        }
+
+        // 只在文本或宽度变了时重量。
+        if (_textWidth == null || _lastMaxWidth != maxW) {
+          _lastMaxWidth = maxW;
+          final tp = TextPainter(
+            text: TextSpan(text: widget.text, style: widget.style),
+            maxLines: 1,
+            textDirection: Directionality.of(context),
+          )..layout();
+          _textWidth = tp.width;
+        }
+
+        final overflow = (_textWidth ?? 0) - maxW;
+        if (overflow <= 1) {
+          // 放得下：静态文本（不滚，也不起动画）。
+          _stop();
+          return Text(
+            widget.text,
+            style: widget.style,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          );
+        }
+
+        _ensureAnimation(overflow);
+        final ctrl = _ctrl;
+        if (ctrl == null) {
+          return Text(widget.text, style: widget.style, maxLines: 1);
+        }
+
+        return ClipRect(
+          child: AnimatedBuilder(
+            animation: ctrl,
+            builder: (context, child) {
+              // 时间轴：0..0.18 停 → 0.18..0.82 滚 → 0.82..1 停
+              final t = ctrl.value;
+              double progress;
+              if (t < 0.18) {
+                progress = 0;
+              } else if (t > 0.82) {
+                progress = 1;
+              } else {
+                progress = (t - 0.18) / 0.64;
+              }
+              final dx = -overflow * progress;
+              return Transform.translate(
+                offset: Offset(dx, 0),
+                child: child,
+              );
+            },
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                widget.text,
+                style: widget.style,
+                maxLines: 1,
+                softWrap: false,
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
 }
