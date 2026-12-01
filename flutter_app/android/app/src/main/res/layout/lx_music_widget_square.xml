@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<!--
+  方形尺寸（2x2，约 110x146dp）。
+
+  用户 2026-12-01：「桌面小组件添加更多预设大小」。
+
+  ⚠️ 它是**竖着排**的：上面大封面，下面标题 + 播放/下一首。
+  2x2 的高度够放 72dp 封面，但宽度只有 ~110dp，所以按钮只留两颗
+  （播放/暂停 + 下一首），上一首留给 4x1 以上。
+
+  ⚠️ 配色同 lx_music_widget.xml：背景灰白半透明，文字/图标必须深色。
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/music_widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:layout_margin="4dp"
+    android:orientation="vertical"
+    android:background="@drawable/music_widget_background"
+    android:padding="8dp">
+
+    <ImageView
+        android:id="@+id/music_widget_art"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:scaleType="centerCrop"
+        android:src="@drawable/ic_stat_music"
+        android:contentDescription="专辑封面" />
+
+    <TextView
+        android:id="@+id/music_widget_title"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:maxLines="1"
+        android:ellipsize="end"
+        android:textColor="#0F172A"
+        android:textSize="12sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/music_widget_artist"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="1dp"
+        android:maxLines="1"
+        android:ellipsize="end"
+        android:textColor="#475569"
+        android:textSize="10sp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:orientation="horizontal"
+        android:gravity="center">
+
+        <ImageButton
+            android:id="@+id/music_widget_play"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
+            android:background="@android:color/transparent"
+            android:padding="4dp"
+            android:src="@drawable/ic_music_play"
+            android:tint="#0F172A"
+            android:contentDescription="播放/暂停" />
+
+        <ImageButton
+            android:id="@+id/music_widget_next"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
+            android:background="@android:color/transparent"
+            android:padding="5dp"
+            android:src="@drawable/ic_music_next"
+            android:tint="#0F172A"
+            android:contentDescription="下一首" />
+    </LinearLayout>
+</LinearLayout>

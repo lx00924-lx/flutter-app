@@ -125,17 +125,63 @@
             </intent-filter>
         </receiver>
 
+        <!--
+          音乐小组件的四种预设尺寸（2026-12-01 加）。
+
+          ⚠️ 每种尺寸必须是独立 receiver：`appwidget-provider` 是静态声明的，
+          一个 receiver 只能对应一个类 + 一个 info xml，没法用一个类注册四次。
+          Android 的组件选择面板会把它们列成四个可选条目。
+        -->
         <receiver
             android:name=".LxMusicWidgetProvider"
             android:enabled="true"
             android:exported="true"
-            android:label="音乐">
+            android:label="音乐（4×1）">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/lx_music_widget_info" />
+        </receiver>
+
+        <receiver
+            android:name=".LxMusicWidgetMiniProvider"
+            android:enabled="true"
+            android:exported="true"
+            android:label="音乐（2×1 迷你）">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/lx_music_widget_info_mini" />
+        </receiver>
+
+        <receiver
+            android:name=".LxMusicWidgetSquareProvider"
+            android:enabled="true"
+            android:exported="true"
+            android:label="音乐（2×2 方形）">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/lx_music_widget_info_square" />
+        </receiver>
+
+        <receiver
+            android:name=".LxMusicWidgetLargeProvider"
+            android:enabled="true"
+            android:exported="true"
+            android:label="音乐（4×2 大号）">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/lx_music_widget_info_large" />
         </receiver>
 
         <provider
