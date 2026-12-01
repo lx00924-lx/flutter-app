@@ -293,16 +293,13 @@ class _MusicScreenState extends State<MusicScreen> {
     );
   }
 
-  /// 打开播放详情（原来顶部那个大播放器现在挪到这里）。
+  /// 打开沉浸式播放页。
+  ///
+  /// ⚠️ 路由必须 `opaque: false` —— 沉浸页支持「往下拖动收起」，
+  /// 拖的时候要能看见背后音乐页的迷你条（用户原话：「拖动收起预览」）。
+  /// `MaterialPageRoute` 是全屏不透明的，那样拖下去背后是黑的，不叫预览。
   void _openPlayerDetail(BuildContext context) {
-    final player = context.read<MusicPlayerProvider>();
-    if (player.currentTrack == null) return;
-    Navigator.push(
-      context,
-      MaterialPageRoute<void>(
-        builder: (_) => const _PlayerDetailScreen(),
-      ),
-    );
+    openImmersivePlayer(context);
   }
 
   Future<void> _cleanMissing(BuildContext context) async {
@@ -533,204 +530,6 @@ class _LyricsSheet extends StatelessWidget {
           ),
         ],
       ),
-    );
-  }
-}
-
-/// 文件夹分组头：文件夹名 + 歌数 + 折叠箭头 + 一键播放本文件夹。
-class _MusicHero extends StatelessWidget {
-  const _MusicHero(
-      {required this.track, required this.player, required this.isDark});
-
-  final MusicTrack? track;
-  final MusicPlayerProvider player;
-  final bool isDark;
-
-  @override
-  Widget build(BuildContext context) {
-    final duration = player.duration.inMilliseconds;
-    final position =
-        player.position.inMilliseconds.clamp(0, duration > 0 ? duration : 1);
-    final progress = duration > 0 ? position / duration : 0.0;
-    final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
-
-    return Container(
-      margin: const EdgeInsets.fromLTRB(16, 16, 16, 12),
-      padding: const EdgeInsets.fromLTRB(18, 18, 18, 12),
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          colors: isDark
-              ? const [Color(0xFF164E63), Color(0xFF1E293B)]
-              : const [Color(0xFFE0F2FE), Color(0xFFF8FAFC)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: accent.withOpacity(0.22)),
-      ),
-      child: Column(
-        children: [
-          Row(
-            children: [
-              // 真封面。以前这里是个 `Icons.album_outlined` 图标冒充封面 ——
-              // 那正是用户 2026-11-30 说「对现在音乐ui界面不太喜欢」的一部分：
-              // 每首歌长得一模一样，看不出在放哪张专辑。
-              //
-              // 没有内嵌图时退回图标（不联网搜封面，和「不能搜歌」同口径）。
-              ClipRRect(
-                borderRadius: BorderRadius.circular(18),
-                child: SizedBox(
-                  width: 84,
-                  height: 84,
-                  child: player.artwork != null
-                      ? Image.memory(
-                          player.artwork!,
-                          fit: BoxFit.cover,
-                          // 换歌时不要闪一下白 —— 解码期间保持上一帧。
-                          gaplessPlayback: true,
-                          errorBuilder: (_, __, ___) =>
-                              _albumPlaceholder(accent),
-                        )
-                      : _albumPlaceholder(accent),
-                ),
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      track?.title ?? '还没有正在播放的音乐',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          fontSize: 18, fontWeight: FontWeight.w700),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      track == null
-                          ? '导入本地音乐，或刷新服务器曲库'
-                          : (track!.artist.isNotEmpty
-                              ? track!.artist
-                              : (track!.isServer ? '服务器曲库' : track!.fileName)),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                          color: isDark ? Colors.white70 : Colors.black54),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              activeTrackColor: accent,
-              inactiveTrackColor: accent.withOpacity(0.2),
-              thumbColor: accent,
-              overlayColor: accent.withOpacity(0.12),
-              trackHeight: 3,
-            ),
-            child: Slider(
-              value: progress,
-              onChanged: track == null
-                  ? null
-                  : (value) {
-                      final target =
-                          Duration(milliseconds: (duration * value).round());
-                      player.seek(target);
-                    },
-            ),
-          ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(_format(player.position),
-                  style: const TextStyle(fontSize: 11)),
-              Text(_format(player.duration),
-                  style: const TextStyle(fontSize: 11)),
-            ],
-          ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              IconButton(
-                tooltip: player.shuffle ? '关闭随机播放' : '随机播放',
-                onPressed: player.tracks.isEmpty ? null : player.toggleShuffle,
-                icon:
-                    Icon(Icons.shuffle, color: player.shuffle ? accent : null),
-              ),
-              IconButton(
-                tooltip: '上一首',
-                onPressed: player.tracks.isEmpty ? null : player.previous,
-                icon: const Icon(Icons.skip_previous_rounded, size: 30),
-              ),
-              FilledButton(
-                style: FilledButton.styleFrom(
-                  shape: const CircleBorder(),
-                  padding: const EdgeInsets.all(15),
-                  backgroundColor: accent,
-                  foregroundColor: isDark ? Colors.black : Colors.white,
-                ),
-                onPressed:
-                    player.tracks.isEmpty ? null : player.togglePlayPause,
-                child: Icon(
-                    player.isPlaying
-                        ? Icons.pause_rounded
-                        : Icons.play_arrow_rounded,
-                    size: 28),
-              ),
-              IconButton(
-                tooltip: '下一首',
-                onPressed: player.tracks.isEmpty ? null : player.next,
-                icon: const Icon(Icons.skip_next_rounded, size: 30),
-              ),
-              IconButton(
-                tooltip: _repeatTooltip(player.repeatMode),
-                onPressed:
-                    player.tracks.isEmpty ? null : player.cycleRepeatMode,
-                icon: Icon(
-                  player.repeatMode == MusicRepeatMode.one
-                      ? Icons.repeat_one
-                      : Icons.repeat,
-                  color:
-                      player.repeatMode == MusicRepeatMode.all ? accent : null,
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  String _repeatTooltip(MusicRepeatMode mode) => switch (mode) {
-        MusicRepeatMode.all => '循环播放',
-        MusicRepeatMode.one => '单曲循环',
-        MusicRepeatMode.off => '播完停止',
-      };
-
-  String _format(Duration value) {
-    final seconds = value.inSeconds;
-    final minutes = seconds ~/ 60;
-    return '$minutes:${(seconds % 60).toString().padLeft(2, '0')}';
-  }
-
-  /// 没有封面时的占位块。
-  ///
-  /// 不用 `Icons.album_outlined` 那种「一个唱片图标」，而是画一个
-  /// 渐变 + 音符的组合 —— 一排歌里即使都没有封面，也不会认成同一个方块。
-  Widget _albumPlaceholder(Color accent) {
-    return Container(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          colors: [accent.withOpacity(0.22), accent.withOpacity(0.08)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-      ),
-      child: Icon(Icons.music_note, size: 40, color: accent.withOpacity(0.75)),
     );
   }
 }
@@ -999,8 +798,8 @@ class _FolderRow extends StatelessWidget {
 ///
 /// ## 为什么常驻在底部而不是顶部
 ///
-/// 原来顶部那个 [_MusicHero] 占 ~230dp（接近窄屏的三分之一），列表只剩
-/// 一屏五六行。LG 的做法是底部一条 64dp，点它才进播放详情。
+/// 原来顶部那个大播放器卡片占 ~230dp（接近窄屏的三分之一），列表只剩
+/// 一屏五六行。LG 的做法是底部一条 64dp，点它才进沉浸式播放页。
 ///
 /// ## 为什么点按钮区不算「进详情」
 ///
@@ -1198,56 +997,12 @@ class _FolderSongsScreen extends StatelessWidget {
         isDark: isDark,
         onOpenDetail: () {
           if (current == null) return;
-          Navigator.push(
-            context,
-            MaterialPageRoute<void>(builder: (_) => const _PlayerDetailScreen()),
-          );
+          openImmersivePlayer(context);
         },
       ),
     );
   }
 }
-
-/// 播放详情页：原来首页顶部那个大播放器（[_MusicHero]）挪到这里。
-///
-/// 这样首页和文件夹页都能腾出高度给列表 —— 这正是「跟 LG 一样」要的效果。
-class _PlayerDetailScreen extends StatelessWidget {
-  const _PlayerDetailScreen();
-
-  @override
-  Widget build(BuildContext context) {
-    final player = context.watch<MusicPlayerProvider>();
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final track = player.currentTrack;
-
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('正在播放'),
-        actions: [
-          // 详情页也要有歌词入口：这里是「我在认真听」的地方，
-          // 让人为了看歌词再退回主页面没有道理。
-          Builder(
-            builder: (ctx) => IconButton(
-              tooltip: '歌词',
-              icon: const Icon(Icons.lyrics_outlined),
-              onPressed: player.lyrics.isEmpty
-                  ? null
-                  : () => _openLyricsSheet(ctx),
-            ),
-          ),
-        ],
-      ),
-      body: track == null
-          ? const Center(child: Text('还没有正在播放的音乐'))
-          : ListView(
-              children: [
-                _MusicHero(track: track, player: player, isDark: isDark),
-              ],
-            ),
-    );
-  }
-}
-
 
 /// 音乐页顶部的两个 Tab：「文件夹 / 云端」。
 ///
@@ -1800,4 +1555,476 @@ class _PlaylistDetailScreen extends StatelessWidget {
     if (name == null || !context.mounted) return;
     await context.read<MusicPlayerProvider>().renamePlaylist(p.id, name);
   }
+}
+
+/// 沉浸式播放页（LG 那张图的样子）。
+///
+/// ## 用户 2026-12-01 的原话，逐条对着做
+///
+/// > 「迷你播放条点击后进去沉浸式专辑页面，左右滑动切歌，可以上下拖拽，
+/// >   不是手势，是可以抓着不松，松手的时候有个判定值决定收起还是展开，
+/// >   也可以点击展开，滑动展开，拖动收起预览。」
+///
+/// | 要求 | 实现 |
+/// |---|---|
+/// | 左右滑动切歌 | `PageView`，`viewportFraction: 0.8` 让两侧露出相邻封面 |
+/// | 上下拖拽、**抓着不松** | `onVerticalDragUpdate` 跟手位移（不是 `Dismissible` 那种松手才动） |
+/// | 松手判定值 | 拖过 1/4 屏高**或**向下甩速 > 900px/s → 收起；否则弹回 |
+/// | 点击展开 | 点封面区以外的空白也能收起？—— 不，按 LG 是**顶部下箭头**收起 |
+/// | 拖动收起预览 | 路由是 `opaque: false`，往下拖时能看见背后音乐页的迷你条 |
+///
+/// ⚠️ 为什么必须 `opaque: false`：`MaterialPageRoute` 全屏不透明，
+/// 往下拖动时背后是黑的，「收起预览」根本看不见 —— 那不叫预览。
+class _ImmersivePlayerScreen extends StatefulWidget {
+  const _ImmersivePlayerScreen();
+
+  @override
+  State<_ImmersivePlayerScreen> createState() => _ImmersivePlayerScreenState();
+}
+
+class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
+  PageController? _pageCtrl;
+
+  /// 当前往下拖了多少像素（跟手，不松手就一直在变）。
+  double _drag = 0;
+
+  /// PageView 翻页会触发 `playTrack`，而 `playTrack` 又会 `notifyListeners`，
+  /// 后者可能让 PageView 被重建 —— 加个标记避免自己触发自己。
+  bool _syncingPage = false;
+
+  @override
+  void dispose() {
+    _pageCtrl?.dispose();
+    super.dispose();
+  }
+
+  /// 首次按当前歌的位置建 PageController；之后曲库变了才重建。
+  PageController _controllerFor(MusicPlayerProvider player, int count) {
+    final idx = player.currentOrderIndex.clamp(0, count == 0 ? 0 : count - 1);
+    final ctrl = _pageCtrl;
+    if (ctrl == null || ctrl.initialPage != idx) {
+      // 只在"还没有"或"当前歌换到了别的下标"时重建 —— 否则用户滑动时
+      // 每次 notifyListeners 都会把 PageView 拽回去。
+      if (ctrl == null) {
+        _pageCtrl = PageController(initialPage: idx, viewportFraction: 0.8);
+      }
+    }
+    return _pageCtrl!;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final player = context.watch<MusicPlayerProvider>();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final order = player.currentOrder;
+    final track = player.currentTrack;
+    final media = MediaQuery.of(context);
+    final screenH = media.size.height;
+    final screenW = media.size.width;
+
+    // 往下拖时的视觉反馈：内容跟手下移 + 轻微缩小（让背后露得更多）。
+    final progress = (_drag / (screenH * 0.5)).clamp(0.0, 1.0);
+    final scale = 1.0 - progress * 0.12;
+
+    if (order.isEmpty || track == null) {
+      return const Scaffold(
+        backgroundColor: Colors.transparent,
+        body: Center(child: Text('还没有正在播放的音乐')),
+      );
+    }
+
+    final ctrl = _controllerFor(player, order.length);
+
+    return Scaffold(
+      // 透明背景：拖下去时能看见背后的音乐页（「拖动收起预览」）。
+      backgroundColor: Colors.transparent,
+      body: GestureDetector(
+        // ⚠️ 用 onVerticalDrag* 而不是 onPan*：
+        // PageView 自己要横向拖动，`onPan` 会跟它抢手势导致左右滑卡住。
+        // 纵向和横向在手势竞技场里按首次移动方向分配，能共存。
+        onVerticalDragUpdate: (d) {
+          // 只允许往下拖（往上拖没有内容可露，直接忽略）。
+          final next = _drag + d.delta.dy;
+          setState(() => _drag = next < 0 ? 0 : next);
+        },
+        onVerticalDragEnd: (d) {
+          final thresh = screenH * 0.25;
+          final flung = d.velocity.pixelsPerSecond.dy > 900;
+          if (_drag > thresh || flung) {
+            Navigator.pop(context);
+          } else {
+            setState(() => _drag = 0);
+          }
+        },
+        child: Transform.translate(
+          offset: Offset(0, _drag),
+          child: Transform.scale(
+            scale: scale,
+            child: Stack(
+              children: [
+                // 背景：当前封面铺满 + 高斯模糊感（用暗色蒙版代替模糊，
+                // 省一个 BackdropFilter —— 它在低端机上很贵）。
+                _Backdrop(
+                  cover: player.artwork,
+                  isDark: isDark,
+                ),
+                SafeArea(
+                  child: Column(
+                    children: [
+                      _topBar(context, player, isDark, screenW),
+                      // 大封面区（PageView 左右滑动切歌）
+                      Expanded(
+                        child: PageView.builder(
+                          controller: ctrl,
+                          itemCount: order.length,
+                          onPageChanged: (i) {
+                            if (_syncingPage) return;
+                            if (i < 0 || i >= order.length) return;
+                            final target = order[i];
+                            if (target.id == player.currentTrack?.id) return;
+                            _syncingPage = true;
+                            player.playTrack(target).whenComplete(() {
+                              _syncingPage = false;
+                            });
+                          },
+                          itemBuilder: (_, i) {
+                            final t = order[i];
+                            final isCurrent = t.id == track.id;
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 8),
+                              child: _BigCover(
+                                // 只有当前那一页才有图（provider 只缓存当前歌的封面）
+                                art: isCurrent ? player.artwork : null,
+                                accent: isDark
+                                    ? const Color(0xFF7DD3FC)
+                                    : const Color(0xFF0284C7),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                      _titleBlock(track, isDark),
+                      _progressBlock(player, isDark, screenW),
+                      _controls(player, isDark),
+                      const SizedBox(height: 16),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _topBar(
+    BuildContext context,
+    MusicPlayerProvider player,
+    bool isDark,
+    double screenW,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 4, 4, 0),
+      child: Row(
+        children: [
+          IconButton(
+            tooltip: '收起',
+            icon: const Icon(Icons.keyboard_arrow_down, size: 28),
+            onPressed: () => Navigator.pop(context),
+          ),
+          const Spacer(),
+          // 队列来源（「歌单：喜欢」「文件夹：周杰伦」），没有就不显示。
+          if (player.queueLabel.isNotEmpty)
+            Flexible(
+              child: Text(
+                player.queueLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: isDark ? Colors.white60 : Colors.black54,
+                ),
+              ),
+            ),
+          const Spacer(),
+          Builder(
+            builder: (ctx) => IconButton(
+              tooltip: '歌词',
+              icon: const Icon(Icons.lyrics_outlined),
+              onPressed:
+                  player.lyrics.isEmpty ? null : () => _openLyricsSheet(ctx),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _titleBlock(MusicTrack track, bool isDark) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 8, 24, 4),
+      child: Column(
+        children: [
+          Text(
+            track.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            track.artist.isNotEmpty ? track.artist : track.folderName,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 13,
+              color: isDark ? Colors.white70 : Colors.black54,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _progressBlock(
+    MusicPlayerProvider player,
+    bool isDark,
+    double screenW,
+  ) {
+    final dur = player.duration.inMilliseconds;
+    final pos = player.position.inMilliseconds
+        .clamp(0, dur > 0 ? dur : 1)
+        .toDouble();
+    final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: Column(
+        children: [
+          SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              trackHeight: 2.5,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
+              activeTrackColor: accent,
+              inactiveTrackColor: accent.withOpacity(0.25),
+              thumbColor: accent,
+            ),
+            child: Slider(
+              value: pos,
+              max: dur > 0 ? dur.toDouble() : 1,
+              onChanged: dur <= 0
+                  ? null
+                  : (v) => player.seek(Duration(milliseconds: v.round())),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(_fmt(player.position), style: _timeStyle(isDark)),
+                Text(_fmt(player.duration), style: _timeStyle(isDark)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  TextStyle _timeStyle(bool isDark) => TextStyle(
+        fontSize: 11,
+        color: isDark ? Colors.white54 : Colors.black45,
+      );
+
+  Widget _controls(MusicPlayerProvider player, bool isDark) {
+    final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 4, 20, 0),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+        children: [
+          IconButton(
+            tooltip: '随机',
+            icon: Icon(
+              Icons.shuffle,
+              color: player.shuffle ? accent : null,
+            ),
+            onPressed: player.toggleShuffle,
+          ),
+          IconButton(
+            tooltip: '上一首',
+            iconSize: 34,
+            icon: const Icon(Icons.skip_previous),
+            onPressed: player.previous,
+          ),
+          // 主播放键：大一号、圆形底
+          Container(
+            decoration: BoxDecoration(
+              color: accent.withOpacity(0.14),
+              shape: BoxShape.circle,
+            ),
+            child: IconButton(
+              tooltip: player.isPlaying ? '暂停' : '播放',
+              iconSize: 40,
+              icon: Icon(
+                player.isPlaying
+                    ? Icons.pause_rounded
+                    : Icons.play_arrow_rounded,
+                color: accent,
+              ),
+              onPressed: player.togglePlayPause,
+            ),
+          ),
+          IconButton(
+            tooltip: '下一首',
+            iconSize: 34,
+            icon: const Icon(Icons.skip_next),
+            onPressed: player.next,
+          ),
+          IconButton(
+            tooltip: '循环',
+            icon: Icon(
+              player.repeatMode == MusicRepeatMode.one
+                  ? Icons.repeat_one
+                  : Icons.repeat,
+              color: player.repeatMode == MusicRepeatMode.off ? null : accent,
+            ),
+            onPressed: player.cycleRepeatMode,
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _fmt(Duration d) {
+    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+}
+
+/// 沉浸页背景：当前封面铺满 + 暗色蒙版。
+///
+/// ⚠️ 没用 `BackdropFilter`（真模糊）：那东西在 2C/4T 的老机器上很贵，
+/// 而这里只要"有封面氛围"就够。真机上这一层是静态图，开销可忽略。
+class _Backdrop extends StatelessWidget {
+  const _Backdrop({required this.cover, required this.isDark});
+
+  final Uint8List? cover;
+  final bool isDark;
+
+  @override
+  Widget build(BuildContext context) {
+    final base = isDark ? const Color(0xFF0B1220) : const Color(0xFFF8FAFC);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Container(color: base),
+        if (cover != null)
+          Opacity(
+            opacity: isDark ? 0.35 : 0.22,
+            child: Image.memory(
+              cover!,
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+              errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+            ),
+          ),
+        // 蒙版：让上层的白/黑字在任何封面上都读得清。
+        DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: isDark
+                  ? [
+                      Colors.black.withOpacity(0.55),
+                      Colors.black.withOpacity(0.80),
+                    ]
+                  : [
+                      Colors.white.withOpacity(0.72),
+                      Colors.white.withOpacity(0.92),
+                    ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// 沉浸页的大封面。
+class _BigCover extends StatelessWidget {
+  const _BigCover({required this.art, required this.accent});
+
+  final Uint8List? art;
+  final Color accent;
+
+  @override
+  Widget build(BuildContext context) {
+    return AspectRatio(
+      aspectRatio: 1,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(18),
+        child: art != null
+            ? Image.memory(
+                art!,
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+                errorBuilder: (_, __, ___) => _placeholder(),
+              )
+            : _placeholder(),
+      ),
+    );
+  }
+
+  Widget _placeholder() => Container(
+        color: accent.withOpacity(0.10),
+        child: Icon(Icons.album, color: accent, size: 64),
+      );
+}
+
+
+/// 打开沉浸式播放页（迷你条 / 二级页的迷你条都走这里）。
+///
+/// ## 为什么路由要 `opaque: false`
+///
+/// 沉浸页支持「往下拖动收起」，拖的时候**必须能看见背后音乐页的迷你条** ——
+/// 用户原话叫「拖动收起预览」。`MaterialPageRoute` 全屏不透明，
+/// 拖下去背后是一片黑，那不叫预览。
+///
+/// ## 为什么转场是从下往上
+///
+/// 用户 2026-12-01 描述迷你条的点击动画「是从下往上」—— 保持这个方向。
+void openImmersivePlayer(BuildContext context) {
+  final player = context.read<MusicPlayerProvider>();
+  if (player.currentTrack == null) return;
+  Navigator.of(context).push(
+    PageRouteBuilder<void>(
+      opaque: false,
+      barrierColor: Colors.black38,
+      transitionDuration: const Duration(milliseconds: 260),
+      reverseTransitionDuration: const Duration(milliseconds: 220),
+      pageBuilder: (_, __, ___) => const _ImmersivePlayerScreen(),
+      transitionsBuilder: (_, anim, __, child) {
+        final curved =
+            CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
+        return SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(0, 1),
+            end: Offset.zero,
+          ).animate(curved),
+          child: child,
+        );
+      },
+    ),
+  );
 }

@@ -503,6 +503,20 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 当前**实际生效**的播放顺序。
   List<MusicTrack> get _effectiveOrder => _queue.isEmpty ? _tracks : _queue;
 
+  /// 当前播放顺序的**公开**版本（沉浸页的 PageView 要用它建页）。
+  ///
+  /// 和 [playQueue] 的区别：`playQueue` 是"用户显式设过的队列"，
+  /// 空就真的是空；这个是**兜底后的**顺序（空队列时等于整个曲库），
+  /// 正是 `next`/`previous` 实际走的那一条。沉浸页左右滑就该按这条排。
+  List<MusicTrack> get currentOrder => List.unmodifiable(_effectiveOrder);
+
+  /// 当前歌在 [currentOrder] 里的下标（找不到返回 -1）。
+  int get currentOrderIndex {
+    final id = currentTrack?.id;
+    if (id == null) return -1;
+    return _effectiveOrder.indexWhere((t) => t.id == id);
+  }
+
   /// 设一条显式播放顺序。
   ///
   /// 调用点：点文件夹里的歌 / 点云端列表 / 点歌单 / 沉浸页滑动切歌的前置。
