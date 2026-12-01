@@ -452,9 +452,92 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   // ---------------------------------------------------------------- 播放控制
 
-  Future<void> playTrack(MusicTrack track) async {
+  /// 显式播放队列 —— **决定 `next` / `previous` 按什么顺序走**。
+  ///
+  /// ## 为什么要有这个东西（2026-12-01）
+  ///
+  /// 原来 `next()` 恒按**整个曲库** `_tracks` 的顺序走。于是：
+  /// - 在「周杰伦」文件夹里点第 3 首，下一首会跳到整个曲库的下一首（可能是
+  ///   陈奕迅的）—— 用户要的是「这个文件夹里的下一首」；
+  /// - 用户新提的「点歌单就播歌单」「左右滑动切歌」也都需要"当前播放序列"。
+  ///
+  /// ## 空 = 没队列 = 旧行为（这点很重要）
+  ///
+  /// `_queue` 为空时 [_effectiveOrder] 就是 `_tracks`，`next()` 算出来的下标
+  /// 和改造前**逐个相等**。所以：
+  /// - 没显式设队列的调用方，行为一个字节都没变；
+  /// - 切歌 bug 刚修完还没捂热，这个改造不会碰它。
+  List<MusicTrack> _queue = const [];
+
+  /// 队列来自哪（「文件夹：周杰伦」/「歌单：喜欢」）。只用于 UI 显示和排查。
+  String _queueLabel = '';
+
+  /// 当前播放队列（空列表 = 按整个曲库走）。
+  List<MusicTrack> get playQueue => _queue;
+
+  /// 队列来源描述，空串表示没有显式队列。
+  String get queueLabel => _queueLabel;
+
+  /// 当前**实际生效**的播放顺序。
+  List<MusicTrack> get _effectiveOrder => _queue.isEmpty ? _tracks : _queue;
+
+  /// 设一条显式播放顺序。
+  ///
+  /// 调用点：点文件夹里的歌 / 点云端列表 / 点歌单 / 沉浸页滑动切歌的前置。
+  void setQueue(List<MusicTrack> queue, {String label = ''}) {
+    _queue = List<MusicTrack>.unmodifiable(queue);
+    _queueLabel = label;
+    notifyListeners();
+  }
+
+  /// 清掉显式队列，回到「按整个曲库」。
+  void clearQueue() {
+    if (_queue.isEmpty) return;
+    _queue = const [];
+    _queueLabel = '';
+    notifyListeners();
+  }
+
+  /// 在 [order] 里从 [fromPos] 往前走 [step] 步，找**在 [live] 里真实存在**的那首。
+  ///
+  /// ⚠️ 必须跳过不存在的：歌单/文件夹里引用的歌可能已经被删了。
+  /// 直接取 `order[pos]` 会拿到死链，然后 `_tracks.indexWhere` 返回 -1，
+  /// 表现成「点了下一首没反应」。
+  ///
+  /// 抽成静态是为了能直接测（`_stepInOrder` 只是它拿当前曲库当 [live] 的壳）——
+  /// 这段逻辑全是边界情况（回绕、负数取模、死链、空列表），不测很容易写错。
+  @visibleForTesting
+  static MusicTrack? stepInOrder(
+    List<MusicTrack> order,
+    int fromPos,
+    int step,
+    List<MusicTrack> live,
+  ) {
+    final n = order.length;
+    if (n == 0) return null;
+    for (var i = 1; i <= n; i++) {
+      // 负数取模在 Dart 里是负数，先加 n 再取模。
+      final pos = ((fromPos + step * i) % n + n) % n;
+      final cand = order[pos];
+      if (live.any((t) => t.id == cand.id)) return cand;
+    }
+    return null;
+  }
+
+  MusicTrack? _stepInOrder(List<MusicTrack> order, int fromPos, int step) =>
+      stepInOrder(order, fromPos, step, _tracks);
+
+  /// 从这里点一首歌开始播，同时（可选）设一条播放顺序。
+  ///
+  /// [queue] 传了就先设队列 —— 「点了这个文件夹的歌，下一首接这个文件夹的」。
+  Future<void> playTrack(MusicTrack track, {List<MusicTrack>? queue}) async {
+    if (queue != null) setQueue(queue);
     final index = _tracks.indexWhere((item) => item.id == track.id);
-    if (index < 0) return;
+    if (index < 0) {
+      // 队列里有、曲库里没有（歌被删了）—— 别静默。
+      debugPrint('[Music] playTrack: 这首不在曲库里了 id=${track.id}');
+      return;
+    }
     await _playIndex(index);
   }
 
@@ -494,9 +577,22 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   Future<void> next() async {
     if (_tracks.isEmpty) return;
-    final nextIndex =
-        _shuffle ? _nextShuffleIndex() : (_currentIndex + 1) % _tracks.length;
-    await _playIndex(nextIndex);
+    // 随机模式仍按原来的「曲库里随机挑一首」—— 队列是"顺序"概念，
+    // 和随机本来就互斥。别在这里混进来，否则随机播放在文件夹里会跳出去。
+    if (_shuffle) {
+      await _playIndex(_nextShuffleIndex());
+      return;
+    }
+    final order = _effectiveOrder;
+    final pos = order.indexWhere((t) => t.id == currentTrack?.id);
+    // 找不到当前位置（刚开始播、或队列里没有当前歌）→ 从队列第一首起。
+    final target = pos < 0
+        ? _stepInOrder(order, -1, 1)
+        : _stepInOrder(order, pos, 1);
+    if (target == null) return;
+    final index = _tracks.indexWhere((t) => t.id == target.id);
+    if (index < 0) return;
+    await _playIndex(index);
   }
 
   Future<void> previous() async {
@@ -506,9 +602,17 @@ class MusicPlayerProvider extends ChangeNotifier {
       await seek(Duration.zero);
       return;
     }
-    final previousIndex =
-        _currentIndex <= 0 ? _tracks.length - 1 : _currentIndex - 1;
-    await _playIndex(previousIndex);
+    // ⚠️ `previous` 以前**不看 `_shuffle`**（只有 `next` 看）。保持原样 ——
+    // 随机模式下"上一首"回到顺序上的前一首，是主流播放器的做法。
+    final order = _effectiveOrder;
+    final pos = order.indexWhere((t) => t.id == currentTrack?.id);
+    final target = pos < 0
+        ? _stepInOrder(order, 0, -1)
+        : _stepInOrder(order, pos, -1);
+    if (target == null) return;
+    final index = _tracks.indexWhere((t) => t.id == target.id);
+    if (index < 0) return;
+    await _playIndex(index);
   }
 
   Future<void> seek(Duration position) async {
@@ -938,7 +1042,15 @@ class MusicPlayerProvider extends ChangeNotifier {
             _setPlaybackError(e);
           }));
         case MusicRepeatMode.off:
-          if (_currentIndex >= _tracks.length - 1) {
+          // ⚠️ 判据必须是「在**当前播放顺序**里是不是最后一个」，不能再用
+          // `_currentIndex >= _tracks.length - 1` —— 有队列时那等于拿
+          // "整个曲库的最后一首"来判断"这个文件夹的最后一首"，
+          // 表现成：在文件夹里播到最后一首，还会跳到别的文件夹去。
+          final order = _effectiveOrder;
+          final pos = order.indexWhere((t) => t.id == currentTrack?.id);
+          final isLast =
+              pos < 0 ? order.length <= 1 : pos >= order.length - 1;
+          if (isLast) {
             _position = _duration;
             notifyListeners();
             _syncNotification();
