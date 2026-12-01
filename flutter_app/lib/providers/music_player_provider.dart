@@ -75,6 +75,23 @@ class MusicPlayerProvider extends ChangeNotifier {
   bool _lyricsLoading = false;
 
   List<MusicTrack> get tracks => List.unmodifiable(_tracks);
+
+  /// 本地曲目（不含服务器曲库的）。
+  ///
+  /// 音乐页 2026-12-01 改成「文件夹 / 云端」两个 Tab 后需要分开取：
+  /// 「文件夹」Tab 只该显示本地歌（它们才有目录），「云端」Tab 平铺服务器曲目。
+  List<MusicTrack> get localTracks => _tracks.where((t) => !t.isServer).toList();
+
+  /// 服务器曲库的曲目。
+  List<MusicTrack> get serverTracks => _tracks.where((t) => t.isServer).toList();
+
+  /// 本地曲目按文件夹分组（「文件夹」Tab 用）。
+  ///
+  /// 不复用 [tracksByFolder]：那个会把服务器曲目归成一组「服务器曲库」，
+  /// 而新 Tab 下服务器曲目归「云端」Tab 管，不该在文件夹列表里再出现一次。
+  Map<String, List<MusicTrack>> get localTracksByFolder =>
+      groupTracksByFolder(localTracks);
+
   int get currentIndex => _currentIndex;
   MusicTrack? get currentTrack =>
       _currentIndex >= 0 && _currentIndex < _tracks.length
@@ -200,6 +217,9 @@ class MusicPlayerProvider extends ChangeNotifier {
       _tracks = _library.loadTracks();
       await _library.clearMissingFiles();
       _tracks = _library.loadTracks();
+      // 歌单和曲库在同一个 Hive box 里，一起读。
+      // ⚠️ 漏了这句的话歌单区永远是空的 —— 而「没报错」会让人以为是没有歌单。
+      _playlists = _library.loadPlaylists();
     } catch (e) {
       _error = '音乐库读取失败：$e';
       debugPrint('[Music] init failed: $e');

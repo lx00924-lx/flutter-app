@@ -1,8 +1,12 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../models/music_playlist.dart';
 import '../models/music_track.dart';
 import '../providers/music_player_provider.dart';
+import '../services/artwork_reader.dart';
 import '../widgets/lyrics_view.dart';
 
 class MusicScreen extends StatefulWidget {
@@ -132,10 +136,20 @@ class _MusicScreenState extends State<MusicScreen> {
       body: Column(
         children: [
           if (player.error != null) _ErrorBanner(message: player.error!),
+          // Tab 栏（用户 2026-12-01：LG 的「文件夹/专辑/播放列表/歌曲」
+          // 改成「文件夹 / 云端」）。放在 body 顶部而不是 AppBar.bottom，
+          // 是因为迷你条也要占底、AppBar 已经有两个 action 了。
+          _MusicTabBar(
+            index: _tab,
+            onChanged: (i) => setState(() => _tab = i),
+            isDark: isDark,
+          ),
           Expanded(
             child: player.tracks.isEmpty
                 ? _EmptyMusicLibrary(onImport: () => _importFiles(context))
-                : _buildFolderList(context, player, track, isDark),
+                : (_tab == 0
+                    ? _buildLocalTab(context, player, track, isDark)
+                    : _buildCloudTab(context, player, track, isDark)),
           ),
           // 底部迷你播放条常驻（用户 2026-12-01 定了「跟 LG 一样」）。
           _MiniPlayer(
@@ -146,6 +160,136 @@ class _MusicScreenState extends State<MusicScreen> {
           ),
         ],
       ),
+    );
+  }
+
+  /// 0 = 文件夹，1 = 云端。
+  int _tab = 0;
+
+  /// 「文件夹」Tab：本地文件夹列表 + 歌单区。
+  ///
+  /// 用 `CustomScrollView` 而不是 `ListView(children: [...])`：
+  /// 歌单区是横向滚动的，嵌在竖向列表里必须是独立的 sliver，
+  /// 否则会在 `Column`/`ListView` 里得到「无界高度」的布局错误。
+  Widget _buildLocalTab(
+    BuildContext context,
+    MusicPlayerProvider player,
+    MusicTrack? current,
+    bool isDark,
+  ) {
+    final grouped = player.localTracksByFolder;
+    final folders = grouped.keys.toList();
+
+    return CustomScrollView(
+      slivers: [
+        if (folders.isEmpty)
+          const SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.all(32),
+              child: Center(
+                child: Text(
+                  '还没有本地音乐。点右上角的文件夹图标导入。',
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            ),
+          )
+        else
+          SliverList(
+            delegate: SliverChildBuilderDelegate(
+              (_, i) {
+                final folder = folders[i];
+                final items = grouped[folder]!;
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: _FolderRow(
+                    name: folder,
+                    count: items.length,
+                    playingHere:
+                        current != null && items.any((t) => t.id == current.id),
+                    isDark: isDark,
+                    onOpen: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute<void>(
+                          builder: (_) => _FolderSongsScreen(folder: folder),
+                        ),
+                      );
+                    },
+                    onPlayAll: () {
+                      // ⚠️ 带上队列：点了这个文件夹的歌，下一首接这个文件夹的。
+                      if (items.isNotEmpty) {
+                        player.playTrack(items.first, queue: items);
+                      }
+                    },
+                  ),
+                );
+              },
+              childCount: folders.length,
+            ),
+          ),
+        // 歌单区（用户要的「中下部分空白的地方加歌单，类似网易云」）。
+        SliverToBoxAdapter(
+          child: _PlaylistSection(player: player, isDark: isDark),
+        ),
+        const SliverPadding(padding: EdgeInsets.only(bottom: 16)),
+      ],
+    );
+  }
+
+  /// 「云端」Tab：服务器曲目平铺。
+  Widget _buildCloudTab(
+    BuildContext context,
+    MusicPlayerProvider player,
+    MusicTrack? current,
+    bool isDark,
+  ) {
+    final items = player.serverTracks;
+    if (items.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Text(
+            player.hasServerAccess
+                ? '云端还没有歌。可以点右上角菜单里的「上传音乐到服务器」。'
+                : '还没连上服务器。',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: isDark ? Colors.white60 : Colors.black54,
+            ),
+          ),
+        ),
+      );
+    }
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+      itemCount: items.length,
+      itemBuilder: (_, i) {
+        final item = items[i];
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: _TrackTile(
+            track: item,
+            selected: item.id == current?.id,
+            playing: item.id == current?.id && player.isPlaying,
+            cached: player.isCached(item),
+            // ⚠️ 点云端歌 = 队列是云端列表（用户：「点击云端的歌就放云端的」）。
+            onTap: () => player.playTrack(item, queue: items),
+            onDelete: () => player.removeTrack(item),
+            onDownload: () async {
+              final saved = await player.downloadToMusicFolder(item);
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context)
+                ..clearSnackBars()
+                ..showSnackBar(SnackBar(
+                  content: Text(saved != null
+                      ? '已保存到 $saved'
+                      : (player.error ?? '下载失败')),
+                ));
+            },
+          ),
+        );
+      },
     );
   }
 
@@ -160,63 +304,6 @@ class _MusicScreenState extends State<MusicScreen> {
       ),
     );
   }
-
-  /// 首页：**文件夹列表**（点进去才看歌）。
-  ///
-  /// ## 2026-12-01 从「折叠分组」改成「两级页面」
-  ///
-  /// 用户拍板「跟 lg 一样就行」。LG 的做法是：
-  /// **主页只有文件夹 → 点进去是那个文件夹的歌 → 底部一条迷你播放器**。
-  ///
-  /// 原来是一页折叠（文件夹头点一下展开/收起），问题是一屏只放得下三四个
-  /// 文件夹、而且歌和文件夹混在同一个滚动流里，几百首时找起来很累。
-  ///
-  /// ⚠️ 折叠那版还给每个文件夹头做了「整组播放」，这里保留：
-  /// 点右边的 ▶ 直接从这个文件夹的第一首开始放。
-  Widget _buildFolderList(
-    BuildContext context,
-    MusicPlayerProvider player,
-    MusicTrack? current,
-    bool isDark,
-  ) {
-    final grouped = player.tracksByFolder;
-    final folders = grouped.keys.toList();
-
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-      itemCount: folders.length,
-      itemBuilder: (_, i) {
-        final folder = folders[i];
-        final items = grouped[folder]!;
-        return Padding(
-          padding: const EdgeInsets.only(bottom: 8),
-          child: _FolderRow(
-            name: folder,
-            count: items.length,
-            playingHere:
-                current != null && items.any((t) => t.id == current.id),
-            isDark: isDark,
-            onOpen: () {
-              // 进二级页：把这个文件夹的歌单独列一页。
-              // 不在这里 setState —— 页面栈自己会重建列表，折叠状态不再需要。
-              Navigator.push(
-                context,
-                MaterialPageRoute<void>(
-                  builder: (_) => _FolderSongsScreen(folder: folder),
-                ),
-              );
-            },
-            onPlayAll: () {
-              // 从文件夹第一首起播。「下一首」仍按整个曲库顺序走
-              // （播放器只有一条队列，本轮不引入队列概念）。
-              if (items.isNotEmpty) player.playTrack(items.first);
-            },
-          ),
-        );
-      },
-    );
-  }
-
 
   Future<void> _cleanMissing(BuildContext context) async {
     final player = context.read<MusicPlayerProvider>();
@@ -1085,7 +1172,10 @@ class _FolderSongsScreen extends StatelessWidget {
                     selected: item.id == current?.id,
                     playing: item.id == current?.id && player.isPlaying,
                     cached: player.isCached(item),
-                    onTap: () => player.playTrack(item),
+                    // ⚠️ 带上这个文件夹的队列：点了文件夹里的歌，
+                    // 「下一首」该接这个文件夹的，不是整个曲库的。
+                    // （用户 2026-12-01：「点击本地的就选择本地那个文件夹的」）
+                    onTap: () => player.playTrack(item, queue: items),
                     onDelete: () => player.removeTrack(item),
                     onDownload: () async {
                       final saved = await player.downloadToMusicFolder(item);
@@ -1155,5 +1245,559 @@ class _PlayerDetailScreen extends StatelessWidget {
               ],
             ),
     );
+  }
+}
+
+
+/// 音乐页顶部的两个 Tab：「文件夹 / 云端」。
+///
+/// 用户 2026-12-01：「图中 lg 的文件夹，专辑，播放列表，歌曲可以改为文件夹，云端」。
+/// 所以这里只要两个 —— 不要为了"看起来像 LG"把专辑/播放列表也搬过来，
+/// 那两样在本项目里没有对应数据。
+class _MusicTabBar extends StatelessWidget {
+  const _MusicTabBar({
+    required this.index,
+    required this.onChanged,
+    required this.isDark,
+  });
+
+  final int index;
+  final ValueChanged<int> onChanged;
+  final bool isDark;
+
+  static const _labels = ['文件夹', '云端'];
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
+    final dim = isDark ? Colors.white60 : Colors.black54;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: Row(
+        children: [
+          for (var i = 0; i < _labels.length; i++)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(18),
+                onTap: () => onChanged(i),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+                  decoration: BoxDecoration(
+                    color: i == index ? accent.withOpacity(0.14) : null,
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                  child: Text(
+                    _labels[i],
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight:
+                          i == index ? FontWeight.w600 : FontWeight.normal,
+                      color: i == index ? accent : dim,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 歌单区（「文件夹」Tab 的下半部分，网易云那种横向卡片）。
+///
+/// 用户 2026-12-01：「中下部分空白的地方可以加歌单，类似于网易云」。
+class _PlaylistSection extends StatelessWidget {
+  const _PlaylistSection({required this.player, required this.isDark});
+
+  final MusicPlayerProvider player;
+  final bool isDark;
+
+  @override
+  Widget build(BuildContext context) {
+    final lists = player.playlists;
+    final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 20, 8, 8),
+          child: Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  '我的歌单',
+                  style:
+                      TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                ),
+              ),
+              IconButton(
+                tooltip: '新建歌单',
+                icon: Icon(Icons.add_circle_outline, color: accent),
+                onPressed: () => _createPlaylist(context),
+              ),
+            ],
+          ),
+        ),
+        if (lists.isEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+            child: Text(
+              '还没有歌单。点 + 新建，从云端或本地挑歌进去。',
+              style: TextStyle(
+                fontSize: 13,
+                color: isDark ? Colors.white60 : Colors.black54,
+              ),
+            ),
+          )
+        else
+          SizedBox(
+            height: 168,
+            child: ListView.builder(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              itemCount: lists.length,
+              itemBuilder: (_, i) {
+                final p = lists[i];
+                return Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: _PlaylistCard(
+                    playlist: p,
+                    player: player,
+                    isDark: isDark,
+                    onTap: () => _openPlaylist(context, p),
+                  ),
+                );
+              },
+            ),
+          ),
+      ],
+    );
+  }
+
+  Future<void> _createPlaylist(BuildContext context) async {
+    final created = await Navigator.push<MusicPlaylist>(
+      context,
+      MaterialPageRoute<MusicPlaylist>(
+        builder: (_) => const _CreatePlaylistScreen(),
+      ),
+    );
+    if (created != null && context.mounted) {
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text('已创建歌单「${created.name}」')));
+    }
+  }
+
+  void _openPlaylist(BuildContext context, MusicPlaylist p) {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => _PlaylistDetailScreen(playlistId: p.id),
+      ),
+    );
+  }
+}
+
+/// 一张歌单卡片：封面 + 名称 + 首数。
+class _PlaylistCard extends StatelessWidget {
+  const _PlaylistCard({
+    required this.playlist,
+    required this.player,
+    required this.isDark,
+    required this.onTap,
+  });
+
+  final MusicPlaylist playlist;
+  final MusicPlayerProvider player;
+  final bool isDark;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
+    // 封面那首歌的本地路径（云端歌没有本地文件 → 给图标占位）。
+    final coverId = playlist.effectiveCoverTrackId;
+    String coverPath = '';
+    for (final t in player.tracks) {
+      if (t.id == coverId) {
+        coverPath = t.isServer ? '' : t.path;
+        break;
+      }
+    }
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onTap: onTap,
+      child: SizedBox(
+        width: 116,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _PlaylistCover(
+              path: coverPath,
+              accent: accent,
+              size: 116,
+            ),
+            const SizedBox(height: 6),
+            Text(
+              playlist.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  fontSize: 13, fontWeight: FontWeight.w600),
+            ),
+            Text(
+              '${playlist.length} 首',
+              style: TextStyle(
+                fontSize: 11,
+                color: isDark ? Colors.white60 : Colors.black54,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 歌单封面：**异步**读内嵌图，读不到就显示图标。
+///
+/// ⚠️ 不能直接在 build 里调 `ArtworkReader.read()` —— 它是同步的，
+/// 首次读要解析几百 KB 的音频文件头，在 build 里做会把滚动卡成幻灯片。
+class _PlaylistCover extends StatefulWidget {
+  const _PlaylistCover({
+    required this.path,
+    required this.accent,
+    required this.size,
+  });
+
+  final String path;
+  final Color accent;
+  final double size;
+
+  @override
+  State<_PlaylistCover> createState() => _PlaylistCoverState();
+}
+
+class _PlaylistCoverState extends State<_PlaylistCover> {
+  Uint8List? _art;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _PlaylistCover old) {
+    super.didUpdateWidget(old);
+    if (old.path != widget.path) {
+      _art = null;
+      _load();
+    }
+  }
+
+  void _load() {
+    final p = widget.path;
+    if (p.isEmpty) return;
+    // 丢到事件循环里读，别阻塞首帧。
+    Future<Uint8List?>(() => ArtworkReader.instance.read(p)).then((art) {
+      if (!mounted || art == null || art.isEmpty) return;
+      setState(() => _art = art);
+    }).catchError((Object _) {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(14),
+      child: SizedBox(
+        width: widget.size,
+        height: widget.size,
+        child: _art != null
+            ? Image.memory(
+                _art!,
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+                errorBuilder: (_, __, ___) => _placeholder(),
+              )
+            : _placeholder(),
+      ),
+    );
+  }
+
+  Widget _placeholder() => Container(
+        color: widget.accent.withOpacity(0.12),
+        child: Icon(Icons.queue_music, color: widget.accent, size: 34),
+      );
+}
+
+/// 新建歌单：填名字 + 挑歌。
+///
+/// ## 用户 2026-12-01 明确要的两条
+///
+/// > 「新建歌单**不加占位符**，**没有内容不允许点击确认**」
+///
+/// - 「不加占位符」= 名字框不要预填「新建歌单」这种假名字让用户去删，
+///   一开始就是空的 + hint。
+/// - 「没内容不许确认」= 名字空**或**一首歌都没选时，确认按钮 disabled。
+///   数据层 `createPlaylist` 里还有第二道守卫（别处调进来也漏不掉）。
+class _CreatePlaylistScreen extends StatefulWidget {
+  const _CreatePlaylistScreen();
+
+  @override
+  State<_CreatePlaylistScreen> createState() => _CreatePlaylistScreenState();
+}
+
+class _CreatePlaylistScreenState extends State<_CreatePlaylistScreen> {
+  final _nameCtrl = TextEditingController();
+  final _selected = <String>{};
+  bool _saving = false;
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  /// 确认按钮能不能点：名字非空 **且** 至少选了一首。
+  bool get _canConfirm =>
+      _nameCtrl.text.trim().isNotEmpty && _selected.isNotEmpty && !_saving;
+
+  Future<void> _confirm() async {
+    if (!_canConfirm) return;
+    setState(() => _saving = true);
+    final player = context.read<MusicPlayerProvider>();
+    final created = await player.createPlaylist(
+      name: _nameCtrl.text,
+      trackIds: _selected.toList(),
+    );
+    if (!mounted) return;
+    setState(() => _saving = false);
+    if (created == null) {
+      // 走到这里说明数据层也拒了（理论上 UI 已经挡住）。
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(const SnackBar(content: Text('歌单不能为空')));
+      return;
+    }
+    Navigator.pop(context, created);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final player = context.watch<MusicPlayerProvider>();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final local = player.localTracks;
+    final cloud = player.serverTracks;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('新建歌单'),
+        actions: [
+          TextButton(
+            onPressed: _canConfirm ? _confirm : null,
+            child: const Text('确认'),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            child: TextField(
+              controller: _nameCtrl,
+              autofocus: true,
+              maxLength: 30,
+              // 「不加占位符」：不预填默认名，只给 hint。
+              decoration: const InputDecoration(
+                hintText: '歌单名称',
+                counterText: '',
+              ),
+              // 名字一改就要重算确认按钮的可用性。
+              onChanged: (_) => setState(() {}),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+            child: Row(
+              children: [
+                Text(
+                  '选歌（已选 ${_selected.length} 首）',
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: isDark ? Colors.white60 : Colors.black54,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: (local.isEmpty && cloud.isEmpty)
+                ? const Center(child: Text('曲库是空的，先导入音乐'))
+                : ListView(
+                    children: [
+                      if (cloud.isNotEmpty) ...[
+                        _sectionLabel('云端'),
+                        ...cloud.map(_tile),
+                      ],
+                      if (local.isNotEmpty) ...[
+                        _sectionLabel('本地'),
+                        ...local.map(_tile),
+                      ],
+                    ],
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sectionLabel(String text) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+        child: Text(
+          text,
+          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+        ),
+      );
+
+  Widget _tile(MusicTrack t) {
+    final checked = _selected.contains(t.id);
+    return CheckboxListTile(
+      dense: true,
+      value: checked,
+      title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Text(
+        t.isServer ? '云端' : (t.folderName.isEmpty ? '本地' : t.folderName),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      onChanged: (v) => setState(() {
+        if (v == true) {
+          _selected.add(t.id);
+        } else {
+          _selected.remove(t.id);
+        }
+      }),
+    );
+  }
+}
+
+/// 歌单详情：整个歌单的歌 + 播放全部 + 删歌。
+class _PlaylistDetailScreen extends StatelessWidget {
+  const _PlaylistDetailScreen({required this.playlistId});
+
+  final String playlistId;
+
+  @override
+  Widget build(BuildContext context) {
+    final player = context.watch<MusicPlayerProvider>();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final playlist = player.playlistById(playlistId);
+
+    if (playlist == null) {
+      // 被删掉了（另一处删除后返回）—— 别留一个空壳页面。
+      return Scaffold(
+        appBar: AppBar(title: const Text('歌单')),
+        body: const Center(child: Text('这个歌单已经不在了')),
+      );
+    }
+
+    final items = player.playlistTracks(playlist);
+    final current = player.currentTrack;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(playlist.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            tooltip: '播放全部',
+            icon: const Icon(Icons.play_circle_outline),
+            onPressed: items.isEmpty ? null : () => player.playPlaylist(playlist),
+          ),
+          IconButton(
+            tooltip: '重命名',
+            icon: const Icon(Icons.edit_outlined),
+            onPressed: () => _rename(context, playlist),
+          ),
+        ],
+      ),
+      body: items.isEmpty
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(32),
+                child: Text(
+                  playlist.trackIds.isEmpty
+                      ? '这个歌单还是空的'
+                      : '这个歌单里的歌都不在了（可能被删了）',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: isDark ? Colors.white60 : Colors.black54,
+                  ),
+                ),
+              ),
+            )
+          : ListView.builder(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+              itemCount: items.length,
+              itemBuilder: (_, i) {
+                final item = items[i];
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: _TrackTile(
+                    track: item,
+                    selected: item.id == current?.id,
+                    playing: item.id == current?.id && player.isPlaying,
+                    cached: player.isCached(item),
+                    // 点歌单里的某首 → 队列是整个歌单（和「播放全部」一致）。
+                    onTap: () => player.playTrack(item, queue: items),
+                    onDelete: () =>
+                        player.removeTrackFromPlaylist(playlist.id, item.id),
+                    onDownload: () async {
+                      final saved = await player.downloadToMusicFolder(item);
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context)
+                        ..clearSnackBars()
+                        ..showSnackBar(SnackBar(
+                          content: Text(saved != null
+                              ? '已保存到 $saved'
+                              : (player.error ?? '下载失败')),
+                        ));
+                    },
+                  ),
+                );
+              },
+            ),
+    );
+  }
+
+  Future<void> _rename(BuildContext context, MusicPlaylist p) async {
+    final ctrl = TextEditingController(text: p.name);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('重命名歌单'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLength: 30,
+          decoration: const InputDecoration(counterText: ''),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (name == null || !context.mounted) return;
+    await context.read<MusicPlayerProvider>().renamePlaylist(p.id, name);
   }
 }
