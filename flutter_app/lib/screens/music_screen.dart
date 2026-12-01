@@ -14,10 +14,6 @@ class MusicScreen extends StatefulWidget {
 
 class _MusicScreenState extends State<MusicScreen> {
   /// 被折叠起来的文件夹名。
-  ///
-  /// 默认全展开 —— 第一次进来看得到全部歌，符合「我要找歌」的实际心情；
-  /// 折起来是为了「列表太长时先把不听的专辑收走」，是个减法操作。
-  final Set<String> _collapsedFolders = <String>{};
 
   @override
   void initState() {
@@ -135,102 +131,92 @@ class _MusicScreenState extends State<MusicScreen> {
       ),
       body: Column(
         children: [
-          _MusicHero(
-            track: track,
-            player: player,
-            isDark: isDark,
-          ),
           if (player.error != null) _ErrorBanner(message: player.error!),
           Expanded(
             child: player.tracks.isEmpty
                 ? _EmptyMusicLibrary(onImport: () => _importFiles(context))
-                : _buildGroupedList(context, player, track, isDark),
+                : _buildFolderList(context, player, track, isDark),
+          ),
+          // 底部迷你播放条常驻（用户 2026-12-01 定了「跟 LG 一样」）。
+          _MiniPlayer(
+            player: player,
+            track: track,
+            isDark: isDark,
+            onOpenDetail: () => _openPlayerDetail(context),
           ),
         ],
       ),
     );
   }
 
-  /// 按文件夹分组的曲库列表（用户 2026-11-30 借鉴 LG 的交互）。
+  /// 打开播放详情（原来顶部那个大播放器现在挪到这里）。
+  void _openPlayerDetail(BuildContext context) {
+    final player = context.read<MusicPlayerProvider>();
+    if (player.currentTrack == null) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => const _PlayerDetailScreen(),
+      ),
+    );
+  }
+
+  /// 首页：**文件夹列表**（点进去才看歌）。
   ///
-  /// ## 为什么分组而不是平铺
+  /// ## 2026-12-01 从「折叠分组」改成「两级页面」
   ///
-  /// 他的歌按专辑/歌手分目录放，平铺几百首根本找不到。LG 的做法是
-  /// 「文件夹 → 里面的歌」，这里照做。
+  /// 用户拍板「跟 lg 一样就行」。LG 的做法是：
+  /// **主页只有文件夹 → 点进去是那个文件夹的歌 → 底部一条迷你播放器**。
   ///
-  /// ## 折叠而不是二级页面
+  /// 原来是一页折叠（文件夹头点一下展开/收起），问题是一屏只放得下三四个
+  /// 文件夹、而且歌和文件夹混在同一个滚动流里，几百首时找起来很累。
   ///
-  /// 每组的折叠状态存在本地 State 里（[_collapsedFolders]），不跳新页面 ——
-  /// 跳页面会打断「边翻边听」，而且返回时滚动位置要另做保存。
-  Widget _buildGroupedList(
+  /// ⚠️ 折叠那版还给每个文件夹头做了「整组播放」，这里保留：
+  /// 点右边的 ▶ 直接从这个文件夹的第一首开始放。
+  Widget _buildFolderList(
     BuildContext context,
     MusicPlayerProvider player,
     MusicTrack? current,
     bool isDark,
   ) {
     final grouped = player.tracksByFolder;
-    // 扁平化成一条 item 流：文件夹头 + 未折叠时的歌。
-    final rows = <Widget>[];
-    grouped.forEach((folder, items) {
-      final collapsed = _collapsedFolders.contains(folder);
-      final playingHere =
-          current != null && items.any((t) => t.id == current.id);
-      rows.add(_FolderHeader(
-        name: folder,
-        count: items.length,
-        collapsed: collapsed,
-        highlight: playingHere,
-        isDark: isDark,
-        onToggle: () => setState(() {
-          if (collapsed) {
-            _collapsedFolders.remove(folder);
-          } else {
-            _collapsedFolders.add(folder);
-          }
-        }),
-        onPlayAll: () {
-          // 整个文件夹按顺序播：从第一首开始，之后的「下一首」自然接下去
-          // （播放器本来就是按 _tracks 顺序走，同目录的歌不一定相邻，
-          //  所以这里只保证"起播第一首"，不强求连播整个目录 ——
-          //  硬要连播就得另做播放队列，那是另一批的事）。
-          if (items.isNotEmpty) player.playTrack(items.first);
-        },
-      ));
-      if (!collapsed) {
-        for (final item in items) {
-          rows.add(_TrackTile(
-            track: item,
-            selected: item.id == current?.id,
-            playing: item.id == current?.id && player.isPlaying,
-            cached: player.isCached(item),
-            onTap: () => player.playTrack(item),
-            onDelete: () => player.removeTrack(item),
-            onDownload: () async {
-              final saved = await player.downloadToMusicFolder(item);
-              if (!context.mounted) return;
-              ScaffoldMessenger.of(context)
-                ..clearSnackBars()
-                ..showSnackBar(SnackBar(
-                  content: Text(saved != null
-                      ? '已保存到 $saved'
-                      : (player.error ?? '下载失败')),
-                ));
-            },
-          ));
-        }
-      }
-      rows.add(const SizedBox(height: 4));
-    });
+    final folders = grouped.keys.toList();
 
     return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-      itemCount: rows.length,
-      itemBuilder: (_, i) => Padding(
-        padding: const EdgeInsets.only(bottom: 8),
-        child: rows[i],
-      ),
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+      itemCount: folders.length,
+      itemBuilder: (_, i) {
+        final folder = folders[i];
+        final items = grouped[folder]!;
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: _FolderRow(
+            name: folder,
+            count: items.length,
+            playingHere:
+                current != null && items.any((t) => t.id == current.id),
+            isDark: isDark,
+            onOpen: () {
+              // 进二级页：把这个文件夹的歌单独列一页。
+              // 不在这里 setState —— 页面栈自己会重建列表，折叠状态不再需要。
+              Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => _FolderSongsScreen(folder: folder),
+                ),
+              );
+            },
+            onPlayAll: () {
+              // 从文件夹第一首起播。「下一首」仍按整个曲库顺序走
+              // （播放器只有一条队列，本轮不引入队列概念）。
+              if (items.isNotEmpty) player.playTrack(items.first);
+            },
+          ),
+        );
+      },
     );
   }
+
 
   Future<void> _cleanMissing(BuildContext context) async {
     final player = context.read<MusicPlayerProvider>();
@@ -329,18 +315,26 @@ class _MusicScreenState extends State<MusicScreen> {
   ///
   /// 用 `showModalBottomSheet` 而不是新页面：歌词是「看一眼正在唱什么」，
   /// 不是一条独立的导航路径，退出去还得再找音乐页。
-  Future<void> _showLyricsSheet(BuildContext context) async {
-    final player = context.read<MusicPlayerProvider>();
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (sheetContext) => ChangeNotifierProvider.value(
-        value: player,
-        child: _LyricsSheet(parentContext: context),
-      ),
-    );
-  }
+  Future<void> _showLyricsSheet(BuildContext context) =>
+      _openLyricsSheet(context);
+}
+
+/// 打开歌词面板。**主页面和播放详情页共用**。
+///
+/// 2026-12-01 从 `_MusicScreenState` 的方法提成顶层函数：大播放器挪进详情页之后，
+/// 用户在详情页听歌想开歌词，原来得先返回主页面 —— 那正是「多一层页面 =
+/// 多一次返回」的代价，不该让高频操作（看歌词）承担。
+Future<void> _openLyricsSheet(BuildContext context) async {
+  final player = context.read<MusicPlayerProvider>();
+  await showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    showDragHandle: true,
+    builder: (sheetContext) => ChangeNotifierProvider.value(
+      value: player,
+      child: _LyricsSheet(parentContext: context),
+    ),
+  );
 }
 
 /// 歌词底部面板。
@@ -457,96 +451,6 @@ class _LyricsSheet extends StatelessWidget {
 }
 
 /// 文件夹分组头：文件夹名 + 歌数 + 折叠箭头 + 一键播放本文件夹。
-class _FolderHeader extends StatelessWidget {
-  const _FolderHeader({
-    required this.name,
-    required this.count,
-    required this.collapsed,
-    required this.highlight,
-    required this.isDark,
-    required this.onToggle,
-    required this.onPlayAll,
-  });
-
-  final String name;
-  final int count;
-  final bool collapsed;
-
-  /// 这个文件夹里有正在播/正在选中的那首 —— 给个淡色底标出来。
-  final bool highlight;
-  final bool isDark;
-  final VoidCallback onToggle;
-  final VoidCallback onPlayAll;
-
-  @override
-  Widget build(BuildContext context) {
-    final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
-    final bg = highlight
-        ? accent.withOpacity(isDark ? 0.16 : 0.10)
-        : (isDark ? const Color(0xFF1E293B) : const Color(0xFFF1F5F9));
-    return Material(
-      color: bg,
-      borderRadius: BorderRadius.circular(12),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(12),
-        // 整行点击切折叠 —— 比只点那个小箭头好按得多。
-        onTap: onToggle,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          child: Row(
-            children: [
-              AnimatedRotation(
-                turns: collapsed ? -0.25 : 0,
-                duration: const Duration(milliseconds: 180),
-                child: Icon(Icons.keyboard_arrow_down,
-                    size: 20, color: accent),
-              ),
-              const SizedBox(width: 6),
-              Icon(Icons.folder_outlined, size: 18, color: accent),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: isDark
-                        ? const Color(0xFFE2E8F0)
-                        : const Color(0xFF0F172A),
-                  ),
-                ),
-              ),
-              Text(
-                '$count 首',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: isDark
-                      ? const Color(0xFF94A3B8)
-                      : const Color(0xFF64748B),
-                ),
-              ),
-              const SizedBox(width: 4),
-              // 一键播这个文件夹。用 IconButton 会吃掉整行的 tap 区域，
-              // 所以单独包一层 GestureDetector 并 stop 传播。
-              GestureDetector(
-                onTap: onPlayAll,
-                behavior: HitTestBehavior.opaque,
-                child: Padding(
-                  padding: const EdgeInsets.all(4),
-                  child: Icon(Icons.play_circle_outline,
-                      size: 22, color: accent),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class _MusicHero extends StatelessWidget {
   const _MusicHero(
       {required this.track, required this.player, required this.isDark});
@@ -915,6 +819,341 @@ class _ErrorBanner extends StatelessWidget {
       child: Text(message,
           style:
               TextStyle(color: Theme.of(context).colorScheme.onErrorContainer)),
+    );
+  }
+}
+
+
+/// 首页的一行文件夹（LG 那种：一行一个，右边有个箭头）。
+///
+/// ⚠️ 这里曾经有一个 `_FolderHeader`（折叠式：点一下在这一页展开/收起）。
+/// 2026-12-01 用户拍板「跟 lg 一样」，改成了导航式 —— 点一下进二级页
+/// （见 `_FolderSongsScreen`）。折叠那版已整体删除，别再找它。
+class _FolderRow extends StatelessWidget {
+  const _FolderRow({
+    required this.name,
+    required this.count,
+    required this.playingHere,
+    required this.isDark,
+    required this.onOpen,
+    required this.onPlayAll,
+  });
+
+  final String name;
+  final int count;
+  final bool playingHere;
+  final bool isDark;
+  final VoidCallback onOpen;
+  final VoidCallback onPlayAll;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
+    return Material(
+      // 正在播放的那一组给个浅底，扫一眼就知道「现在放的是这个文件夹的」。
+      color: playingHere
+          ? (isDark ? const Color(0xFF164E63) : const Color(0xFFE0F2FE))
+          : (isDark ? const Color(0xFF1E293B) : Colors.white),
+      borderRadius: BorderRadius.circular(16),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: onOpen,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 6, 12),
+          child: Row(
+            children: [
+              Icon(
+                playingHere ? Icons.folder_special : Icons.folder_outlined,
+                color: accent,
+                size: 26,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 15, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '$count 首',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: isDark ? Colors.white60 : Colors.black54,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              // 「整组播放」：不进去也能直接从这个文件夹开播。
+              IconButton(
+                tooltip: '播放这个文件夹',
+                icon: Icon(Icons.play_circle_outline, color: accent),
+                onPressed: onPlayAll,
+              ),
+              Icon(
+                Icons.chevron_right,
+                color: isDark ? Colors.white38 : Colors.black26,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 底部常驻的迷你播放条（LG 那种）。
+///
+/// ## 为什么常驻在底部而不是顶部
+///
+/// 原来顶部那个 [_MusicHero] 占 ~230dp（接近窄屏的三分之一），列表只剩
+/// 一屏五六行。LG 的做法是底部一条 64dp，点它才进播放详情。
+///
+/// ## 为什么点按钮区不算「进详情」
+///
+/// 播放/暂停、下一首是可点的，外面那圈才是"进详情"。整条都可点会让人
+/// 想暂停却跳进了详情页 —— 这类误触在小按钮上特别容易发生。
+class _MiniPlayer extends StatelessWidget {
+  const _MiniPlayer({
+    required this.player,
+    required this.track,
+    required this.isDark,
+    required this.onOpenDetail,
+  });
+
+  final MusicPlayerProvider player;
+  final MusicTrack? track;
+  final bool isDark;
+  final VoidCallback onOpenDetail;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
+    final hasTrack = track != null;
+
+    return Material(
+      color: isDark ? const Color(0xFF0F172A) : Colors.white,
+      child: SafeArea(
+        top: false,
+        child: Container(
+          decoration: BoxDecoration(
+            border: Border(
+              top: BorderSide(
+                color: isDark ? const Color(0xFF1E293B) : const Color(0xFFE2E8F0),
+              ),
+            ),
+          ),
+          child: InkWell(
+            onTap: hasTrack ? onOpenDetail : null,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+              child: Row(
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: player.artwork != null
+                          ? Image.memory(
+                              player.artwork!,
+                              fit: BoxFit.cover,
+                              gaplessPlayback: true,
+                              errorBuilder: (_, __, ___) =>
+                                  _miniPlaceholder(accent),
+                            )
+                          : _miniPlaceholder(accent),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          track?.title ?? '还没有正在播放的音乐',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 14, fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 1),
+                        Text(
+                          hasTrack
+                              ? (track!.artist.isNotEmpty
+                                  ? track!.artist
+                                  : track!.fileName)
+                              : '导入音乐后点这里',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: isDark ? Colors.white60 : Colors.black54,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: player.isPlaying ? '暂停' : '播放',
+                    onPressed: hasTrack ? player.togglePlayPause : null,
+                    icon: Icon(
+                      player.isPlaying
+                          ? Icons.pause_rounded
+                          : Icons.play_arrow_rounded,
+                      size: 28,
+                      color: accent,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '下一首',
+                    onPressed: hasTrack ? player.next : null,
+                    icon: const Icon(Icons.skip_next_rounded, size: 26),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _miniPlaceholder(Color accent) => Container(
+        color: accent.withOpacity(0.12),
+        child: Icon(Icons.music_note, color: accent, size: 22),
+      );
+}
+
+/// 二级页：某个文件夹里的歌（LG 那种「点进去才看歌」）。
+///
+/// 用 `context.watch` 而不是把 items 传进来 —— 播放/删除会改变曲库，
+/// 传进来的快照不会跟着更新，会出现「删了一首但界面还挂着」。
+class _FolderSongsScreen extends StatelessWidget {
+  const _FolderSongsScreen({required this.folder});
+
+  final String folder;
+
+  @override
+  Widget build(BuildContext context) {
+    final player = context.watch<MusicPlayerProvider>();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final current = player.currentTrack;
+    final items = player.tracksByFolder[folder] ?? const <MusicTrack>[];
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(folder, maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            tooltip: '播放这个文件夹',
+            icon: const Icon(Icons.play_circle_outline),
+            onPressed: items.isEmpty ? null : () => player.playTrack(items.first),
+          ),
+        ],
+      ),
+      body: items.isEmpty
+          // 这个文件夹被删空了（用户在二级页里把歌全删了）→ 说清楚，
+          // 别留一个空白页让人以为卡住。
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(32),
+                child: Text(
+                  '这个文件夹里已经没有歌了',
+                  style: TextStyle(
+                    color: isDark ? Colors.white60 : Colors.black54,
+                  ),
+                ),
+              ),
+            )
+          : ListView.builder(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+              itemCount: items.length,
+              itemBuilder: (_, i) {
+                final item = items[i];
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: _TrackTile(
+                    track: item,
+                    selected: item.id == current?.id,
+                    playing: item.id == current?.id && player.isPlaying,
+                    cached: player.isCached(item),
+                    onTap: () => player.playTrack(item),
+                    onDelete: () => player.removeTrack(item),
+                    onDownload: () async {
+                      final saved = await player.downloadToMusicFolder(item);
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context)
+                        ..clearSnackBars()
+                        ..showSnackBar(SnackBar(
+                          content: Text(saved != null
+                              ? '已保存到 $saved'
+                              : (player.error ?? '下载失败')),
+                        ));
+                    },
+                  ),
+                );
+              },
+            ),
+      bottomNavigationBar: _MiniPlayer(
+        player: player,
+        track: current,
+        isDark: isDark,
+        onOpenDetail: () {
+          if (current == null) return;
+          Navigator.push(
+            context,
+            MaterialPageRoute<void>(builder: (_) => const _PlayerDetailScreen()),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// 播放详情页：原来首页顶部那个大播放器（[_MusicHero]）挪到这里。
+///
+/// 这样首页和文件夹页都能腾出高度给列表 —— 这正是「跟 LG 一样」要的效果。
+class _PlayerDetailScreen extends StatelessWidget {
+  const _PlayerDetailScreen();
+
+  @override
+  Widget build(BuildContext context) {
+    final player = context.watch<MusicPlayerProvider>();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final track = player.currentTrack;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('正在播放'),
+        actions: [
+          // 详情页也要有歌词入口：这里是「我在认真听」的地方，
+          // 让人为了看歌词再退回主页面没有道理。
+          Builder(
+            builder: (ctx) => IconButton(
+              tooltip: '歌词',
+              icon: const Icon(Icons.lyrics_outlined),
+              onPressed: player.lyrics.isEmpty
+                  ? null
+                  : () => _openLyricsSheet(ctx),
+            ),
+          ),
+        ],
+      ),
+      body: track == null
+          ? const Center(child: Text('还没有正在播放的音乐'))
+          : ListView(
+              children: [
+                _MusicHero(track: track, player: player, isDark: isDark),
+              ],
+            ),
     );
   }
 }
