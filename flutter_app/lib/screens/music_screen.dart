@@ -9,6 +9,14 @@ import '../providers/music_player_provider.dart';
 import '../services/artwork_reader.dart';
 import '../widgets/lyrics_view.dart';
 
+/// 迷你条封面 ⇄ 沉浸页大封面共用的 Hero tag。
+///
+/// 用户 2026-12-01：「封面是向迷你播放条的封面有过度动画」。
+///
+/// ⚠️ 同一时刻只能有一个 Hero 用这个 tag。沉浸页的 PageView 里**只有
+/// "当前播放的那一页"**才包 Hero（见 itemBuilder），其余页只是普通图片 ——
+/// 否则同一路由里会出现多个同 tag 的 Hero，Flutter 会直接抛异常。
+const String _kCoverHeroTag = 'lxai-music-cover';
 class MusicScreen extends StatefulWidget {
   const MusicScreen({super.key});
 
@@ -837,24 +845,47 @@ class _MiniPlayer extends StatelessWidget {
           ),
           child: InkWell(
             onTap: hasTrack ? onOpenDetail : null,
-            child: Padding(
+          child: GestureDetector(
+            // ⚠️ 放在 InkWell 里面：InkWell 只处理 tap，
+            // 垂直拖拽交给这里，两者不抢手势。
+            onVerticalDragEnd: (d) {
+              // 往上拖 → 展开沉浸页（用户 2026-12-01：
+              // 「迷你条页不能往上拖展开沉浸页」）。
+              //
+              // 用「甩速」判断而不是位移：迷你条只有 60dp 高，
+              // 跟手位移几乎看不出来，甩速才是用户真实意图。
+            if (!hasTrack) return;
+            final v = d.primaryVelocity ?? 0;
+            if (v < -200) onOpenDetail();
+          },
+          child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
               child: Row(
                 children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: SizedBox(
-                      width: 44,
-                      height: 44,
-                      child: player.artwork != null
-                          ? Image.memory(
-                              player.artwork!,
-                              fit: BoxFit.cover,
-                              gaplessPlayback: true,
-                              errorBuilder: (_, __, ___) =>
-                                  _miniPlaceholder(accent),
-                            )
-                          : _miniPlaceholder(accent),
+                  // Hero：封面向沉浸页"长"过去（用户 2026-12-01：
+                  // 「封面是向迷你播放条的封面有过度动画」）。
+                  //
+                  // tag 用一个常量，沉浸页当前页那张封面用同一个 tag ——
+                  // 路由切换时 Flutter 自动做 flight，不用手写动画。
+                  // ⚠️ 同一时刻只能有一个 Hero 用这个 tag：沉浸页里只有
+                  // "当前播放的那一页"才包 Hero（见 itemBuilder）。
+                  Hero(
+                    tag: _kCoverHeroTag,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: player.artwork != null
+                            ? Image.memory(
+                                player.artwork!,
+                                fit: BoxFit.cover,
+                                gaplessPlayback: true,
+                                errorBuilder: (_, __, ___) =>
+                                    _miniPlaceholder(accent),
+                              )
+                            : _miniPlaceholder(accent),
+                      ),
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -905,6 +936,7 @@ class _MiniPlayer extends StatelessWidget {
                   ),
                 ],
               ),
+            ),
             ),
           ),
         ),
@@ -1752,18 +1784,26 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                             itemCount: order.length,
                             itemBuilder: (_, i) {
                               final t = order[i];
+                              final cover = _CoverArt(
+                                // 每页自己读自己的封面（读不到就退回
+                                // 当前播放的封面）—— 见 [_CoverArt] 的注释。
+                                path: t.isServer ? '' : t.path,
+                                fallback: player.artwork,
+                                accent: isDark
+                                    ? const Color(0xFF7DD3FC)
+                                    : const Color(0xFF0284C7),
+                              );
                               return Padding(
                                 padding: const EdgeInsets.symmetric(
                                     horizontal: 10, vertical: 8),
-                                child: _CoverArt(
-                                  // 每页自己读自己的封面（读不到就退回
-                                  // 当前播放的封面）—— 见 [_CoverArt] 的注释。
-                                  path: t.isServer ? '' : t.path,
-                                  fallback: player.artwork,
-                                  accent: isDark
-                                      ? const Color(0xFF7DD3FC)
-                                      : const Color(0xFF0284C7),
-                                ),
+                                // Hero 只给**当前播放的那一页**。
+                                // 同一路由里同 tag 的 Hero 不能有两个，
+                                // 而 PageView 会同时保留 1~3 页在树里 ——
+                                // 全包上的话 Flutter 直接抛
+                                // "multiple heroes share the same tag"。
+                                child: t.id == track.id
+                                    ? Hero(tag: _kCoverHeroTag, child: cover)
+                                    : cover,
                               );
                             },
                           ),
