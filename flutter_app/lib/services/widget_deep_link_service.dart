@@ -41,9 +41,19 @@ class WidgetDeepLinkService {
   /// 播放器实例活在 **Dart 侧**，App 进程被杀就没有活的播放器 ——
   /// 小组件那颗播放键发的广播没人接，看起来就是「点了没反应」。
   ///
-  /// 所以播放键改走 `PendingIntent.getActivity`（拉起 App），
-  /// Uri 带 `?play=1`。App 起来后读这个标志，自己把歌续上。
+  /// 所以播放键的意图是「拉起 App 并续播」，Uri 带 `?play=1`。
+  /// App 起来后读这个标志，自己把歌续上。
   /// 光把 App 拉到前台是不够的 —— 那只是「打开了音乐页」，还是没在放。
+  ///
+  /// ## 2026-12-01 补：**只在 App 没跑时**才拉起
+  ///
+  /// 用户反馈：「小组件点击播放暂停会进 app，通知栏的没事」——
+  /// 上一版把播放键的 PendingIntent 直接做成了 `getActivity`，于是
+  /// **App 明明在跑、点一下也被切到前台了**。
+  ///
+  /// 现在那颗键发广播（`CMD_TOGGLE`），由 `MusicControlReceiver` 判断：
+  /// App 在跑就只控制播放；没跑才 `startActivity` 带 `?play=1`。
+  /// 所以这条深链**只会在冷启动/后台拉起时**出现，正常情况下不会被触发。
   bool _pendingPlay = false;
 
   bool _inited = false;

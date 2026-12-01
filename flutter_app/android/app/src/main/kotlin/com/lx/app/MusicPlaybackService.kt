@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.IBinder
@@ -375,7 +376,30 @@ class MusicControlReceiver : BroadcastReceiver() {
         when (intent.action) {
             MusicPlaybackService.ACTION_CONTROL -> {
                 val cmd = intent.getStringExtra(MusicPlaybackService.EXTRA_COMMAND) ?: return
-                MusicNotificationBridge.sendCommand(cmd)
+                // 「播放/暂停」是唯一可能来自**桌面小组件**的命令，而那时
+                // App 可能根本没在跑（广播只能送到活着的进程 —— 发了就是石沉大海，
+                // 用户看到的是"点了没反应"且日志里一条错都没有）。
+                //
+                // 所以这里分两种情况（2026-12-01 用户反馈后改）：
+                //
+                //   ① App 在跑（MethodChannel 已就绪）→ **只控制播放，不跳转**。
+                //      用户原话：「小组件点击播放暂停会进 app」—— 上一版无条件
+                //      拉起 App，App 在跑时也把他切走了。
+                //   ② App 没跑 → 拉起 App 并带 `?play=1`，由 Dart 侧续播
+                //      （`MusicPlayerProvider.resumeForWidget`）。
+                //
+                // ⚠️ ② 依赖 `SYSTEM_ALERT_WINDOW`：Android 10 起禁止后台启动
+                // Activity，但持有这个特殊权限的应用是例外之一。manifest 里已声明，
+                // 而且桌面歌词功能本来就要用它，所以正常情况下用户已授权。
+                // 万一没授权，`startActivity` 会被拦 —— 那时是"点了没反应"，
+                // 不会崩，也不会误跳。
+                if (cmd == MusicNotificationBridge.CMD_TOGGLE &&
+                    MusicNotificationBridge.channel == null
+                ) {
+                    launchAppForPlay(context)
+                } else {
+                    MusicNotificationBridge.sendCommand(cmd)
+                }
             }
             MusicPlaybackService.ACTION_DISMISS -> {
                 // 划掉通知 = 结束这次播放：通知没了还留着声音，用户就找不到入口关它了。
@@ -419,6 +443,37 @@ class MusicControlReceiver : BroadcastReceiver() {
                     else -> Unit
                 }
             }
+        }
+    }
+
+    /**
+     * App 没在跑时，从小组件的播放键把 App 拉起来并请求续播。
+     *
+     * 为什么不能只发广播：广播**只能送到活着的进程**。App 没起时那颗键发出去
+     * 就是石沉大海 —— 用户看到"点了没反应"，日志里连一条错都没有
+     * （用户 2026-12-01 00:24 的原话：「因为放音乐需要 app 运行，
+     * 没运行点小组件播放没反应，所以才需要点击播放能唤醒 app」）。
+     *
+     * ⚠️ Android 10 起默认禁止后台启动 Activity，而 BroadcastReceiver
+     * 这时就在后台。例外之一是应用持有 `SYSTEM_ALERT_WINDOW` ——
+     * manifest 里已声明，且桌面歌词本来就要用它，所以正常情况下已有授权。
+     * 没授权的话这里会抛（或被系统静默拦下），表现为"点了没反应"，
+     * **不会崩、也不会误跳到别的页面**。
+     */
+    private fun launchAppForPlay(context: Context) {
+        try {
+            val intent = Intent(context, MainActivity::class.java).apply {
+                // 和 `HomeWidgetLaunchIntent` 用的是同一个 Uri，
+                // 这样 `WidgetDeepLinkService` 无论从哪条路进来都认得出。
+                data = Uri.parse("lxai://music?play=1")
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+            }
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            Log.w("MusicControl", "从小组件拉起 App 失败（可能缺 SYSTEM_ALERT_WINDOW）：$e")
         }
     }
 }

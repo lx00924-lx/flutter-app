@@ -143,8 +143,24 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
             )
         }
 
-        // 播放键**所有尺寸都有**，且走 getActivity 而不是广播（见 playIntent）。
-        views.setOnClickPendingIntent(R.id.music_widget_play, playIntent(context))
+        // 播放键：**发广播，不再直接拉起 App**（2026-12-01 改）。
+        //
+        // 用户原话：「小组件点击播放暂停会进app，通知栏的没事」——
+        // 也就是 App 明明在跑，点小组件的播放键却把它切到前台了。
+        //
+        // 上一版为了修「App 没跑时点播放没反应」，把这颗键改成了 `getActivity`
+        // （见 git 历史）。那个修法对，但**过头了**：App 在跑的时候不该跳走。
+        //
+        // 现在改成发 `CMD_TOGGLE`，由 [MusicControlReceiver] 判断：
+        //   - `MusicNotificationBridge.channel != null`（App 在跑）→ 只控制播放；
+        //   - 否则（App 没跑）→ 才拉起 App 并带 `?play=1` 续播。
+        //
+        // 判断逻辑放在 Receiver 而不是这里，是因为**组件在桌面上的时候
+        // App 可能还没起**，这里拿不到运行时状态。
+        views.setOnClickPendingIntent(
+            R.id.music_widget_play,
+            controlIntent(context, MusicNotificationBridge.CMD_TOGGLE)
+        )
 
         // ---------- 数据 ----------
         val hasTrack = widgetData.getBoolean(KEY_HAS_TRACK, false)
@@ -258,26 +274,6 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
             cmd.hashCode(),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-    }
-
-    // 播放键专用：拉起 App 并带 `?play=1`，**不发广播**。
-    //
-    // 为什么不用 `controlIntent`：广播只能送到活着的进程。App 没跑时
-    // 那颗键发出去就是石沉大海 —— 用户看到的是"点了没反应"，
-    // 而日志里连一条错都没有（这正是它难查的地方）。
-    //
-    // 为什么 `getActivity` 能成：这是**用户手指点在桌面小组件上**发起的
-    // PendingIntent，属于明确的前台交互，不受后台启动 Activity 的限制。
-    //
-    // ⚠️ requestCode 用固定值（不是 cmd.hashCode()）：这个 PendingIntent
-    // 只有一个用途，且必须和 `openMusic` 的 Uri **区分开** —— 同 requestCode
-    // 同 Intent 会被 PendingIntent 复用到同一个实例上，导致播放键变成"打开音乐页"。
-    private fun playIntent(context: Context): PendingIntent {
-        return HomeWidgetLaunchIntent.getActivity(
-            context,
-            MainActivity::class.java,
-            Uri.parse("lxai://music?play=1")
         )
     }
 

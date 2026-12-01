@@ -4,6 +4,7 @@
     android:minHeight="72dp"
     android:initialLayout="@layout/lx_music_widget"
     android:previewLayout="@layout/lx_music_widget"
+    android:previewImage="@drawable/widget_preview_standard"
     android:resizeMode="horizontal|vertical"
     android:updatePeriodMillis="0"
     android:widgetCategory="home_screen" />

@@ -7,6 +7,7 @@
     android:targetCellHeight="1"
     android:initialLayout="@layout/lx_music_widget_mini"
     android:previewLayout="@layout/lx_music_widget_mini"
+    android:previewImage="@drawable/widget_preview_mini"
     android:resizeMode="horizontal"
     android:updatePeriodMillis="0"
     android:widgetCategory="home_screen" />
