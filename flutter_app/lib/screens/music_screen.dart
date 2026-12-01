@@ -1622,30 +1622,26 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
   /// 后者在播放进度每秒更新时会发生几十次，不做这个判断会疯狂 animate。
   String? _lastSyncedTrackId;
 
-  /// Hero 是否启用。
+  /// 进入时停在哪一页。Hero 就**钉在这一页**，不跟着当前歌走。
   ///
-  /// ⚠️ **只在进入转场那 400ms 内启用**，之后立刻关掉。
+  /// ⚠️ 为什么不能跟着当前歌走：`PageView` 会同时保留相邻页，
+  /// 如果 Hero 挂在"当前播放的那页"，切歌时 tag 会从一页挪到另一页，
+  /// Flutter 看到"同 tag 的 Hero 在这页消失、在那页出现"，误判成一次飞行 ——
+  /// 用户看到的就是「松手时一张大图迅速缩回迷你条」。
   ///
-  /// 为什么：Hero 和 `PageView` 天生冲突。切歌时 `t.id == track.id` 会从
-  /// 一页挪到另一页，Flutter 看到"同 tag 的 Hero 在这一页消失、在那一页出现"，
-  /// 误判成一次 Hero 飞行 —— 用户看到的就是「松手时一张大图迅速缩回迷你条」
-  /// （他 2026-12-01 报的原话：「松手会异常出现一张大图迅速到迷你条封面的动画」）。
-  ///
-  /// 进入时的那次飞行动画是有用的（封面从迷你条"长"成大方块），所以只关后一半。
-  bool _heroEnabled = true;
+  /// 钉住之后：进/出转场仍从这一页的封面起飞/降落（就是他要的动画），
+  /// 切歌时 Hero 原地不动，不会乱飞。
+  int _initialIndex = 0;
 
-  @override
   @override
   void initState() {
     super.initState();
-    // 转场结束后关掉 Hero（见 _heroEnabled 的注释）。
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      Future<void>.delayed(const Duration(milliseconds: 420), () {
-        if (mounted) setState(() => _heroEnabled = false);
-      });
-    });
+    // 记下进入时的页号，Hero 钉在这一页（见 _initialIndex 注释）。
+    _initialIndex = context.read<MusicPlayerProvider>().currentOrderIndex;
+    if (_initialIndex < 0) _initialIndex = 0;
   }
 
+  @override
   void dispose() {
     _pageCtrl?.dispose();
     super.dispose();
@@ -1817,7 +1813,10 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                           },
                           // `HeroMode` 在转场结束后关掉（见 _heroEnabled 注释）。
                           child: HeroMode(
-                            enabled: _heroEnabled,
+                            // ⚠️ 先恒为 true 验证 Hero 到底能不能飞。
+                            // 之前是 `_heroEnabled`（420ms 后关掉），怀疑那个定时器
+                            // 在转场期间就把 Hero 关了 —— Hero 一关，封面就不会飞。
+                            enabled: true,
                             child: PageView.builder(
                             controller: ctrl,
                             itemCount: order.length,
@@ -1849,7 +1848,9 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                                 // 而 PageView 会同时保留 1~3 页在树里 ——
                                 // 全包上的话 Flutter 直接抛
                                 // "multiple heroes share the same tag"。
-                                child: t.id == track.id
+                                // ⚠️ 判据是 **i == _initialIndex**（进入时的页），
+                                // 不是 `t.id == track.id` —— 后者切歌会挪页，导致乱飞。
+                                child: i == _initialIndex
                                     ? Hero(tag: _kCoverHeroTag, child: cover)
                                     : cover,
                               );
