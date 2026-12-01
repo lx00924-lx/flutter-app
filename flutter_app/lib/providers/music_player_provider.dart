@@ -7,7 +7,9 @@ import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
 
+import '../models/music_playlist.dart';
 import '../models/music_track.dart';
 import '../services/artwork_reader.dart';
 import '../services/desktop_lyrics_service.dart';
@@ -1385,5 +1387,139 @@ class MusicPlayerProvider extends ChangeNotifier {
     _noisySub = null;
     unawaited(_player.dispose());
     super.dispose();
+  }
+
+  // ---------------------------------------------------------------- 歌单
+  //
+  // 用户 2026-12-01 的需求：
+  // > 「歌单可以选择云端或者本地歌曲到歌单，播放列表点击歌单就播放歌单，
+  // >   点击云端的歌就放云端的，点击本地的就选择本地那个文件夹的，
+  // >   歌单封面名称可以自定义，没有的话就和网易云一样选择一首歌当歌单封面。
+  // >   新建歌单不加占位符，没有内容不允许点击确认」
+
+  List<MusicPlaylist> _playlists = [];
+
+  /// 全部歌单（按创建时间倒序）。
+  List<MusicPlaylist> get playlists => _playlists;
+
+  /// 从存储里重读歌单。曲库初始化后调一次，之后每次改动就地更新。
+  void reloadPlaylists() {
+    _playlists = _library.loadPlaylists();
+    notifyListeners();
+  }
+
+  Future<void> _persistPlaylists() async {
+    await _library.savePlaylists(_playlists);
+    notifyListeners();
+  }
+
+  MusicPlaylist? playlistById(String id) {
+    for (final p in _playlists) {
+      if (p.id == id) return p;
+    }
+    return null;
+  }
+
+  /// 歌单里**还活着**的歌（按歌单顺序，跳过已删除的）。
+  ///
+  /// ⚠️ 必须过滤：歌单存的是 id，歌可能已经从曲库删了。
+  /// 不过滤的话「点歌单播放」会拿到死链，第一条就播不出来。
+  List<MusicTrack> playlistTracks(MusicPlaylist playlist) {
+    final byId = {for (final t in _tracks) t.id: t};
+    return playlist.trackIds
+        .map((id) => byId[id])
+        .whereType<MusicTrack>()
+        .toList();
+  }
+
+  /// 新建歌单。
+  ///
+  /// [trackIds] 为空时**直接返回 null，不创建** —— 用户明确要求
+  /// 「没有内容不允许点击确认」。这里也挡一道，别让空歌单进库
+  /// （UI 挡住是一层，数据层再挡一层，否则别处调进来还是会漏）。
+  Future<MusicPlaylist?> createPlaylist({
+    required String name,
+    required List<String> trackIds,
+    String coverTrackId = '',
+  }) async {
+    final cleanName = name.trim();
+    final ids = trackIds.where((id) => id.trim().isNotEmpty).toList();
+    if (cleanName.isEmpty || ids.isEmpty) return null;
+
+    final now = DateTime.now();
+    final playlist = MusicPlaylist(
+      id: const Uuid().v4(),
+      name: cleanName,
+      trackIds: ids,
+      coverTrackId: coverTrackId,
+      createdAt: now,
+      updatedAt: now,
+    );
+    _playlists = [playlist, ..._playlists];
+    await _persistPlaylists();
+    return playlist;
+  }
+
+  Future<void> renamePlaylist(String id, String name) async {
+    final clean = name.trim();
+    if (clean.isEmpty) return;
+    final idx = _playlists.indexWhere((p) => p.id == id);
+    if (idx < 0) return;
+    final list = [..._playlists];
+    list[idx] = list[idx].copyWith(name: clean, updatedAt: DateTime.now());
+    _playlists = list;
+    await _persistPlaylists();
+  }
+
+  /// 指定用哪首歌的封面（传空串 = 回到「自动取第一首」）。
+  Future<void> setPlaylistCover(String id, String trackId) async {
+    final idx = _playlists.indexWhere((p) => p.id == id);
+    if (idx < 0) return;
+    final list = [..._playlists];
+    list[idx] = list[idx].copyWith(
+      coverTrackId: trackId,
+      updatedAt: DateTime.now(),
+    );
+    _playlists = list;
+    await _persistPlaylists();
+  }
+
+  Future<void> addTrackToPlaylist(String playlistId, String trackId) async {
+    final idx = _playlists.indexWhere((p) => p.id == playlistId);
+    if (idx < 0) return;
+    final list = [..._playlists];
+    list[idx] = list[idx].withTrack(trackId);
+    _playlists = list;
+    await _persistPlaylists();
+  }
+
+  Future<void> removeTrackFromPlaylist(
+      String playlistId, String trackId) async {
+    final idx = _playlists.indexWhere((p) => p.id == playlistId);
+    if (idx < 0) return;
+    final list = [..._playlists];
+    list[idx] = list[idx].withoutTrack(trackId);
+    _playlists = list;
+    await _persistPlaylists();
+  }
+
+  Future<void> deletePlaylist(String id) async {
+    _playlists = _playlists.where((p) => p.id != id).toList();
+    await _persistPlaylists();
+  }
+
+  /// 点歌单播放：**设队列 → 从第一首开始**。
+  ///
+  /// 用户要的「点歌单就播放歌单」= 队列就是整个歌单，
+  /// 之后的下一首/随机/沉浸页滑动都在这条队列里走。
+  Future<void> playPlaylist(MusicPlaylist playlist) async {
+    final items = playlistTracks(playlist);
+    if (items.isEmpty) {
+      _error = '这个歌单里的歌都不在了';
+      notifyListeners();
+      return;
+    }
+    setQueue(items, label: '歌单：${playlist.name}');
+    await playTrack(items.first);
   }
 }

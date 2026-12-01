@@ -6,6 +6,7 @@ import 'package:hive/hive.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:uuid/uuid.dart';
 
+import '../models/music_playlist.dart';
 import '../models/music_track.dart';
 
 /// 曲库：管理曲目清单与文件选择，**不参与播放**。
@@ -83,6 +84,38 @@ class MusicLibraryService {
     await _box?.put(
       _serverTracksKey,
       tracks.map((track) => track.toMap()).toList(),
+    );
+  }
+
+  // ------------------------------------------------------------------ 歌单
+  //
+  // 用户 2026-12-01：「歌单可以选择云端或者本地歌曲到歌单…歌单封面名称可以自定义」。
+  //
+  // 存在同一个 box 的另一个 key 里（不新建 box）：
+  // 歌单和曲库的生命周期一样长（一起清、一起备份），分开放反而容易不同步。
+
+  static const _playlistsKey = 'playlists';
+
+  /// 读全部歌单（按创建时间倒序 —— 新建的排最前，和网易云一致）。
+  List<MusicPlaylist> loadPlaylists() {
+    final value = _box?.get(_playlistsKey);
+    if (value is! List) return [];
+    final out = <MusicPlaylist>[];
+    for (final item in value) {
+      if (item is Map) {
+        final p = MusicPlaylist.fromMap(item);
+        if (p != null) out.add(p);
+      }
+    }
+    out.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    return out;
+  }
+
+  Future<void> savePlaylists(List<MusicPlaylist> playlists) async {
+    await init();
+    await _box?.put(
+      _playlistsKey,
+      playlists.map((p) => p.toMap()).toList(),
     );
   }
 
