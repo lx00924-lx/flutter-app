@@ -846,6 +846,10 @@ class _MiniPlayer extends StatelessWidget {
           child: InkWell(
             onTap: hasTrack ? onOpenDetail : null,
           child: GestureDetector(
+            // ⚠️ 必须 opaque：默认 `deferToChild` 时，Row 里图标之间的
+            // 空白区域 hit test 打不穿，从那儿开始上滑就收不到事件 ——
+            // 这正是"迷你条上滑没反应"的原因（用户 2026-12-01 报的）。
+            behavior: HitTestBehavior.opaque,
             // ⚠️ 放在 InkWell 里面：InkWell 只处理 tap，
             // 垂直拖拽交给这里，两者不抢手势。
             // 往上拖 → 展开沉浸页（用户 2026-12-01：
@@ -869,7 +873,7 @@ class _MiniPlayer extends StatelessWidget {
             onVerticalDragEnd: (d) {
               if (!hasTrack) return;
               final v = d.primaryVelocity ?? 0;
-            if (v < -150) onOpenDetail();
+              if (v < -150) onOpenDetail();
             },
           child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
@@ -1724,6 +1728,14 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
     final progress = (_drag / (screenH * 0.5)).clamp(0.0, 1.0);
     final scale = 1.0 - progress * 0.12;
 
+    // LG 的做法（用户 2026-12-01：「lg 拖动某个程度多余ui会隐藏」）：
+    // 往下拖到一定深度，顶栏 / 标题 / 进度 / 控制**全部渐隐**，只留封面。
+    // 这样拖到底时屏幕上只剩封面向下走，背后迷你条自然显出来。
+    //
+    // 用 0.18 屏高做满隐距离：比"收起判定"的 0.25 略短，
+    // 于是"UI 已经全没了"永远早于"松手会收起"，视觉上不会卡在中间态。
+    final uiOpacity = (1.0 - _drag / (screenH * 0.18)).clamp(0.0, 1.0);
+
     if (order.isEmpty || track == null) {
       return const Scaffold(
         backgroundColor: Colors.transparent,
@@ -1803,7 +1815,10 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                 SafeArea(
                   child: Column(
                     children: [
-                      _topBar(context, player, isDark, screenW),
+                      Opacity(
+                        opacity: uiOpacity,
+                        child: _topBar(context, player, isDark, screenW),
+                      ),
                       // 大封面区（PageView 左右滑动切歌）
                       //
                       // ⚠️ **故意不设 `onPageChanged`**（2026-12-01 用户反馈
@@ -1861,9 +1876,17 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                           ),
                         ),
                       ),
-                      _titleBlock(track, isDark),
-                      _progressBlock(player, isDark, screenW),
-                      _controls(player, isDark),
+                      Opacity(
+                        opacity: uiOpacity,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _titleBlock(track, isDark),
+                            _progressBlock(player, isDark, screenW),
+                            _controls(player, isDark),
+                          ],
+                        ),
+                      ),
                       const SizedBox(height: 16),
                     ],
                   ),
@@ -2316,6 +2339,9 @@ class _MarqueeTextState extends State<_MarqueeText>
             text: TextSpan(text: widget.text, style: widget.style),
             maxLines: 1,
             textDirection: Directionality.of(context),
+            // ⚠️ 不带 textScaler 的话，系统字体放大时 TextPainter 量出来
+            // 的宽度比实际渲染窄 → 误判"放得下"→ 永不滚动。
+            textScaler: MediaQuery.textScalerOf(context),
           )..layout();
           _textWidth = tp.width;
         }
