@@ -139,5 +139,33 @@ void main() {
             '不识别的话用户会以为"点了没反应"——需要在 UI 引导去系统设置。',
       );
     });
+
+    test('注释里记录的是查证过的事实，不是猜测', () {
+      // ⚠️ 这条是为「以后有人看到注释觉得啰嗦就删掉」准备的。
+      //
+      // 2026-12-01 查了 permission_handler_android-12.1.0 的源码：
+      // - PermissionUtils.java:346-351 → PERMISSION_GROUP_AUDIO 只在
+      //   SDK_INT >= TIRAMISU 时才加 READ_MEDIA_AUDIO，Android 12 上是空列表
+      // - PermissionManager.java:368-387 → names 为空时直接回 DENIED
+      //   （不弹窗、不抛异常）
+      //
+      // 这些是**确定的源码事实**。注释里留着它们，是为了让下一个人不用
+      // 重新翻 Java 源码也能知道"为什么必须试两个"。
+      final raw = File('lib/services/music_library_service.dart')
+          .readAsStringSync();
+      expect(
+        raw.contains('PermissionUtils.java'),
+        isTrue,
+        reason: '注释里丢了 permission_handler 的源码出处（PermissionUtils.java）。\n'
+            '那是"Android 12 上 Permission.audio 拿不到"这个结论的依据，'
+            '删了以后就只能靠猜。',
+      );
+      expect(
+        raw.contains('PermissionManager.java'),
+        isTrue,
+        reason: '注释里丢了 PermissionManager.java 的出处。\n'
+            '它证明空权限列表会静默返回 denied（不抛异常）。',
+      );
+    });
   });
 }

@@ -176,13 +176,25 @@ class MusicLibraryService {
     // ## ⚠️ 两个权限要**各自独立**地试，不能串在一个 try 里
     //
     // `READ_MEDIA_AUDIO`（`Permission.audio`）是 **Android 13 / SDK 33** 才引入的。
-    // 用户的 V60 是 **Android 12 / SDK 31** —— 那里根本没有这个权限，
-    // `Permission.audio.request()` 可能抛异常。
+    // 用户的 V60 是 **Android 12 / SDK 31**，那里这个权限**根本不存在**。
     //
-    // 第一版写成一个 try 包住两步，异常会被最外层 catch 吃掉、直接
-    // `return false`，**兜底的 `Permission.storage` 永远轮不到执行** ——
-    // 结果就是"在他手机上永远拿不到权限、而且提示说没权限"。
-    // 所以这里必须分别 try：audio 失败/抛异常都继续试 storage。
+    // 2026-12-01 查了 `permission_handler_android-12.1.0` 的源码，把行为钉死了
+    // （别再靠猜）：
+    //
+    // - `PermissionUtils.java:346-351`：`PERMISSION_GROUP_AUDIO` 只在
+    //   `SDK_INT >= TIRAMISU` 时才把 `READ_MEDIA_AUDIO` 加进 permissionNames；
+    //   **Android 12 上加进去的是空列表**。
+    // - `PermissionManager.java:368-387`：names 为空时直接
+    //   `requestResults.put(permission, PERMISSION_STATUS_DENIED)` 再 `continue`
+    //   —— **不弹窗、不抛异常，静默返回 denied**。
+    //
+    // 所以准确的说法是：`Permission.audio.request()` 在 Android 12 上
+    // **静默失败**（不是抛异常）。
+    //
+    // 但**结论不变**：第一版写成一个 try 包住两步，而 `_tryPermission` 里的
+    // catch 会把"抛异常"变成 `return false`；更糟的是即使不抛，audio 返回
+    // denied 后如果逻辑写成"失败就 return"，`Permission.storage` 一样轮不到执行。
+    // 所以必须**各自独立**地试，两个都跑完才算失败。
     final audioResult = await _tryPermission(() => Permission.audio);
     if (audioResult) {
       lastPermissionDenied = false;
