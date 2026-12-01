@@ -1805,7 +1805,10 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                       // 歌就换了 —— 手感是"滑到哪儿它就自己跳"。
                       // 改成听 `ScrollEndNotification`：**松手、页面停稳之后**
                       // 才提交切歌。
+                      // 封面区 : 下方 = 1 : 1.1
+                      // （LG sliding_player 里 player_screen_*_weight 的实测值）
                       Expanded(
+                        flex: 10,
                         child: NotificationListener<ScrollEndNotification>(
                           onNotification: (n) {
                             _commitVisiblePage();
@@ -1859,10 +1862,15 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                           ),
                         ),
                       ),
-                      Opacity(
-                        opacity: uiOpacity,
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
+                      // 下方（信息 + 控制）= weight 1.1；内部 标题区:控制区 = 22 : 36
+                      Expanded(
+                        flex: 11,
+                        child: Opacity(
+                          opacity: uiOpacity,
+                          child: Column(
+                          // LG 那边这块是 RelativeLayout(gravity=bottom) —— 内容**贴底**。
+                          // 所以我不能用 mainAxisSize: min（那只会在顶部堆着）。
+                          mainAxisAlignment: MainAxisAlignment.end,
                           children: [
                             _titleBlock(track, isDark),
                             const SizedBox(height: 6),
@@ -1873,6 +1881,7 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                             const SizedBox(height: 18),
                             _progressBlock(player, isDark, screenW),
                           ],
+                        ),
                         ),
                       ),
                       const SizedBox(height: 16),
