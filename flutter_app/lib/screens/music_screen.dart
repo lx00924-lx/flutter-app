@@ -1617,6 +1617,35 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
     );
   }
 
+  /// 手指松开、页面停稳之后，才把"现在停在哪一页"提交成切歌。
+  ///
+  /// ## 为什么不用 `onPageChanged`（2026-12-01 用户反馈）
+  ///
+  /// > 「滑动没有松手也切换歌曲了」
+  ///
+  /// `onPageChanged` 是**页面滚过一半就触发**的 —— 手指还按着屏幕、只是滑过了
+  /// 中线，歌就换了。手感是"滑到哪儿它自己就跳"，不是用户选的。
+  ///
+  /// 现在挂在 `ScrollEndNotification` 上：松手、惯性滚动停稳，才提交一次。
+  ///
+  /// ⚠️ `animateToPage`（点「下一首」触发的那个同步）结束时也会发
+  /// `ScrollEndNotification` —— 那时目标歌 == 当前歌，下面的守卫直接返回，
+  /// 不会重复播放。
+  void _commitVisiblePage() {
+    if (_syncingPage) return;
+    final page = _pageCtrl?.page?.round();
+    if (page == null) return;
+    final player = context.read<MusicPlayerProvider>();
+    final order = player.currentOrder;
+    if (page < 0 || page >= order.length) return;
+    final target = order[page];
+    if (target.id == player.currentTrack?.id) return;
+    _syncingPage = true;
+    player.playTrack(target).whenComplete(() {
+      _syncingPage = false;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final player = context.watch<MusicPlayerProvider>();
@@ -1697,46 +1726,47 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
             scale: scale,
             child: Stack(
               children: [
-                // 背景：当前封面铺满 + 高斯模糊感（用暗色蒙版代替模糊，
-                // 省一个 BackdropFilter —— 它在低端机上很贵）。
-                _Backdrop(
-                  cover: player.artwork,
-                  isDark: isDark,
-                ),
+                // 背景：**纯色**，跟 LG 截图一致（2026-12-01 对比后改）。
+                // LG 的沉浸页背景就是一片纯色，不铺封面 —— 沉浸感来自那张大封面。
+                ColoredBox(color: Theme.of(context).scaffoldBackgroundColor),
                 SafeArea(
                   child: Column(
                     children: [
                       _topBar(context, player, isDark, screenW),
                       // 大封面区（PageView 左右滑动切歌）
+                      //
+                      // ⚠️ **故意不设 `onPageChanged`**（2026-12-01 用户反馈
+                      // 「滑动没有松手也切换歌曲了」）：
+                      // `onPageChanged` 是页面滚过一半就触发的，手指还按着屏幕
+                      // 歌就换了 —— 手感是"滑到哪儿它就自己跳"。
+                      // 改成听 `ScrollEndNotification`：**松手、页面停稳之后**
+                      // 才提交切歌。
                       Expanded(
-                        child: PageView.builder(
-                          controller: ctrl,
-                          itemCount: order.length,
-                          onPageChanged: (i) {
-                            if (_syncingPage) return;
-                            if (i < 0 || i >= order.length) return;
-                            final target = order[i];
-                            if (target.id == player.currentTrack?.id) return;
-                            _syncingPage = true;
-                            player.playTrack(target).whenComplete(() {
-                              _syncingPage = false;
-                            });
+                        child: NotificationListener<ScrollEndNotification>(
+                          onNotification: (n) {
+                            _commitVisiblePage();
+                            return false;
                           },
-                          itemBuilder: (_, i) {
-                            final t = order[i];
-                            final isCurrent = t.id == track.id;
-                            return Padding(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 10, vertical: 8),
-                              child: _BigCover(
-                                // 只有当前那一页才有图（provider 只缓存当前歌的封面）
-                                art: isCurrent ? player.artwork : null,
-                                accent: isDark
-                                    ? const Color(0xFF7DD3FC)
-                                    : const Color(0xFF0284C7),
-                              ),
-                            );
-                          },
+                          child: PageView.builder(
+                            controller: ctrl,
+                            itemCount: order.length,
+                            itemBuilder: (_, i) {
+                              final t = order[i];
+                              return Padding(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 10, vertical: 8),
+                                child: _CoverArt(
+                                  // 每页自己读自己的封面（读不到就退回
+                                  // 当前播放的封面）—— 见 [_CoverArt] 的注释。
+                                  path: t.isServer ? '' : t.path,
+                                  fallback: player.artwork,
+                                  accent: isDark
+                                      ? const Color(0xFF7DD3FC)
+                                      : const Color(0xFF0284C7),
+                                ),
+                              );
+                            },
+                          ),
                         ),
                       ),
                       _titleBlock(track, isDark),
@@ -1946,84 +1976,107 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
   }
 }
 
-/// 沉浸页背景：当前封面铺满 + 暗色蒙版。
+
+/// 沉浸页的大封面（方形）。
 ///
-/// ⚠️ 没用 `BackdropFilter`（真模糊）：那东西在 2C/4T 的老机器上很贵，
-/// 而这里只要"有封面氛围"就够。真机上这一层是静态图，开销可忽略。
-class _Backdrop extends StatelessWidget {
-  const _Backdrop({required this.cover, required this.isDark});
+/// ## 为什么每页自己读，而不是只用 `player.artwork`（2026-12-01 修）
+///
+/// 用户原话：「沉浸切换下一首的时候有个切换了才显示封面」。
+///
+/// 原因：`player.artwork` **只有当前播放那首的**。翻到相邻页时那一页还不是
+/// "当前歌"，拿不到图 → 显示占位图标；松手切歌后 `_loadArtwork` 才异步解出封面 →
+/// 这时才"刷"地一下换成真图。看着就像"切了之后才显示封面"。
+///
+/// 现在每页自己 `ArtworkReader.read(path)`（**有 60 条 LRU 缓存**，第二次直接命中），
+/// 翻过去时图早就备好了。
+///
+/// [fallback] 再兜一层：读不到（云端歌没本地文件 / 解析失败）时退回当前播放那首的封面，
+/// 而不是一个空占位 —— 翻页时不会闪白块。
+class _CoverArt extends StatefulWidget {
+  const _CoverArt({
+    required this.path,
+    required this.fallback,
+    required this.accent,
+  });
 
-  final Uint8List? cover;
-  final bool isDark;
+  /// 本地文件路径。云端歌传空串（没有本地文件可解析）。
+  final String path;
 
-  @override
-  Widget build(BuildContext context) {
-    final base = isDark ? const Color(0xFF0B1220) : const Color(0xFFF8FAFC);
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        Container(color: base),
-        if (cover != null)
-          Opacity(
-            opacity: isDark ? 0.35 : 0.22,
-            child: Image.memory(
-              cover!,
-              fit: BoxFit.cover,
-              gaplessPlayback: true,
-              errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-            ),
-          ),
-        // 蒙版：让上层的白/黑字在任何封面上都读得清。
-        DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: isDark
-                  ? [
-                      Colors.black.withOpacity(0.55),
-                      Colors.black.withOpacity(0.80),
-                    ]
-                  : [
-                      Colors.white.withOpacity(0.72),
-                      Colors.white.withOpacity(0.92),
-                    ],
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
+  /// 读不到时用哪张图顶上。
+  final Uint8List? fallback;
 
-/// 沉浸页的大封面。
-class _BigCover extends StatelessWidget {
-  const _BigCover({required this.art, required this.accent});
-
-  final Uint8List? art;
   final Color accent;
 
   @override
+  State<_CoverArt> createState() => _CoverArtState();
+}
+
+class _CoverArtState extends State<_CoverArt> {
+  Uint8List? _art;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _CoverArt old) {
+    super.didUpdateWidget(old);
+    if (old.path != widget.path) {
+      _art = null;
+      _load();
+    }
+  }
+
+  void _load() {
+    final p = widget.path;
+    if (p.isEmpty) return;
+    // 丢到事件循环里读：`read()` 是同步的，首次要解析几百 KB 文件头。
+    Future<Uint8List?>(() => ArtworkReader.instance.read(p)).then((art) {
+      if (!mounted || art == null || art.isEmpty) return;
+      setState(() => _art = art);
+    }).catchError((Object _) {});
+  }
+
+  Uint8List? get _shown => _art ?? widget.fallback;
+
+  @override
   Widget build(BuildContext context) {
-    return AspectRatio(
-      aspectRatio: 1,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(18),
-        child: art != null
-            ? Image.memory(
-                art!,
-                fit: BoxFit.cover,
-                gaplessPlayback: true,
-                errorBuilder: (_, __, ___) => _placeholder(),
-              )
-            : _placeholder(),
+    final art = _shown;
+    // 方形（用户 2026-12-01：「封面和 lg 一样方形就行」）。
+    //
+    // ⚠️ ⚠️ **必须包 `Center`** —— 这是 2026-12-01 晚用户第二次指出的：
+    // 「你说是方的但你做的是长方形」。
+    //
+    // 原因：`PageView` 给每页的是**紧约束**（宽高都定死），而 `AspectRatio`
+    // 的实现第一行就是 `if (constraints.isTight) return constraints.smallest;`
+    // —— 紧约束下它**根本不按比例算**，直接把页面的宽高原样交出去。
+    // 于是"1:1"变成了「页宽 × 页高」的长方形。
+    //
+    // 包一层 `Center` 后子级拿到的是 loose 约束（0..max），AspectRatio 才会
+    // 真的按 1:1 算，并在高度不够时缩小宽度。
+    return Center(
+      child: AspectRatio(
+        aspectRatio: 1,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(14),
+          child: art != null
+              ? Image.memory(
+                  art,
+                  fit: BoxFit.cover,
+                  gaplessPlayback: true,
+                  errorBuilder: (_, __, ___) => _placeholder(),
+                )
+              : _placeholder(),
+        ),
       ),
     );
   }
 
   Widget _placeholder() => Container(
-        color: accent.withOpacity(0.10),
-        child: Icon(Icons.album, color: accent, size: 64),
+        color: widget.accent.withOpacity(0.10),
+        child: Icon(Icons.album, color: widget.accent, size: 64),
       );
 }
 
@@ -2045,7 +2098,12 @@ void openImmersivePlayer(BuildContext context) {
   Navigator.of(context).push(
     PageRouteBuilder<void>(
       opaque: false,
-      barrierColor: Colors.black38,
+      // ⚠️ **不要**加 `barrierColor`（2026-12-01 用户反馈）。
+      // 加了半透明黑遮罩之后，往下拖动时露出的那块是「深灰」，
+      // 而背后音乐页是浅色 —— 一眼看出是两层皮，不"顺滑"。
+      // 现在两层底色一样（沉浸页背景取 `Theme.scaffoldBackgroundColor`），
+      // 拖动时看起来像同一张纸在缩放。
+      barrierColor: Colors.transparent,
       transitionDuration: const Duration(milliseconds: 260),
       reverseTransitionDuration: const Duration(milliseconds: 220),
       pageBuilder: (_, __, ___) => const _ImmersivePlayerScreen(),
