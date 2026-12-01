@@ -845,37 +845,16 @@ class _MiniPlayer extends StatelessWidget {
           ),
           child: InkWell(
             onTap: hasTrack ? onOpenDetail : null,
-          child: GestureDetector(
-            // ⚠️ 必须 opaque：默认 `deferToChild` 时，Row 里图标之间的
-            // 空白区域 hit test 打不穿，从那儿开始上滑就收不到事件 ——
-            // 这正是"迷你条上滑没反应"的原因（用户 2026-12-01 报的）。
-            behavior: HitTestBehavior.opaque,
-            // ⚠️ 放在 InkWell 里面：InkWell 只处理 tap，
-            // 垂直拖拽交给这里，两者不抢手势。
-            // 往上拖 → 展开沉浸页（用户 2026-12-01：
-            // 「迷你条页不能往上拖展开沉浸页」）。
-            //
-            // ⚠️ 三个回调必须**都注册**：只写 `onVerticalDragEnd` 的话，
-            // Flutter 虽然也会建 recognizer，但拿不到可靠的位移/速度，
-            // 实测就是"滑了没反应"。`onVerticalDragStart` 用来清零起点。
-            // 往上拖 → 展开沉浸页（用户 2026-12-01：
-            // 「迷你条页不能往上拖展开沉浸页」）。
-            //
-            // ⚠️ `_MiniPlayer` 是 StatelessWidget，**存不了拖拽位移**，
-            // 所以这里不能算 offset。一开始想用 `onVerticalDragUpdate`
-            // 累加位移，发现要么把它改成 StatefulWidget（改动面变大），
-            // 要么挂个顶层变量（多实例会串）。
-            //
-            // 最后只用**甩速**：`onVerticalDragEnd` 的 `primaryVelocity`
-            // 在手指快速上滑时是负值（向上），这个值本身可靠。
-            // 阈值放到 150 —— 迷你条只有 60dp 高，用户"往上拨一下"
-            // 的速度轻松超过这个数，不会滑不动。
-            onVerticalDragEnd: (d) {
-              if (!hasTrack) return;
-              final v = d.primaryVelocity ?? 0;
-              if (v < -150) onOpenDetail();
-            },
-          child: Padding(
+          // 上滑展开：**跟手**，不是"识别一次手势"。
+          //
+          // 用户 2026-12-01：「上滑有了，你做的好像是手势，和下滑不一样」——
+          // 下滑是拖着走，上滑却是"甩一下才触发"，手感对不上。
+          // `_MiniPlayer` 是 StatelessWidget 存不了位移，所以把这段隔离成
+          // 一个有状态的 [_MiniPlayerDragArea]：它自己记偏移、自己跟手，
+          // 外面的布局完全不用改。
+          child: _MiniPlayerDragArea(
+            onSwipeUp: hasTrack ? onOpenDetail : null,
+            child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
               child: Row(
                 children: [
@@ -1726,7 +1705,10 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
 
     // 往下拖时的视觉反馈：内容跟手下移 + 轻微缩小（让背后露得更多）。
     final progress = (_drag / (screenH * 0.5)).clamp(0.0, 1.0);
-    final scale = 1.0 - progress * 0.12;
+    // 0.22 而不是 0.12：原来只缩 12%，实际拖动时几乎看不出来 ——
+    // 用户 2026-12-01 报「下滑没有封面和按钮动画」。
+    // 现在拖到底缩到 0.78，配合下方的 UI 渐隐，变化就明显了。
+    final scale = 1.0 - progress * 0.22;
 
     // LG 的做法（用户 2026-12-01：「lg 拖动某个程度多余ui会隐藏」）：
     // 往下拖到一定深度，顶栏 / 标题 / 进度 / 控制**全部渐隐**，只留封面。
@@ -1734,7 +1716,7 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
     //
     // 用 0.18 屏高做满隐距离：比"收起判定"的 0.25 略短，
     // 于是"UI 已经全没了"永远早于"松手会收起"，视觉上不会卡在中间态。
-    final uiOpacity = (1.0 - _drag / (screenH * 0.18)).clamp(0.0, 1.0);
+    final uiOpacity = (1.0 - _drag / (screenH * 0.15)).clamp(0.0, 1.0);
 
     if (order.isEmpty || track == null) {
       return const Scaffold(
@@ -1882,8 +1864,13 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             _titleBlock(track, isDark),
-                            _progressBlock(player, isDark, screenW),
+                            const SizedBox(height: 6),
+                            // ⚠️ 顺序必须和 LG 一致：**控制在上、进度在下**。
+                            // 2026-12-01 用户：「歌曲图按钮歌名歌手排版也不对，照着抄就行」。
+                            // 之前我写的是「进度 → 控制」，和 LG 正好反了。
                             _controls(player, isDark),
+                            const SizedBox(height: 18),
+                            _progressBlock(player, isDark, screenW),
                           ],
                         ),
                       ),
@@ -2396,6 +2383,65 @@ class _MarqueeTextState extends State<_MarqueeText>
           ),
         );
       },
+    );
+  }
+}
+
+
+/// 迷你条的上滑手势区：**跟手**把迷你条往上推，松手按阈值决定展开还是弹回。
+///
+/// 为什么不直接把 `_MiniPlayer` 改成 StatefulWidget：它被三处地方用，
+/// 改成 Stateful 要动构造签名和所有调用点。这里只隔离手势这一小块，
+/// 外层布局一行都不用改。
+///
+/// ## 判定
+///
+/// 「拖过 24dp」**或**「向上甩速 > 300」就展开 —— 和沉浸页下滑收起的
+/// 判定风格保持一致（位移 + 甩速双条件），只是方向相反。
+class _MiniPlayerDragArea extends StatefulWidget {
+  const _MiniPlayerDragArea({required this.child, this.onSwipeUp});
+
+  final Widget child;
+
+  /// 为空表示当前没有歌，手势不响应（和 `onTap` 的可用性对齐）。
+  final VoidCallback? onSwipeUp;
+
+  @override
+  State<_MiniPlayerDragArea> createState() => _MiniPlayerDragAreaState();
+}
+
+class _MiniPlayerDragAreaState extends State<_MiniPlayerDragArea> {
+  /// 当前往上推了多少（负数向上）。松手弹回 0。
+  double _dy = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      // ⚠️ 必须 opaque：Row 里图标之间的空白 hit test 打不穿，
+      // 从那儿开始上滑就收不到事件（这正是之前"上滑没反应"的根因）。
+      behavior: HitTestBehavior.opaque,
+      onVerticalDragUpdate: (d) {
+        if (widget.onSwipeUp == null) return;
+        // 只允许往上推；上限 72dp —— 再高就盖住上面的列表了。
+        setState(() {
+          _dy = (_dy + d.delta.dy).clamp(-72.0, 0.0);
+        });
+      },
+      onVerticalDragEnd: (d) {
+        final target = widget.onSwipeUp;
+        if (target == null) return;
+        final velocity = d.primaryVelocity ?? 0;
+        final shouldOpen = _dy < -24 || velocity < -300;
+        setState(() => _dy = 0);
+        if (shouldOpen) target();
+      },
+      onVerticalDragCancel: () {
+        if (_dy != 0) setState(() => _dy = 0);
+      },
+      child: Transform.translate(
+        offset: Offset(0, _dy),
+        child: widget.child,
+      ),
     );
   }
 }
