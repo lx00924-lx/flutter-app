@@ -1592,24 +1592,29 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
   /// 后者可能让 PageView 被重建 —— 加个标记避免自己触发自己。
   bool _syncingPage = false;
 
+  /// 上一次把 PageView 同步到哪首歌了。
+  ///
+  /// 用来区分「歌真的变了」和「同一首歌又通知了一次」——
+  /// 后者在播放进度每秒更新时会发生几十次，不做这个判断会疯狂 animate。
+  String? _lastSyncedTrackId;
+
   @override
   void dispose() {
     _pageCtrl?.dispose();
     super.dispose();
   }
 
-  /// 首次按当前歌的位置建 PageController；之后曲库变了才重建。
-  PageController _controllerFor(MusicPlayerProvider player, int count) {
-    final idx = player.currentOrderIndex.clamp(0, count == 0 ? 0 : count - 1);
-    final ctrl = _pageCtrl;
-    if (ctrl == null || ctrl.initialPage != idx) {
-      // 只在"还没有"或"当前歌换到了别的下标"时重建 —— 否则用户滑动时
-      // 每次 notifyListeners 都会把 PageView 拽回去。
-      if (ctrl == null) {
-        _pageCtrl = PageController(initialPage: idx, viewportFraction: 0.8);
-      }
-    }
-    return _pageCtrl!;
+  /// 只在**首次**建 PageController；之后的位置变化由 [build] 里那段同步负责。
+  ///
+  /// ⚠️ 第一版这里写的是 `if (ctrl == null || ctrl.initialPage != idx)`，
+  /// 但内层只处理 `ctrl == null` —— 外层条件成了死代码，还**掩盖了一个真 bug**：
+  /// 点沉浸页的「下一首」按钮时歌换了、PageView 却停在原页，
+  /// 封面和实际在放的歌对不上。修法见 build 里的 `_lastSyncedTrackId`。
+  PageController _ensureController(int initialIndex) {
+    return _pageCtrl ??= PageController(
+      initialPage: initialIndex,
+      viewportFraction: 0.8,
+    );
   }
 
   @override
@@ -1633,7 +1638,32 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
       );
     }
 
-    final ctrl = _controllerFor(player, order.length);
+    final idx =
+        player.currentOrderIndex.clamp(0, order.length == 0 ? 0 : order.length - 1);
+    final ctrl = _ensureController(idx);
+
+    // ## 当前歌变了就把 PageView 跟过去
+    //
+    // 场景：点沉浸页的「下一首」/「上一首」按钮、或从通知栏切歌 ——
+    // 歌换了但 PageView 不会自己动，封面和实际在放的歌就对不上。
+    //
+    // ⚠️ 两个必须的守卫：
+    // - `_syncingPage`：**用户滑动**引起的换歌不要在这里再 animate 一次，
+    //   否则会和手指抢、把页面拽回去。
+    // - `hasClients` / `mounted`：首帧 PageView 还没挂上，直接调会抛。
+    if (!_syncingPage && _lastSyncedTrackId != track.id) {
+      _lastSyncedTrackId = track.id;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !ctrl.hasClients) return;
+        // 已经在那一页了就别动（避免打断正在进行的滑动动画）。
+        if (ctrl.page?.round() == idx) return;
+        ctrl.animateToPage(
+          idx,
+          duration: const Duration(milliseconds: 260),
+          curve: Curves.easeOutCubic,
+        );
+      });
+    }
 
     return Scaffold(
       // 透明背景：拖下去时能看见背后的音乐页（「拖动收起预览」）。
@@ -1644,8 +1674,13 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
         // 纵向和横向在手势竞技场里按首次移动方向分配，能共存。
         onVerticalDragUpdate: (d) {
           // 只允许往下拖（往上拖没有内容可露，直接忽略）。
+          //
+          // ⚠️ 要 clamp 上限：不封顶的话用户一路往下拖能把内容拖出屏幕很远，
+          // 松手弹回时画面会"嗖"地窜回来，看着像 bug。
           final next = _drag + d.delta.dy;
-          setState(() => _drag = next < 0 ? 0 : next);
+          setState(() {
+            _drag = next < 0 ? 0 : (next > screenH * 0.9 ? screenH * 0.9 : next);
+          });
         },
         onVerticalDragEnd: (d) {
           final thresh = screenH * 0.25;
