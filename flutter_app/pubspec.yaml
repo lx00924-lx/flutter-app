@@ -41,6 +41,12 @@ dependencies:
   flutter_animate: ^4.5.0
   path_provider: ^2.1.3
   file_picker: ^8.0.3
+  # 运行时权限（Android 12 的 READ_EXTERNAL_STORAGE / 13+ 的 READ_MEDIA_AUDIO）。
+  # MIT。用户 2026-11-29 已批准这个依赖，但当时**没有真正加进来** ——
+  # 结果音乐导入从来没申请过存储权限：manifest 里声明了，运行时却从不请求，
+  # 于是「选文件夹」拿到真实路径后 existsSync() 为假、直接 return []，
+  # 表现就是「选择本地歌曲有问题」（2026-11-30 他报的第 6 条）。
+  permission_handler: ^11.3.1
   image_picker: ^1.1.2
   # 纯 Dart 图像编解码：头像/背景图在**上传前**压成小尺寸 JPEG。
   # 为什么必须压：这些字段跟着设置上云，历史上一张头像 base64 达 6.14 MB，

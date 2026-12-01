@@ -244,10 +244,16 @@ class MusicPlayerProvider extends ChangeNotifier {
   // ---------------------------------------------------------------- 曲库操作
 
   /// 从设备上选文件加入曲库（只记路径，不复制音频）。
+  /// 逐首挑选本地音乐。
+  ///
+  /// 2026-12-01：加了「先申请读音频权限」这一步。没权限时 [importFiles] 会
+  /// 立刻返回空，而 UI 需要知道那是**权限问题**而不是"没有文件"——
+  /// 所以这里把 `lastPermissionDenied` 透出去（见 [permissionDenied]）。
   Future<void> importFiles() async {
     if (_busy) return;
     _clearError();
     _busy = true;
+    _permissionDenied = false;
     notifyListeners();
     try {
       final added = await _library.pickAudioFiles();
@@ -260,6 +266,7 @@ class MusicPlayerProvider extends ChangeNotifier {
       // 云盘里读不到的文件 / 全是已导入过的），屏幕上**什么都不会发生**。
       // 这正是他 2026-11-30 报「选择本地歌曲有问题」时那种"点了没反应"的观感。
       _lastImportCount = added.length;
+      _permissionDenied = _library.lastPermissionDenied == true;
     } catch (e) {
       _error = '选择音乐失败：$e';
       debugPrint('[Music] import failed: $e');
@@ -275,6 +282,7 @@ class MusicPlayerProvider extends ChangeNotifier {
     if (_busy) return;
     _clearError();
     _busy = true;
+    _permissionDenied = false;
     notifyListeners();
     try {
       final added = await _library.pickAudioFolder();
@@ -284,6 +292,7 @@ class MusicPlayerProvider extends ChangeNotifier {
       } else {
         _lastImportCount = 0;
       }
+      _permissionDenied = _library.lastPermissionDenied == true;
     } catch (e) {
       _error = '导入文件夹失败：$e';
       debugPrint('[Music] importFolder failed: $e');
@@ -300,6 +309,14 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 否则他会以为功能坏了。
   int get lastImportCount => _lastImportCount;
   int _lastImportCount = 0;
+
+  /// 上一次导入是不是**因为没权限**而失败。
+  ///
+  /// UI 必须把「没权限」和「没有文件」分开说 —— 两者都表现为"一首都没进来"，
+  /// 但一个是去设置里开权限、一个是换文件夹，处置完全不同。
+  /// 这也是本项目反复强调的：不要让不同原因共用同一句含糊提示。
+  bool get permissionDenied => _permissionDenied;
+  bool _permissionDenied = false;
 
   /// 把本地文件传到服务器曲库。
   /// 传上去之后那首歌就从"本地文件"变成"服务器曲目"（另一条记录），

@@ -1,7 +1,9 @@
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:hive/hive.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/music_track.dart';
@@ -88,6 +90,8 @@ class MusicLibraryService {
     // FilePicker 返回前后都可能触发异步回调；先确保 Hive 已打开，
     // 否则首次从聊天页导入时 loadTracks() 会读到空库。
     await init();
+    final granted = await ensureAudioPermission();
+    if (!granted) return const [];
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: _audioExtensions.toList(),
@@ -126,12 +130,81 @@ class MusicLibraryService {
   /// 返回**新增的**那些（已存在同路径的会跳过，不会重复入库）。
   Future<List<MusicTrack>> pickAudioFolder() async {
     await init();
+    final granted = await ensureAudioPermission();
+    if (!granted) return const [];
     // `getDirectoryPath` 而不是 `pickFiles(type: directory)`：后者在
     // file_picker 里只有在 `FileType.directory` 且非多选时才给路径，
     // 且部分平台会返回 null。`getDirectoryPath` 语义更直接。
     final dir = await FilePicker.platform.getDirectoryPath();
     if (dir == null || dir.trim().isEmpty) return [];
     return importFolder(dir);
+  }
+
+  /// 最近一次权限申请的结果，供 UI 区分「用户拒绝」和「没有文件」。
+  ///
+  /// `null` = 还没申请过；`true` = 已授予；`false` = 被拒绝（或永久拒绝）。
+  bool? lastPermissionDenied;
+
+  /// 确保拿到了读音频所需的运行时权限。
+  ///
+  /// ## 为什么必须有这一步（2026-12-01 查出的真根因）
+  ///
+  /// `AndroidManifest.xml` 里**一直**声明着 `READ_MEDIA_AUDIO` /
+  /// `READ_EXTERNAL_STORAGE`，但代码里**从来没有申请过** —— 声明 ≠ 授予。
+  /// `permission_handler` 这个依赖用户 2026-11-29 就批准了，却一直没加进
+  /// `pubspec.yaml`，所以也没有任何申请入口。
+  ///
+  /// 后果很具体（Android 13+ / targetSdk 36）：
+  /// - 「选文件夹」`getDirectoryPath` 返回的是真实路径（如
+  ///   `/storage/emulated/0/Music`），没有权限时 `Directory.existsSync()`
+  ///   **返回 false** → [importFolder] 第 146 行 `if (!root.existsSync()) return [];`
+  ///   → 静默返回空 → 用户看到「选了文件夹但没反应」。
+  /// - 「逐首挑」走 SAF 理论上能拿到可读的缓存副本，但某些来源
+  ///   （云盘 / 部分文件管理器）同样读不到，被 `existsSync()` 静默跳过。
+  ///
+  /// 这正是他 2026-11-30 报的第 6 条「**选择本地歌曲有问题**」。
+  ///
+  /// ## 返回 false 时**必须让 UI 说出来**
+  ///
+  /// 静默返回 `[]` 会让问题看起来像"没有文件"，而真因是"没权限" ——
+  /// 这正是本项目一直在防的那类静默失败。
+  Future<bool> ensureAudioPermission() async {
+    if (kIsWeb) return true;
+    // 桌面端读本地文件不需要这套 Android 权限。
+    if (!Platform.isAndroid) return true;
+
+    try {
+      // Android 13+ 用 Permission.audio（READ_MEDIA_AUDIO）；
+      // 12 及以下 permission_handler 会自动映射到 READ_EXTERNAL_STORAGE。
+      var status = await Permission.audio.status;
+      if (status.isGranted) {
+        lastPermissionDenied = false;
+        return true;
+      }
+      status = await Permission.audio.request();
+      if (status.isGranted) {
+        lastPermissionDenied = false;
+        return true;
+      }
+
+      // 低版本兜底：老系统上 Permission.audio 可能不可用，退回 storage。
+      final storage = await Permission.storage.request();
+      if (storage.isGranted) {
+        lastPermissionDenied = false;
+        return true;
+      }
+
+      lastPermissionDenied = true;
+      debugPrint('[MusicLibrary] 读音频权限被拒绝: audio=$status storage=$storage');
+      return false;
+    } catch (e) {
+      // 权限插件在单测 / 桌面端可能抛 MissingPluginException。
+      // 这里**不静默放行**：真机上的异常同样意味着"读不到文件"，
+      // 放行只会让后续 existsSync 静默失败，症状更难查。
+      lastPermissionDenied = true;
+      debugPrint('[MusicLibrary] 申请读音频权限失败: $e');
+      return false;
+    }
   }
 
   /// 递归扫描 [dirPath] 下的音频并入库。**供 [pickAudioFolder] 与测试调用。**

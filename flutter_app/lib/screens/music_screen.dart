@@ -266,6 +266,10 @@ class _MusicScreenState extends State<MusicScreen> {
     final String msg;
     if (player.error != null) {
       msg = player.error!;
+    } else if (player.permissionDenied) {
+      // ⚠️ 这一支必须单独说：没权限和"没有文件"表现完全一样（都是一首没进来），
+      // 但处置完全不同 —— 一个要去系统设置里开权限，一个要换文件夹。
+      msg = '没有读取音频的权限，请在系统设置里允许「音乐和音频」访问后重试';
     } else if (added > 0) {
       msg = '已导入 $added 首';
     } else if (added == 0 && player.lastImportCount == 0) {
@@ -295,6 +299,8 @@ class _MusicScreenState extends State<MusicScreen> {
     final String msg;
     if (player.error != null) {
       msg = player.error!;
+    } else if (player.permissionDenied) {
+      msg = '没有读取音频的权限，请在系统设置里允许「音乐和音频」访问后重试';
     } else if (added > 0) {
       msg = '已导入 $added 首';
     } else {
