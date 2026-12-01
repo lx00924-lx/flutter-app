@@ -1108,10 +1108,37 @@ class MusicPlayerProvider extends ChangeNotifier {
   ///
   /// 用 `LinkedHashMap` 的插入序（Dart 的 Map 字面量天然保序）——
   /// 按曲库里的先后分组，不会每次重建都跳来跳去。
-  Map<String, List<MusicTrack>> get tracksByFolder {
+  Map<String, List<MusicTrack>> get tracksByFolder =>
+      groupTracksByFolder(_tracks);
+
+  /// 分组逻辑的纯函数版（可测）。
+  ///
+  /// 抽出来是为了能直接测分组规则 —— 这些规则用户一眼就能看出对不对
+  /// （文件夹列表错乱是最显眼的那类问题），但原来的实现内联在 getter 里，
+  /// 只能靠"跑起来看看"。
+  ///
+  /// ## 三条规则（都有测试）
+  ///
+  /// 1. `folderName` 为空的（歌直接放在根目录）归到 [othersLabel]。
+  /// 2. 服务器曲目归到 `MusicTrack.serverFolderLabel`（「服务器曲库」）。
+  ///    —— 这条由 `MusicTrack.folderName` 自己保证，这里只透传。
+  /// 3. **不同父目录下的同名文件夹会合并成一个条目。**
+  ///
+  /// ⚠️ 第 3 条是**已知取舍，不是 bug**：`MusicTrack.folderName` 只取最后一级
+  /// 目录名（完整路径又长又含用户名，显示在列表里没意义）。所以
+  /// `/music/周杰伦/a.mp3` 和 `/backup/周杰伦/b.mp3` 会合并成一组「周杰伦」。
+  ///
+  /// 要区分得改成「相对路径分组」，但那会让列表标题变成
+  /// `周杰伦 (music)` 这种 —— 比偶尔合并更难看。等真有人报"两个同名文件夹
+  /// 混在一起"再说。
+  @visibleForTesting
+  static Map<String, List<MusicTrack>> groupTracksByFolder(
+    List<MusicTrack> tracks, {
+    String othersLabel = '其他',
+  }) {
     final grouped = <String, List<MusicTrack>>{};
-    for (final t in _tracks) {
-      final key = t.folderName.isEmpty ? '其他' : t.folderName;
+    for (final t in tracks) {
+      final key = t.folderName.isEmpty ? othersLabel : t.folderName;
       (grouped[key] ??= <MusicTrack>[]).add(t);
     }
     return grouped;
