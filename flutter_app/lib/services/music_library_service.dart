@@ -173,36 +173,53 @@ class MusicLibraryService {
     // 桌面端读本地文件不需要这套 Android 权限。
     if (!Platform.isAndroid) return true;
 
+    // ## ⚠️ 两个权限要**各自独立**地试，不能串在一个 try 里
+    //
+    // `READ_MEDIA_AUDIO`（`Permission.audio`）是 **Android 13 / SDK 33** 才引入的。
+    // 用户的 V60 是 **Android 12 / SDK 31** —— 那里根本没有这个权限，
+    // `Permission.audio.request()` 可能抛异常。
+    //
+    // 第一版写成一个 try 包住两步，异常会被最外层 catch 吃掉、直接
+    // `return false`，**兜底的 `Permission.storage` 永远轮不到执行** ——
+    // 结果就是"在他手机上永远拿不到权限、而且提示说没权限"。
+    // 所以这里必须分别 try：audio 失败/抛异常都继续试 storage。
+    final audioResult = await _tryPermission(() => Permission.audio);
+    if (audioResult) {
+      lastPermissionDenied = false;
+      return true;
+    }
+
+    final storageResult = await _tryPermission(() => Permission.storage);
+    if (storageResult) {
+      lastPermissionDenied = false;
+      return true;
+    }
+
+    lastPermissionDenied = true;
+    debugPrint('[MusicLibrary] 读音频权限未获得（audio / storage 都不行）');
+    return false;
+  }
+
+  /// 试一个权限：先看状态，没授予就申请。**抛异常一律当"不授予"**，不外抛。
+  ///
+  /// 抽出来是为了让两个权限互不影响 —— 见 [ensureAudioPermission] 里那段注释，
+  /// 串在一个 try 里会让第一个的异常吞掉第二个的机会。
+  Future<bool> _tryPermission(Permission Function() which) async {
     try {
-      // Android 13+ 用 Permission.audio（READ_MEDIA_AUDIO）；
-      // 12 及以下 permission_handler 会自动映射到 READ_EXTERNAL_STORAGE。
-      var status = await Permission.audio.status;
-      if (status.isGranted) {
-        lastPermissionDenied = false;
-        return true;
+      final perm = which();
+      final status = await perm.status;
+      if (status.isGranted) return true;
+      // 永久拒绝时 request 不会再弹窗（Android 行为），直接返回当前状态。
+      if (status.isPermanentlyDenied) {
+        debugPrint('[MusicLibrary] $perm 已被永久拒绝，需要去系统设置里手动开');
+        return false;
       }
-      status = await Permission.audio.request();
-      if (status.isGranted) {
-        lastPermissionDenied = false;
-        return true;
-      }
-
-      // 低版本兜底：老系统上 Permission.audio 可能不可用，退回 storage。
-      final storage = await Permission.storage.request();
-      if (storage.isGranted) {
-        lastPermissionDenied = false;
-        return true;
-      }
-
-      lastPermissionDenied = true;
-      debugPrint('[MusicLibrary] 读音频权限被拒绝: audio=$status storage=$storage');
-      return false;
+      final after = await perm.request();
+      return after.isGranted;
     } catch (e) {
-      // 权限插件在单测 / 桌面端可能抛 MissingPluginException。
-      // 这里**不静默放行**：真机上的异常同样意味着"读不到文件"，
-      // 放行只会让后续 existsSync 静默失败，症状更难查。
-      lastPermissionDenied = true;
-      debugPrint('[MusicLibrary] 申请读音频权限失败: $e');
+      // 单测 / 桌面端会 MissingPluginException；Android 12 上请求
+      // READ_MEDIA_AUDIO 也可能抛。都当"这个权限拿不到"，继续试下一个。
+      debugPrint('[MusicLibrary] 申请权限 ${which()} 失败: $e');
       return false;
     }
   }
