@@ -72,15 +72,8 @@ class _MusicScreenState extends State<MusicScreen>
           //
           // 判断留谁的标准：**一次听歌会用到的**留在外面，
           // 「整理曲库/往服务器搬东西」这种低频的收进菜单。
-          IconButton(
-            tooltip: '歌词',
-            icon: Icon(
-              player.lyrics.isEmpty
-                  ? Icons.subtitles_off_outlined
-                  : Icons.subtitles_outlined,
-            ),
-            onPressed: track == null ? null : () => _showLyricsSheet(context),
-          ),
+          // 歌词按钮已移除（用户 2026-12-02：「右上角的那个点击查看歌词不要」）——
+          // 改成**沉浸页单击进入歌词屏**，见 _ImmersivePlayerScreen.onOpenLyrics。
           IconButton(
             // 用户 2026-11-30：歌是按专辑/歌手分文件夹放的，
             // 一首首挑几百次不现实，要能整目录导入。
@@ -183,15 +176,18 @@ class _MusicScreenState extends State<MusicScreen>
           ),
           Expanded(
             // 空曲库时仍允许停在「歌单」页（歌单本身可能已有内容）。
-            child: player.tracks.isEmpty && _tab != 2
+            // 歌单现在是第 0 页（空曲库也该能进去看歌单）
+            child: player.tracks.isEmpty && _tab != 0
                 ? _EmptyMusicLibrary(onImport: () => _importFiles(context))
                 : PageView(
                     controller: _tabCtrl,
                     onPageChanged: (i) => setState(() => _tab = i),
+                    // 顺序必须和 `_MusicTabBar._labels` 一一对应：
+                    // 歌单(0) / 云端(1) / 文件夹(2)
                     children: [
-                      _buildLocalTab(context, player, track, isDark),
-                      _buildCloudTab(context, player, track, isDark),
                       _buildPlaylistTab(player, isDark),
+                      _buildCloudTab(context, player, track, isDark),
+                      _buildLocalTab(context, player, track, isDark),
                     ],
                   ),
           ),
@@ -220,6 +216,7 @@ class _MusicScreenState extends State<MusicScreen>
                 offset: Offset(0, (1 - _sheetProgress) * MediaQuery.of(context).size.height),
                 child: _ImmersivePlayerScreen(
                   coverHidden: _sheetProgress > 0.01 && _sheetProgress < 0.99,
+                  onOpenLyrics: () => _openLyricsScreen(context),
                   onCollapse: () {
                     _sheetCtrl.stop();
                     _sheetCtrl.value = _sheetProgress;
@@ -329,13 +326,19 @@ class _MusicScreenState extends State<MusicScreen>
     final mq = MediaQuery.of(context);
     final availH = mq.size.height - mq.padding.top - mq.padding.bottom;
     final areaH = availH * 10 / 21;
-    final w = mq.size.width - 20;
-    final h = (areaH - 16).clamp(0.0, w);
+    // 封面是**正方形**（`AspectRatio(1)` 套 `Center`），所以边长只有一个数：
+    // 宽度上限（屏宽 - 20）和高度上限（封面区高 - 16）取小。
+    //
+    // ⚠️ 2026-12-02 修：原来写的是 `w = 屏宽-20` 配 `h = clamp(...)`，
+    // 于是当高度更小时（V60 上封面区只有 171dp）返回的是个 **813×171 的扁矩形**。
+    // 飞行封面按这个矩形插值，最后一步就"左右撑满"，`coverT==1` 换回真封面时
+    // 边缘「闪一下」跳到正方形 —— 就是他报的这个现象。
+    final side = (areaH - 16).clamp(0.0, mq.size.width - 20);
     return Rect.fromLTWH(
-      (mq.size.width - w) / 2,
-      mq.padding.top + (areaH - h) / 2,
-      w,
-      h,
+      (mq.size.width - side) / 2,
+      mq.padding.top + (areaH - side) / 2,
+      side,
+      side,
     );
   }
   /// 松手后收口：过半或甩速够就补满，否则退回。
@@ -595,8 +598,34 @@ class _MusicScreenState extends State<MusicScreen>
   ///
   /// 用 `showModalBottomSheet` 而不是新页面：歌词是「看一眼正在唱什么」，
   /// 不是一条独立的导航路径，退出去还得再找音乐页。
-  Future<void> _showLyricsSheet(BuildContext context) =>
-      _openLyricsSheet(context);
+  /// 沉浸页单击 → 整屏歌词页。
+  ///
+  /// 浮层还在底下那条不收起：从歌词屏返回时应该回到沉浸页原样，
+  /// 而不是先掉回音乐页。所以这里只是压一个新路由上去。
+  void _openLyricsScreen(BuildContext context) {
+    Navigator.of(context).push(
+      PageRouteBuilder<void>(
+        opaque: true,
+        transitionDuration: const Duration(milliseconds: 240),
+        pageBuilder: (_, __, ___) => const _LyricsScreen(),
+        // 从下往上淡入，和沉浸页浮层升起的方向一致。
+        transitionsBuilder: (_, anim, __, child) {
+          final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
+          return FadeTransition(
+            opacity: curved,
+            child: SlideTransition(
+              position: Tween<Offset>(
+                begin: const Offset(0, 0.06),
+                end: Offset.zero,
+              ).animate(curved),
+              child: child,
+            ),
+          );
+        },
+      ),
+    );
+  }
+
 }
 
 /// 打开歌词面板。**主页面和播放详情页共用**。
@@ -1263,7 +1292,8 @@ class _MusicTabBar extends StatelessWidget {
   final ValueChanged<int> onChanged;
   final bool isDark;
 
-  static const _labels = ['文件夹', '云端', '歌单'];
+  // 用户 2026-12-02：「导航栏排序为歌单，云端，文件夹」。
+  static const _labels = ['歌单', '云端', '文件夹'];
 
   @override
   Widget build(BuildContext context) {
@@ -1819,7 +1849,14 @@ class _PlaylistDetailScreen extends StatelessWidget {
 /// ⚠️ 为什么必须 `opaque: false`：`MaterialPageRoute` 全屏不透明，
 /// 往下拖动时背后是黑的，「收起预览」根本看不见 —— 那不叫预览。
 class _ImmersivePlayerScreen extends StatefulWidget {
-  const _ImmersivePlayerScreen({this.onCollapse, this.coverHidden = false});
+  const _ImmersivePlayerScreen({
+    this.onCollapse,
+    this.coverHidden = false,
+    this.onOpenLyrics,
+  });
+
+  /// 单击（不是拖）时回调 —— 用户 2026-12-02 要的是「沉浸页单击进入第二屏歌词页」。
+  final VoidCallback? onOpenLyrics;
 
   /// 用户在里面把它往下拖过阈值时回调 —— 由音乐页把浮层收回去。
   ///
@@ -1980,6 +2017,9 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
       // 透明背景：拖下去时能看见背后的音乐页（「拖动收起预览」）。
       backgroundColor: Colors.transparent,
       body: GestureDetector(
+        // 单击 → 进歌词屏。用 onTap 而不是 onTapUp：它会和下面的
+        // onVerticalDrag* 一起进手势竞技场，真拖动时 tap 会被取消（不会误触）。
+        onTap: widget.onOpenLyrics,
         // ⚠️ 用 onVerticalDrag* 而不是 onPan*：
         // PageView 自己要横向拖动，`onPan` 会跟它抢手势导致左右滑卡住。
         // 纵向和横向在手势竞技场里按首次移动方向分配，能共存。
@@ -2736,6 +2776,107 @@ class _MiniPlayerDragAreaState extends State<_MiniPlayerDragArea> {
       child: GestureDetector(
         onTap: widget.onOpen,
         child: widget.child,
+      ),
+    );
+  }
+}
+
+
+/// 整屏歌词页（沉浸页单击进入）。
+///
+/// ## 为什么是独立一屏而不是底部弹面板
+///
+/// 用户 2026-12-02：「沉浸页单击进入第二屏歌词页，你可以参考一下网易云」。
+/// 原来的 `_LyricsSheet` 是 `showModalBottomSheet`，占屏 72%，而且那几个
+/// 导入/刷新/删除按钮对他没什么用 —— 这里是**只读**的看词页面。
+///
+/// ## 布局
+///
+/// 顶栏：收起箭头 + 歌名/歌手（两行，居中）。
+/// 中间：整块歌词，当前行高亮、上下渐隐（复用 [LyricsView]，它本来就按
+/// 播放位置滚动、点某行能 seek）。
+/// 底部：**不留控制条** —— 他要求「很多按钮功能我用不到，不用必须和他一样多」，
+/// 而这时候音乐在沉浸页上已经能暂停/切歌，进歌词屏就是纯看词。
+///
+/// 点击歌词行仍然会 seek（`LyricsView.onSeek`），这是他在 2026-12-01 定的行为。
+class _LyricsScreen extends StatelessWidget {
+  const _LyricsScreen();
+
+  @override
+  Widget build(BuildContext context) {
+    final player = context.watch<MusicPlayerProvider>();
+    final track = player.currentTrack;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final fg = isDark ? Colors.white : const Color(0xFF0F172A);
+    final sub = isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
+
+    return Scaffold(
+      backgroundColor: isDark ? const Color(0xFF0B1220) : const Color(0xFFF8FAFC),
+      body: SafeArea(
+        child: Column(
+          children: [
+            // 顶栏
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),
+              child: Row(
+                children: [
+                  IconButton(
+                    tooltip: '返回',
+                    icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 30),
+                    color: fg,
+                    onPressed: () => Navigator.of(context).maybePop(),
+                  ),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          track?.title ?? '未在播放',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w700,
+                            color: fg,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          track == null
+                              ? ''
+                              : (track.artist.isEmpty
+                                  ? track.fileName
+                                  : track.artist),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: 12, color: sub),
+                        ),
+                      ],
+                    ),
+                  ),
+                  // 和左边箭头等宽的占位，保证标题真正居中
+                  const SizedBox(width: 48),
+                ],
+              ),
+            ),
+            // 歌词
+            Expanded(
+              child: player.lyricsLoading
+                  ? Center(
+                      child: Text('正在读取歌词…',
+                          style: TextStyle(fontSize: 13, color: sub)),
+                    )
+                  : LyricsView(
+                      lyrics: player.lyrics,
+                      position: player.position,
+                      onSeek: player.seek,
+                      emptyPlaceholder: '这首歌还没有歌词',
+                    ),
+            ),
+          ],
+        ),
       ),
     );
   }
