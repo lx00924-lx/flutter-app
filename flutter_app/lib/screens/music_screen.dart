@@ -24,7 +24,8 @@ class MusicScreen extends StatefulWidget {
   State<MusicScreen> createState() => _MusicScreenState();
 }
 
-class _MusicScreenState extends State<MusicScreen> {
+class _MusicScreenState extends State<MusicScreen>
+    with SingleTickerProviderStateMixin {
   /// 三个 Tab（文件夹 / 云端 / 歌单）的翻页控制。
   ///
   /// 用户 2026-12-02：「新增一个歌单分组，三个标签可以左右滑动」。
@@ -41,6 +42,7 @@ class _MusicScreenState extends State<MusicScreen> {
   @override
   void dispose() {
     _tabCtrl.dispose();
+    _sheetCtrl.dispose();
     super.dispose();
   }
 
@@ -50,7 +52,16 @@ class _MusicScreenState extends State<MusicScreen> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final track = player.currentTrack;
 
-    return Scaffold(
+    // 浮层展开时，返回键应该先收起浮层 —— 它已经不是路由了，
+    // 不拦的话按返回会直接把整个音乐页退出（用户会觉得是"返回键失灵"）。
+    return PopScope(
+      canPop: _sheetProgress == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        _sheetCtrl.value = _sheetProgress;
+        _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
+      },
+      child: Scaffold(
       appBar: AppBar(
         title: const Text('音乐'),
         actions: [
@@ -150,8 +161,10 @@ class _MusicScreenState extends State<MusicScreen> {
           ),
         ],
       ),
-      body: Column(
+      body: Stack(
         children: [
+          Column(
+            children: [
           if (player.error != null) _ErrorBanner(message: player.error!),
           // Tab 栏（用户 2026-12-01：LG 的「文件夹/专辑/播放列表/歌曲」
           // 改成「文件夹 / 云端」）。放在 body 顶部而不是 AppBar.bottom，
@@ -188,14 +201,79 @@ class _MusicScreenState extends State<MusicScreen> {
             track: track,
             isDark: isDark,
             onOpenDetail: () => _openPlayerDetail(context),
+            onSheetProgressDelta: _nudgeSheet,
+            onSheetSettle: _settleSheet,
+            onSheetOpen: () {
+              _sheetCtrl.value = _sheetProgress;
+              _sheetCtrl.animateTo(1, curve: Curves.easeOutCubic);
+            },
           ),
+            ],
+          ),
+
+          // 沉浸页浮层：进度 0 时完全不构建（省一层开销）。
+          // 用 Transform 而不是路由，才能跟着手指走。
+          if (_sheetProgress > 0)
+            Positioned.fill(
+              child: Transform.translate(
+                offset: Offset(0, (1 - _sheetProgress) * MediaQuery.of(context).size.height),
+                child: _ImmersivePlayerScreen(
+                  onCollapse: () {
+                    _sheetCtrl.stop();
+                    _sheetCtrl.value = _sheetProgress;
+                    _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
+                  },
+                ),
+              ),
+            ),
         ],
+      ),
       ),
     );
   }
 
   /// 0 = 文件夹，1 = 云端。
   int _tab = 0;
+
+  /// 沉浸页浮层的展开进度：0 = 收起（只剩迷你条），1 = 完全展开。
+  ///
+  /// ## 为什么不再用路由（2026-12-02）
+  ///
+  /// 用户要的是「迷你条拖着走、整页跟着升起来、音乐图片也从迷你条那张小图跟手变成大方块」。
+  /// 路由转场是**离散**的（要么没开、要么开着），手拖到一半插不进去；
+  /// Hero 这条路试了三轮都没出效果（桌面端也没有设备可验）。
+  /// 改成音乐页 Stack 里的一层浮层，由这个 0→1 的进度驱动：
+  /// 拖多少它就升起多少，松手再按手势决定补满还是退回。
+  double _sheetProgress = 0;
+
+  /// 点迷你条（不是拖）时，把进度平滑推到 1 / 拉回 0。
+  late final AnimationController _sheetCtrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 260),
+  )..addListener(() {
+      if (!mounted) return;
+      setState(() => _sheetProgress = _sheetCtrl.value);
+    });
+
+  /// 拖拽跟手时直接改进度（不走 controller，避免两边打架）。
+  void _nudgeSheet(double delta) {
+    _sheetCtrl.stop();
+    final v = (_sheetProgress + delta).clamp(0.0, 1.0);
+    if (v == _sheetProgress) return;
+    setState(() => _sheetProgress = v);
+  }
+
+  /// 松手后收口：过半或甩速够就补满，否则退回。
+  void _settleSheet(double velocity) {
+    final expand = _sheetProgress > 0.35 || velocity < -700;
+    if (expand) {
+      _sheetCtrl.value = _sheetProgress;
+      _sheetCtrl.animateTo(1, curve: Curves.easeOutCubic);
+    } else {
+      _sheetCtrl.value = _sheetProgress;
+      _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
+    }
+  }
 
   /// 「文件夹」Tab：本地文件夹列表 + 歌单区。
   ///
@@ -854,12 +932,24 @@ class _MiniPlayer extends StatelessWidget {
     required this.track,
     required this.isDark,
     required this.onOpenDetail,
+    required this.onSheetOpen,
+    required this.onSheetProgressDelta,
+    required this.onSheetSettle,
   });
 
   final MusicPlayerProvider player;
   final MusicTrack? track;
   final bool isDark;
   final VoidCallback onOpenDetail;
+
+  /// 点迷你条 → 把沉浸页浮层展开。
+  final VoidCallback onSheetOpen;
+
+  /// 拖动中：把**增量**推进度（见 [_MiniPlayerDragArea]）。
+  final ValueChanged<double> onSheetProgressDelta;
+
+  /// 松手：把甩速交出去，由外层收口。
+  final ValueChanged<double> onSheetSettle;
 
   @override
   Widget build(BuildContext context) {
@@ -888,7 +978,9 @@ class _MiniPlayer extends StatelessWidget {
           // 一个有状态的 [_MiniPlayerDragArea]：它自己记偏移、自己跟手，
           // 外面的布局完全不用改。
           child: _MiniPlayerDragArea(
-            onSwipeUp: hasTrack ? onOpenDetail : null,
+            onOpen: hasTrack ? onSheetOpen : null,
+            onDragDelta: hasTrack ? onSheetProgressDelta : null,
+            onDragSettle: hasTrack ? onSheetSettle : null,
             child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
               child: Row(
@@ -1058,6 +1150,15 @@ class _FolderSongsScreen extends StatelessWidget {
           if (current == null) return;
           openImmersivePlayer(context);
         },
+        // ⚠️ 这一页（文件夹里的歌曲列表）**没有**跟手浮层：浮层挂在音乐首页的
+        // Stack 上，而这里是另一个路由的 Scaffold。所以三个回调给空实现，
+        // 点开仍走老的路由跳转。等以后把浮层抽成公共组件再接上来。
+        onSheetOpen: () {
+          if (current == null) return;
+          openImmersivePlayer(context);
+        },
+        onSheetProgressDelta: (_) {},
+        onSheetSettle: (_) {},
       ),
     );
   }
@@ -1635,7 +1736,13 @@ class _PlaylistDetailScreen extends StatelessWidget {
 /// ⚠️ 为什么必须 `opaque: false`：`MaterialPageRoute` 全屏不透明，
 /// 往下拖动时背后是黑的，「收起预览」根本看不见 —— 那不叫预览。
 class _ImmersivePlayerScreen extends StatefulWidget {
-  const _ImmersivePlayerScreen();
+  const _ImmersivePlayerScreen({this.onCollapse});
+
+  /// 用户在里面把它往下拖过阈值时回调 —— 由音乐页把浮层收回去。
+  ///
+  /// 2026-12-02 起它不再是路由：视觉上「从底部升起」由音乐页的 Stack + 进度控制，
+  /// 所以它自己没有 Navigator.pop 可调了，只能往上报告。
+  final VoidCallback? onCollapse;
 
   @override
   State<_ImmersivePlayerScreen> createState() => _ImmersivePlayerScreenState();
@@ -1804,7 +1911,15 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
           final thresh = screenH * 0.25;
           final flung = d.velocity.pixelsPerSecond.dy > 900;
           if (_drag > thresh || flung) {
-            Navigator.pop(context);
+            // 浮层模式下没有路由可 pop，只能往上报告「我要收起」；
+            // 二级页那种还走路由的场景才用 Navigator。
+            final collapse = widget.onCollapse;
+            if (collapse != null) {
+              setState(() => _drag = 0);
+              collapse();
+            } else {
+              Navigator.pop(context);
+            }
           } else {
             setState(() => _drag = 0);
           }
@@ -2443,48 +2558,60 @@ class _MarqueeTextState extends State<_MarqueeText>
 ///
 /// 「拖过 24dp」**或**「向上甩速 > 300」就展开 —— 和沉浸页下滑收起的
 /// 判定风格保持一致（位移 + 甩速双条件），只是方向相反。
+/// 迷你条上的拖拽区：把手指位移**直接换算成整页的展开进度**。
+///
+/// ## 2026-12-02 改了一次性质
+///
+/// 之前这里只跟手挪 72dp，松手才 push 沉浸页 —— 用户的原话是
+/// 「迷你条只能拖这么多」，他要的是**拖着走、整页跟着升起来**。
+///
+/// 所以现在它不再自己记偏移、也不再限位：
+/// - 拖动中把**增量**交给外层（onDragDelta，正数=向上、单位是"屏高的几分之一"），
+///   外层累加到 0→1 的进度上。用增量而不是绝对值，是因为拖到一半松手再拖时，
+///   绝对值会让进度跳回去。
+/// - 松手把甩速交出去（onDragSettle），由外层决定补满还是退回。
 class _MiniPlayerDragArea extends StatefulWidget {
-  const _MiniPlayerDragArea({required this.child, this.onSwipeUp});
+  const _MiniPlayerDragArea({
+    required this.child,
+    this.onOpen,
+    this.onDragDelta,
+    this.onDragSettle,
+  });
 
   final Widget child;
 
-  /// 为空表示当前没有歌，手势不响应（和 `onTap` 的可用性对齐）。
-  final VoidCallback? onSwipeUp;
+  /// 点一下展开。为空表示当前没有歌，手势不响应。
+  final VoidCallback? onOpen;
+
+  /// 拖动中：增量进度（正数向上，1.0 = 一整屏高）。
+  final ValueChanged<double>? onDragDelta;
+
+  /// 松手：甩速（负数=向上甩）。
+  final ValueChanged<double>? onDragSettle;
 
   @override
   State<_MiniPlayerDragArea> createState() => _MiniPlayerDragAreaState();
 }
 
 class _MiniPlayerDragAreaState extends State<_MiniPlayerDragArea> {
-  /// 当前往上推了多少（负数向上）。松手弹回 0。
-  double _dy = 0;
-
   @override
   Widget build(BuildContext context) {
+    final screenH = MediaQuery.of(context).size.height;
     return GestureDetector(
       // ⚠️ 必须 opaque：Row 里图标之间的空白 hit test 打不穿，
-      // 从那儿开始上滑就收不到事件（这正是之前"上滑没反应"的根因）。
+      // 从那儿开始上滑就收不到事件（这正是 2026-12-01 之前"上滑没反应"的根因）。
       behavior: HitTestBehavior.opaque,
       onVerticalDragUpdate: (d) {
-        if (widget.onSwipeUp == null) return;
-        // 只允许往上推；上限 72dp —— 再高就盖住上面的列表了。
-        setState(() {
-          _dy = (_dy + d.delta.dy).clamp(-72.0, 0.0);
-        });
+        final cb = widget.onDragDelta;
+        if (cb == null) return;
+        cb(-d.delta.dy / screenH);
       },
       onVerticalDragEnd: (d) {
-        final target = widget.onSwipeUp;
-        if (target == null) return;
-        final velocity = d.primaryVelocity ?? 0;
-        final shouldOpen = _dy < -24 || velocity < -300;
-        setState(() => _dy = 0);
-        if (shouldOpen) target();
+        widget.onDragSettle?.call(d.primaryVelocity ?? 0);
       },
-      onVerticalDragCancel: () {
-        if (_dy != 0) setState(() => _dy = 0);
-      },
-      child: Transform.translate(
-        offset: Offset(0, _dy),
+      onVerticalDragCancel: () => widget.onDragSettle?.call(0),
+      child: GestureDetector(
+        onTap: widget.onOpen,
         child: widget.child,
       ),
     );
