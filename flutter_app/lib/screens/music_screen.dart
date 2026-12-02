@@ -25,7 +25,10 @@ class MusicScreen extends StatefulWidget {
 }
 
 class _MusicScreenState extends State<MusicScreen> {
-  /// 被折叠起来的文件夹名。
+  /// 三个 Tab（文件夹 / 云端 / 歌单）的翻页控制。
+  ///
+  /// 用户 2026-12-02：「新增一个歌单分组，三个标签可以左右滑动」。
+  final PageController _tabCtrl = PageController();
 
   @override
   void initState() {
@@ -33,6 +36,12 @@ class _MusicScreenState extends State<MusicScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       context.read<MusicPlayerProvider>().init();
     });
+  }
+
+  @override
+  void dispose() {
+    _tabCtrl.dispose();
+    super.dispose();
   }
 
   @override
@@ -149,15 +158,29 @@ class _MusicScreenState extends State<MusicScreen> {
           // 是因为迷你条也要占底、AppBar 已经有两个 action 了。
           _MusicTabBar(
             index: _tab,
-            onChanged: (i) => setState(() => _tab = i),
+            onChanged: (i) {
+              setState(() => _tab = i);
+              _tabCtrl.animateToPage(
+                i,
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOut,
+              );
+            },
             isDark: isDark,
           ),
           Expanded(
-            child: player.tracks.isEmpty
+            // 空曲库时仍允许停在「歌单」页（歌单本身可能已有内容）。
+            child: player.tracks.isEmpty && _tab != 2
                 ? _EmptyMusicLibrary(onImport: () => _importFiles(context))
-                : (_tab == 0
-                    ? _buildLocalTab(context, player, track, isDark)
-                    : _buildCloudTab(context, player, track, isDark)),
+                : PageView(
+                    controller: _tabCtrl,
+                    onPageChanged: (i) => setState(() => _tab = i),
+                    children: [
+                      _buildLocalTab(context, player, track, isDark),
+                      _buildCloudTab(context, player, track, isDark),
+                      _buildPlaylistTab(player, isDark),
+                    ],
+                  ),
           ),
           // 底部迷你播放条常驻（用户 2026-12-01 定了「跟 LG 一样」）。
           _MiniPlayer(
@@ -236,7 +259,19 @@ class _MusicScreenState extends State<MusicScreen> {
               childCount: folders.length,
             ),
           ),
-        // 歌单区（用户要的「中下部分空白的地方加歌单，类似网易云」）。
+
+        const SliverPadding(padding: EdgeInsets.only(bottom: 16)),
+      ],
+    );
+  }
+
+  /// 「歌单」Tab（用户 2026-12-02：新增歌单分组，三个标签可左右滑动）。
+  ///
+  /// 「我的歌单」原来在文件夹页底部，现在独立成一格 ——
+  /// 歌单混在文件夹列表里不好找，文件夹多了还要滚很久才看得到。
+  Widget _buildPlaylistTab(MusicPlayerProvider player, bool isDark) {
+    return CustomScrollView(
+      slivers: [
         SliverToBoxAdapter(
           child: _PlaylistSection(player: player, isDark: isDark),
         ),
@@ -1044,7 +1079,7 @@ class _MusicTabBar extends StatelessWidget {
   final ValueChanged<int> onChanged;
   final bool isDark;
 
-  static const _labels = ['文件夹', '云端'];
+  static const _labels = ['文件夹', '云端', '歌单'];
 
   @override
   Widget build(BuildContext context) {
