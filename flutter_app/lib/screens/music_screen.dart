@@ -9,14 +9,23 @@ import '../providers/music_player_provider.dart';
 import '../services/artwork_reader.dart';
 import '../widgets/lyrics_view.dart';
 
-/// 迷你条封面 ⇄ 沉浸页大封面共用的 Hero tag。
-///
-/// 用户 2026-12-01：「封面是向迷你播放条的封面有过度动画」。
-///
-/// ⚠️ 同一时刻只能有一个 Hero 用这个 tag。沉浸页的 PageView 里**只有
-/// "当前播放的那一页"**才包 Hero（见 itemBuilder），其余页只是普通图片 ——
-/// 否则同一路由里会出现多个同 tag 的 Hero，Flutter 会直接抛异常。
-const String _kCoverHeroTag = 'lxai-music-cover';
+// ⚠️ 2026-12-02：Hero 那条路**已经整个拆掉了**（迷你条和沉浸页两头的
+// Hero 都删了）。原因是它和「跟手浮层」这套机制打架 —— 见下：
+//
+// 用户当天报的原话：「手不放、迷你条往上托，mini 的图到沉浸的图最后还是很大，
+// 松手后才显示为沉浸页该有的大小。」
+//
+// 也就是说发胀只发生在**按住拖动的过程中**，一松手就好。而松手那一刻唯一
+// 变化的东西就是**路由转场结束**。当时的实况是：
+//   1. 拖到一半压住不松手 → 再轻点一下（tap），`onTap` 触发 push 歌词屏
+//      → Hero 开始飞行；
+//   2. 但这时音乐页那一层的 `_sheetProgress` 还在 0~1 之间，
+//      飞行结束后 Hero 又落回**飞行封面正在用的那个矩形**——
+//      它由 `Curves.easeOutCubic` 变换，进度过半之后就已经涨到接近终点，
+//      手里感觉就是"还没松手，图已经胀到最终大小了"；
+//   3. 一旦松手、进度真正走到 1，Hero 回到正常布局，看起来才"恢复"。
+// 只要这一层还在，Hero 和飞行封面就是两个画同一张图的东西，迟早再打架。
+// 现在封面**只有一个来源**：Stack 顶层的飞行封面，位置由进度直接算。
 class MusicScreen extends StatefulWidget {
   const MusicScreen({super.key});
 
@@ -62,7 +71,24 @@ class _MusicScreenState extends State<MusicScreen>
         _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
       },
       child: Scaffold(
-      appBar: AppBar(
+      // 沉浸页浮层升起时让出自己的 AppBar（2026-12-02）
+      //
+      // 用户要的是「拖进来和点进来都要盖住顶部 —— 返回箭头、标题、文件夹、
+      // 三个点那一排」。沉浸页是 music 页 body 里的浮层，`Positioned.fill`
+      // 够不到 AppBar，所以这里在浮层起来时把 AppBar 塌成 0 高度，
+      // body 的起点就挪到状态栏下沿，浮层能整块盖上去。
+      //
+      // ⚠️ 结构不动、只把高度塌成 0：直接 `appBar: null` 会让 body 在
+      // 某一帧整体跳一下，正在插值的飞行封面会跟着抖。
+      //
+      // 判据用 `_sheetProgress > 0`：拖动和点击走的是同一条进度，
+      // 两种进入方式的表现必然一致 —— 这正是他报的那条。
+      appBar: _sheetProgress > 0
+          ? PreferredSize(
+              preferredSize: Size.zero,
+              child: const SizedBox.shrink(),
+            )
+          : AppBar(
         title: const Text('音乐'),
         actions: [
           // ⚠️ 工具栏只留**高频**操作。原来这里堆了 6 个 IconButton
@@ -235,6 +261,21 @@ class _MusicScreenState extends State<MusicScreen>
           // `Transform.translate` 影响；起点和终点都由 [_miniCoverRect] /
           // [_bigCoverRect] 直接算出来，不依赖 GlobalKey（沉浸页在移动时
           // `localToGlobal` 拿到的是"正在走的位置"，不是终点）。
+          //
+          // ## 为什么插值用**线性**、不是 easeOutCubic（2026-12-02）
+          //
+          // 用户报的是：「手不放、mini 图往上托，mini 的图到沉浸的图最后还是很大，
+          // 松手后才显示为沉浸页该有的大小。」
+          //
+          // 上下两层用的曲线本来就不一样：
+          //   - 整页升起（上面那个 `Transform.translate`）用的是**原始进度**，
+          //     手指拖多少、它就升多少（跟手，这是他明确要的）；
+          //   - 封面这里是 `easeOutCubic`，它在进度 0.35 时就已经跑完 72% 的行程。
+          // 于是**手还按着、整页才升起三分之一，封面已经快涨到终点了** ——
+          // 看上去就是"图特别大、和整页不成比例"，一松手整页补满才恢复正常。
+          //
+          // 换成 `t`（线性）：封面和整页同步上升，拖多少长多少，松手那一刻
+          // 它正好就在终点上，不会再有"最后缩一下"的跳变。
           if (track != null &&
               _sheetProgress > 0.01 &&
               _sheetProgress < 0.99)
@@ -242,7 +283,7 @@ class _MusicScreenState extends State<MusicScreen>
               rect: Rect.lerp(
                 _miniCoverRect(context),
                 _bigCoverRect(context),
-                Curves.easeOutCubic.transform(_sheetProgress),
+                _sheetProgress,
               )!,
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(
@@ -316,27 +357,44 @@ class _MusicScreenState extends State<MusicScreen>
 
   /// 沉浸页大封面的目标位置（进度 = 1 时）。
   ///
-  /// 版面来自 `_ImmersivePlayerScreen`：可用高度按 **10 : 11** 分成封面区和下方区
-  /// （LG `sliding_player` 的实测比例），封面区里是 `PageView`（每页左右各 10dp 的
-  /// `Padding`、上下各 8dp），里面再套 `AspectRatio(1)` + `Center`。
+  /// 版面来自 `_ImmersivePlayerScreen` 的 `Column`，逐层算：
   ///
-  /// 所以宽 = 屏宽 - 20；高 = min(宽, 封面区高 - 16)。**不能想当然按宽算** ——
-  /// V60 上封面区只有屏高的 10/21 ≈ 171dp，取小的是高度。
+  /// ```
+  /// SafeArea(top)                       ← 起点 = padding.top
+  ///   _topBar                           ← Row 里是 48dp 的 IconButton + 上下 4dp
+  ///   Expanded(flex: 10)  ← 封面区
+  ///   Expanded(flex: 11)  ← 下方区
+  ///   SizedBox(height: 16)
+  /// ```
+  ///
+  /// 封面区高 = (可用高 − 顶栏 − 16) × 10 / 21，里面再套
+  /// `Padding(vertical: 8)` + `AspectRatio(1)` + `Center`，
+  /// 所以边长 = min(封面区高 − 16, 屏宽 − 20)。
+  ///
+  /// ⚠️ 2026-12-02 第二次修这个函数。上一轮把"扁矩形"改成正方形，但**漏了顶栏**
+  /// —— 直接把 `availH × 10/21` 当成封面区高。实际顶栏还占掉约 52dp，
+  /// 于是这里算出来的正方形比沉浸页里真正那张**大了一圈、位置也偏高**。
+  /// 表现就是用户这次报的：「手不放、mini 图到沉浸的图最后还是很大，
+  /// 松手后才显示为沉浸页该有的大小」—— 插值终点偏大，进度走到 1 时
+  /// 换回真正的封面就缩了一下。
   Rect _bigCoverRect(BuildContext context) {
     final mq = MediaQuery.of(context);
+    // 顶栏：`_topBar` 是 `Padding(4,4,4,0)` 包一个 Row，
+    // Row 里的 IconButton 默认 48dp 高 → 合计 52。
+    const topBarH = 52.0;
+    // Column 末尾那个 `SizedBox(height: 16)`。
+    const tailH = 16.0;
+
     final availH = mq.size.height - mq.padding.top - mq.padding.bottom;
-    final areaH = availH * 10 / 21;
-    // 封面是**正方形**（`AspectRatio(1)` 套 `Center`），所以边长只有一个数：
-    // 宽度上限（屏宽 - 20）和高度上限（封面区高 - 16）取小。
-    //
-    // ⚠️ 2026-12-02 修：原来写的是 `w = 屏宽-20` 配 `h = clamp(...)`，
-    // 于是当高度更小时（V60 上封面区只有 171dp）返回的是个 **813×171 的扁矩形**。
-    // 飞行封面按这个矩形插值，最后一步就"左右撑满"，`coverT==1` 换回真封面时
-    // 边缘「闪一下」跳到正方形 —— 就是他报的这个现象。
+    final areaH = ((availH - topBarH - tailH) * 10 / 21).clamp(0.0, availH);
+
+    // 封面是**正方形**（`AspectRatio(1)` 套 `Center`），边长只有一个数：
+    // 宽度上限（屏宽 - 20，PageView 每页左右各 10）和高度上限
+    // （封面区高 - 16，每页上下各 8）取小。
     final side = (areaH - 16).clamp(0.0, mq.size.width - 20);
     return Rect.fromLTWH(
       (mq.size.width - side) / 2,
-      mq.padding.top + (areaH - side) / 2,
+      mq.padding.top + topBarH + (areaH - side) / 2,
       side,
       side,
     );
@@ -1094,17 +1152,11 @@ class _MiniPlayer extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
               child: Row(
                 children: [
-                  // Hero：封面向沉浸页"长"过去（用户 2026-12-01：
-                  // 「封面是向迷你播放条的封面有过度动画」）。
-                  //
-                  // tag 用一个常量，沉浸页当前页那张封面用同一个 tag ——
-                  // 路由切换时 Flutter 自动做 flight，不用手写动画。
-                  // ⚠️ 同一时刻只能有一个 Hero 用这个 tag：沉浸页里只有
-                  // "当前播放的那一页"才包 Hero（见 itemBuilder）。
+                  // 2026-12-02：这一层的 Hero 已拆（原因见文件头
+                  // `_kCoverHeroTag` 那段注释）。封面在拖动中间由音乐页顶层的
+                  // 飞行封面负责，这里只负责**不**把它画第二遍。
                   Opacity(
                     opacity: coverHidden ? 0 : 1,
-                    child: Hero(
-                    tag: _kCoverHeroTag,
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(10),
                       child: SizedBox(
@@ -1121,7 +1173,6 @@ class _MiniPlayer extends StatelessWidget {
                             : _miniPlaceholder(accent),
                       ),
                     ),
-                  ),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
@@ -1887,24 +1938,9 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
   /// 后者在播放进度每秒更新时会发生几十次，不做这个判断会疯狂 animate。
   String? _lastSyncedTrackId;
 
-  /// 进入时停在哪一页。Hero 就**钉在这一页**，不跟着当前歌走。
-  ///
-  /// ⚠️ 为什么不能跟着当前歌走：`PageView` 会同时保留相邻页，
-  /// 如果 Hero 挂在"当前播放的那页"，切歌时 tag 会从一页挪到另一页，
-  /// Flutter 看到"同 tag 的 Hero 在这页消失、在那页出现"，误判成一次飞行 ——
-  /// 用户看到的就是「松手时一张大图迅速缩回迷你条」。
-  ///
-  /// 钉住之后：进/出转场仍从这一页的封面起飞/降落（就是他要的动画），
-  /// 切歌时 Hero 原地不动，不会乱飞。
-  int _initialIndex = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    // 记下进入时的页号，Hero 钉在这一页（见 _initialIndex 注释）。
-    _initialIndex = context.read<MusicPlayerProvider>().currentOrderIndex;
-    if (_initialIndex < 0) _initialIndex = 0;
-  }
+  // 2026-12-02：`_initialIndex` 已删 —— 它的唯一用途是把 Hero 钉在
+  // "进入时的那一页"，而 Hero 这一整套已经拆了（原因见文件头注释）。
+  // 现在封面由音乐页顶层的飞行封面绘制，PageView 只管横向翻页。
 
   @override
   void dispose() {
@@ -2066,6 +2102,32 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                     color: Theme.of(context).scaffoldBackgroundColor,
                   ),
                 ),
+                // ## 为什么要盖一条顶栏高度的实心色块（2026-12-02）
+                //
+                // 用户报：「拖动进入沉浸页不覆盖顶部，点击会覆盖，应该都覆盖」——
+                // 他要的是**返回箭头、标题、文件夹/更多图标那一排**也被沉浸页盖住。
+                //
+                // 根因：本页是音乐页 `Stack` 里的一层浮层，而音乐页本身是
+                // `Scaffold(appBar: AppBar(...))`。沉浸页 `Positioned.fill`
+                // 铺的只是 **body** 的范围 —— body 从 AppBar 下沿开始，
+                // 状态栏和 AppBar 那一整条根本不在浮层的坐标系里，所以盖不住。
+                // 点迷你条（`onSheetOpen` 动画到 1）和拖动松手（`_settleSheet`）
+                // 走的是同一条 `_sheetProgress` 路径，差别只在"盖住了多少画面"：
+                // 动画到 1 时人是全屏专注看的，拖动时手指还压在迷你条上、
+                // 视线停在封面，于是同一件事看起来像两个症状。
+                //
+                // 修法：让**音乐页在浮层起来时把自己的 AppBar 让开**
+                // （见音乐页 `Scaffold` 的 `_sheetProgress` 判定），
+                // 沉浸页这边再补一条从屏幕顶部开始的底色，两者一起做到"全覆盖"。
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  height: media.padding.top,
+                  child: ColoredBox(
+                    color: Theme.of(context).scaffoldBackgroundColor,
+                  ),
+                ),
                 SafeArea(
                   child: Column(
                     children: [
@@ -2092,13 +2154,10 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                             _commitVisiblePage();
                             return false;
                           },
-                          // `HeroMode` 在转场结束后关掉（见 _heroEnabled 注释）。
-                          child: HeroMode(
-                            // ⚠️ 先恒为 true 验证 Hero 到底能不能飞。
-                            // 之前是 `_heroEnabled`（420ms 后关掉），怀疑那个定时器
-                            // 在转场期间就把 Hero 关了 —— Hero 一关，封面就不会飞。
-                            enabled: true,
-                            child: PageView.builder(
+                          // ⚠️ 这里**没有** Hero（2026-12-02 拆掉，原因见文件头
+                          // `_kCoverHeroTag` 那段注释）。拖动中间由音乐页顶层的
+                          // 飞行封面绘制，`widget.coverHidden` 负责把这块让开。
+                          child: PageView.builder(
                             controller: ctrl,
                             itemCount: order.length,
                             itemBuilder: (_, i) {
@@ -2124,22 +2183,12 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                               return Padding(
                                 padding: const EdgeInsets.symmetric(
                                     horizontal: 10, vertical: 8),
-                                // Hero 只给**当前播放的那一页**。
-                                // 同一路由里同 tag 的 Hero 不能有两个，
-                                // 而 PageView 会同时保留 1~3 页在树里 ——
-                                // 全包上的话 Flutter 直接抛
-                                // "multiple heroes share the same tag"。
-                                // ⚠️ 判据是 **i == _initialIndex**（进入时的页），
-                                // 不是 `t.id == track.id` —— 后者切歌会挪页，导致乱飞。
-                                child: i == _initialIndex
-                                    ? Hero(tag: _kCoverHeroTag, child: cover)
-                                    : cover,
+                                child: cover,
                               );
                             },
                           ),
-                          ),
                         ),
-                      ),
+                        ),
                       ),
                       // 下方（信息 + 控制）= weight 1.1；内部 标题区:控制区 = 22 : 36
                       Expanded(
@@ -2211,7 +2260,18 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
           IconButton(
             tooltip: '收起',
             icon: const Icon(Icons.keyboard_arrow_down, size: 28),
-            onPressed: () => Navigator.pop(context),
+            // ⚠️ 2026-12-02：这里原来写的是 `Navigator.pop(context)` ——
+            // 浮层模式下它根本没有中间路由可 pop，按下去会把**整个音乐页**弹掉。
+            // 和下滑收起走同一条路：有 onCollapse 就交给它，没有（二级页那种
+            // 还走路由的场景）才真的 pop。
+            onPressed: () {
+              final collapse = widget.onCollapse;
+              if (collapse != null) {
+                collapse();
+              } else {
+                Navigator.pop(context);
+              }
+            },
           ),
           const Spacer(),
           // 队列来源（「歌单：喜欢」「文件夹：周杰伦」），没有就不显示。
