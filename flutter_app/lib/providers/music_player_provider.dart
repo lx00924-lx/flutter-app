@@ -148,6 +148,39 @@ class MusicPlayerProvider extends ChangeNotifier {
       debugPrint('[Music] 记住上次曲目失败: $e');
     }
   }
+  /// 冷启动时"想起来上次那首是哪个"，但**不播**。
+  ///
+  /// 只设 `_currentIndex` 和封面/歌词这些**本地就有**的东西，
+  /// 碰网络的一律不碰（见 [init] 里那段注释）。
+  Future<void> _restoreLastTrack() async {
+    if (_tracks.isEmpty) return;
+    String? lastId;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      lastId = sp.getString(_kLastTrackId);
+    } catch (e) {
+      debugPrint('[Music] 读取上次曲目失败: $e');
+      return;
+    }
+    // 没有记录就直接返回，**不要**退回第 0 首。
+    if (lastId == null || lastId.isEmpty) return;
+
+    final idx = _tracks.indexWhere((t) => t.id == lastId);
+    // 上次那首歌已经从曲库里没了（删了文件夹/换了目录）：保持"暂无播放"，
+    // 而不是随便指一首 —— 那会显示成一首他根本没在听的歌。
+    if (idx < 0) return;
+
+    _currentIndex = idx;
+    // 时长用曲目自带的（本地导入时读过的），这样进度条能显示总长、
+    // 进度停在 0 —— 看起来就是"切到这首、还没播"，而不是"0:00 / 0:00"。
+    _duration = _tracks[idx].duration ?? Duration.zero;
+    _position = Duration.zero;    // 封面走磁盘/内嵌元数据，不涉及网络。
+    unawaited(_loadArtwork(_tracks[idx]));
+    // 歌词同理（本地 .lrc 已经读过了）。
+    _lyricsTrackId = _tracks[idx].id;
+    unawaited(_loadLyrics(_tracks[idx]));
+    notifyListeners();
+  }
 
   /// 小组件播放键把 App 拉起来之后调用：接着上次那首放。
   ///
@@ -255,6 +288,23 @@ class MusicPlayerProvider extends ChangeNotifier {
     MusicNotificationService.instance.onCommand = _handleNotificationCommand;
     await MusicWidgetService.instance.init();
     await DesktopLyricsService.instance.init();
+    // 恢复「上次在放的那首」，但**不自动播** —— 冷启动后应该是
+    // 「停在它上面、按播放键才出声」，而不是清空成「暂无正在播放的音乐」。
+    //
+    // ## 用户 2026-12-02 澄清的
+    //
+    // 他原话：「强制停止再启动是要做成会保留上一首状态，现在 app 是会清空，
+    // 显示当前暂时无播放歌曲」—— 我之前把这句当成 bug 在查根因，其实**没做**。
+    //
+    // ## 刻意不碰的三件事
+    //
+    // 1. **不 setAudioSource**：一调就要连服务器/读盘，弱网下还会踩
+    //    `_busy` 那条死锁（见 `_playIndex` 里那段警告）。冷启动不该有网络动作。
+    // 2. **不 `_rememberTrack`**：这里只是"想起来"，不是"换歌"，别改写落盘值。
+    // 3. **不退回第一首**：从没播过就保持「暂无播放」——
+    //    `pickResumeIndex` 在 lastId 空时返回 0 是给小组件续播用的兜底，
+    //    用在这里会把"一次都没放过"误演成"上次放到第 1 首"。
+    await _restoreLastTrack();
     await _applySettings();
     await _enforceCacheCap();
     await refreshCacheFlags();
