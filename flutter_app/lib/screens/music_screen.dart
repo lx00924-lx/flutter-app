@@ -2107,18 +2107,41 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                         child: Opacity(
                           opacity: uiOpacity,
                           child: Column(
-                          // LG 那边这块是 RelativeLayout(gravity=bottom) —— 内容**贴底**。
-                          // 所以我不能用 mainAxisSize: min（那只会在顶部堆着）。
-                          mainAxisAlignment: MainAxisAlignment.end,
+                          // 这块的比例**全部来自 LG 的实测值**（`aapt2 dump resources`
+                          // 解出来的 `dimen/player_screen_*_weight`，xxxhdpi 那一档）：
+                          //
+                          //   标题+歌手区 22 : 控制按钮区 36 : 进度条区 14 :
+                          //   工具按钮区 15 : 空底区 17        （合计 104）
+                          //
+                          // 2026-12-02 之前我写的是「全贴底、没有空底」—— 用户说的
+                          // 「排版还是差一点」就是这个：LG 底部那 17/104 ≈ 16% 是空的，
+                          // 内容整体比贴底高一截。
+                          //
+                          // ⚠️ 工具按钮区那 15 我没有对应内容（均衡器那种按钮本来就不抄），
+                          // 所以并进空底，总权重按 22+36+14+32 = 104 对齐，间距比例不变。
                           children: [
-                            _titleBlock(track, isDark),
-                            const SizedBox(height: 6),
-                            // ⚠️ 顺序必须和 LG 一致：**控制在上、进度在下**。
-                            // 2026-12-01 用户：「歌曲图按钮歌名歌手排版也不对，照着抄就行」。
-                            // 之前我写的是「进度 → 控制」，和 LG 正好反了。
-                            _controls(player, isDark),
-                            const SizedBox(height: 18),
-                            _progressBlock(player, isDark, screenW),
+                            Expanded(
+                              flex: 22,
+                              child: Align(
+                                alignment: Alignment.bottomCenter,
+                                child: _titleBlock(track, isDark),
+                              ),
+                            ),
+                            Expanded(
+                              flex: 36,
+                              child: Align(
+                                alignment: Alignment.center,
+                                child: _controls(player, isDark),
+                              ),
+                            ),
+                            Expanded(
+                              flex: 14,
+                              child: Align(
+                                alignment: Alignment.center,
+                                child: _progressBlock(player, isDark, screenW),
+                              ),
+                            ),
+                            const Spacer(flex: 32),
                           ],
                         ),
                         ),
@@ -2180,7 +2203,8 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
 
   Widget _titleBlock(MusicTrack track, bool isDark) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 8, 24, 4),
+      // LG：title_and_artist_area_side_margin = 16dp，title_text_bottom_margin = 1dp。
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 1),
       child: Column(
         children: [
           Text(
@@ -2220,7 +2244,8 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
         .toDouble();
     final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8),
+      // LG：seek_bar_side_margin = 21dp，seek_bar_max_height = 2.5dp。
+      padding: const EdgeInsets.symmetric(horizontal: 21),
       child: Column(
         children: [
           SliderTheme(
@@ -2263,7 +2288,8 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
   Widget _controls(MusicPlayerProvider player, bool isDark) {
     final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 4, 20, 0),
+      // LG：control_buttons_side_margin = 21dp。
+      padding: const EdgeInsets.fromLTRB(21, 0, 21, 0),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceEvenly,
         children: [
