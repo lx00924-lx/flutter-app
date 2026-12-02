@@ -64,6 +64,7 @@ class _ChatScreenState extends State<ChatScreen> {
   /// 和 `agent_quick_bar.dart` 的 `_imeNodeBeforeMenu` 是同一套做法（那边管下拉菜单，
   /// 这边管抽屉和底部面板）。
   FocusNode? _imeNodeBeforePanel;
+  ChatSession? _pendingSessionSelection;
 
   /// 记下当前输入法状态（键盘开着记节点，没开记 null）
   void _rememberImeState() {
@@ -416,6 +417,13 @@ class _ChatScreenState extends State<ChatScreen> {
           _rememberImeState();
         } else {
           _restoreImeState();
+          final pending = _pendingSessionSelection;
+          _pendingSessionSelection = null;
+          if (pending != null) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) context.read<ChatProvider>().selectSession(pending);
+            });
+          }
         }
       },
       appBar: AppBar(
@@ -522,7 +530,7 @@ class _ChatScreenState extends State<ChatScreen> {
                       ),
                       onTap: () {
                         FocusManager.instance.primaryFocus?.unfocus();
-                        chat.selectSession(session);
+                        _pendingSessionSelection = session;
                         Navigator.pop(context);
                       },
                       // 侧边栏消息仅支持长按重命名，严禁删除

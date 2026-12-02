@@ -25,6 +25,10 @@ class _ConversationImageGridScreenState
   List<_ConversationImage> _images = const <_ConversationImage>[];
   List<_GalleryCell> _cells = const <_GalleryCell>[];
   List<_GalleryRowSpec> _rows = const <_GalleryRowSpec>[];
+  final Set<int> _selectedIndices = <int>{};
+  bool _selectionMode = false;
+
+  bool get _hasSelection => _selectedIndices.isNotEmpty;
 
   @override
   void didChangeDependencies() {
@@ -73,7 +77,7 @@ class _ConversationImageGridScreenState
           thumbnailProvider = FileImage(localFile!);
         }
         final ImageProvider<Object> viewerProvider = hasLocalOriginal
-            ? FileImage(localFile!)
+            ? FileImage(localFile)
             : thumbnailProvider;
 
         images.add(
@@ -164,14 +168,11 @@ class _ConversationImageGridScreenState
     );
   }
 
-  /// 把当前会话的图片全部存进相册（AppBar 那个下载按钮）。
-  ///
-  /// 逐张存、每张都走 `GallerySaver.save`，**不弹 N 个 SnackBar** ——
-  /// 中途用一条「正在保存 x/N」的进度提示，结束再给一句汇总。
-  /// 画质也要如实分开报：有几张是缩略图就说几张，不混成一句"全部成功"。
-  Future<void> _saveAllToGallery(BuildContext context) async {
+  /// 保存当前勾选的图片。
+  Future<void> _saveSelectedToGallery(BuildContext context) async {
     final messenger = ScaffoldMessenger.of(context);
-    final total = _images.length;
+    final selected = _selectedIndices.toList()..sort();
+    final total = selected.length;
     if (total == 0) return;
 
     int okOriginal = 0;
@@ -185,7 +186,7 @@ class _ConversationImageGridScreenState
           duration: const Duration(seconds: 1),
         ),
       );
-      final result = await GallerySaver.save(_images[i].saveSource);
+      final result = await GallerySaver.save(_images[selected[i]].saveSource);
       if (result.ok) {
         if (result.fromOriginal) {
           okOriginal++;
@@ -226,19 +227,40 @@ class _ConversationImageGridScreenState
         foregroundColor: fg,
         title: const Text('图片'),
         actions: [
-          // 下载样子的按钮（2026-11-28 用户要的）：把当前会话所有图片存进相册。
-          // 放在「N 张」左边，语义是「这一批都存下来」。
-          if (_images.isNotEmpty)
+          if (_selectionMode)
             IconButton(
-              tooltip: '保存全部到相册',
+              tooltip: '退出多选',
+              icon: const Icon(Icons.close),
+              onPressed: () => setState(() {
+                _selectionMode = false;
+                _selectedIndices.clear();
+              }),
+            ),
+          if (_selectionMode && _hasSelection)
+            IconButton(
+              tooltip: '保存选中图片',
               icon: const Icon(Icons.download_rounded),
-              onPressed: () => _saveAllToGallery(context),
+              onPressed: () async {
+                await _saveSelectedToGallery(context);
+                if (mounted) setState(() {
+                  _selectionMode = false;
+                  _selectedIndices.clear();
+                });
+              },
+            ),
+          if (!_selectionMode && _images.isNotEmpty)
+            IconButton(
+              tooltip: '选择图片',
+              icon: const Icon(Icons.checklist_rounded),
+              onPressed: () => setState(() => _selectionMode = true),
             ),
           Padding(
             padding: const EdgeInsets.only(right: 16),
             child: Center(
               child: Text(
-                '${_images.length} 张',
+                _selectionMode
+                    ? '已选 ${_selectedIndices.length}/${_images.length}'
+                    : '${_images.length} 张',
                 style: TextStyle(
                   color: isDark ? Colors.white70 : Colors.black54,
                   fontSize: 14,
@@ -278,15 +300,35 @@ class _ConversationImageGridScreenState
                 }
 
                 final indexedImage = cell.image!;
+                final selected = _selectedIndices.contains(indexedImage.index);
                 return GestureDetector(
-                  onTap: () => _openImage(indexedImage.index),
-                  // 长按弹操作菜单（2026-11-28 用户改的：不再直接存相册）。
-                  // 网格里一格很小、长按更容易误触，所以更要先问一句再落盘。
-                  onLongPress: () => GallerySaver.showActions(
-                    context,
-                    indexedImage.image.saveSource,
-                  ),
-                  child: ClipRRect(
+                  onTap: () {
+                    if (_selectionMode) {
+                      setState(() {
+                        if (selected) {
+                          _selectedIndices.remove(indexedImage.index);
+                        } else {
+                          _selectedIndices.add(indexedImage.index);
+                        }
+                      });
+                    } else {
+                      _openImage(indexedImage.index);
+                    }
+                  },
+                  onLongPress: () {
+                    if (_selectionMode) {
+                      setState(() => _selectedIndices.add(indexedImage.index));
+                    } else {
+                      GallerySaver.showActions(
+                        context,
+                        indexedImage.image.saveSource,
+                      );
+                    }
+                  },
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      ClipRRect(
                     borderRadius: BorderRadius.circular(2),
                     child: Image(
                       image: indexedImage.image.thumbnailProvider,
@@ -303,6 +345,26 @@ class _ConversationImageGridScreenState
                         ),
                       ),
                     ),
+                      ),
+                      if (selected)
+                        Positioned.fill(
+                          child: ColoredBox(
+                            color: const Color(0xFF0284C7).withValues(alpha: 0.18),
+                          ),
+                        ),
+                      if (_selectionMode)
+                        Positioned(
+                          top: 6,
+                          right: 6,
+                          child: Icon(
+                            selected
+                                ? Icons.check_circle
+                                : Icons.radio_button_unchecked,
+                            color: selected ? const Color(0xFF0284C7) : Colors.white70,
+                            size: 24,
+                          ),
+                        ),
+                    ],
                   ),
                 );
               },

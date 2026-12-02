@@ -381,8 +381,12 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
   Size _viewport = Size.zero;
 
   /// 拖到合法边界外还能再拖多远（把背景露出来），松手弹回。
-  /// 数值越大越"软"，80 大约是半个手指宽。
-  static const double _overscrollMargin = 80.0;
+  /// 只留一小段回弹空间，避免黑边被拖得过大。
+  static const double _overscrollMargin = 24.0;
+
+  int _interactionGeneration = 0;
+  bool _interactionActive = false;
+  Offset _lastInteractionTranslation = Offset.zero;
 
   double get _currentScale =>
       _transformationController.value.getMaxScaleOnAxis();
@@ -460,9 +464,48 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
     if (_zoomAnimation.isAnimating) _zoomAnimation.stop();
   }
 
+  void _handleInteractionStart() {
+    _interactionGeneration++;
+    _interactionActive = true;
+    final t = _transformationController.value.getTranslation();
+    _lastInteractionTranslation = Offset(t.x, t.y);
+    _stopZoomAnimation();
+  }
+
+  void _handleInteractionUpdate(ScaleUpdateDetails _) {
+    _interactionActive = true;
+    final t = _transformationController.value.getTranslation();
+    final scale = _currentScale;
+    final limitX = _viewport.width * (scale - 1);
+    final limitY = _viewport.height * (scale - 1);
+    final hitLeft = t.x <= -limitX + 0.5 && _lastInteractionTranslation.dx <= t.x;
+    final hitRight = t.x >= -0.5 && _lastInteractionTranslation.dx >= t.x;
+    final hitTop = t.y <= -limitY + 0.5 && _lastInteractionTranslation.dy <= t.y;
+    final hitBottom = t.y >= -0.5 && _lastInteractionTranslation.dy >= t.y;
+    var nextX = t.x;
+    var nextY = t.y;
+    if (hitLeft || hitRight) nextY = _lastInteractionTranslation.dy;
+    if (hitTop || hitBottom) nextX = _lastInteractionTranslation.dx;
+    if (nextX != t.x || nextY != t.y) {
+      final next = _transformationController.value.clone()
+        ..setTranslationRaw(nextX, nextY, 0.0);
+      _transformationController.value = next;
+    }
+    _lastInteractionTranslation = Offset(nextX, nextY);
+  }
+
+  void _handleInteractionEnd() {
+    _interactionActive = false;
+    final generation = ++_interactionGeneration;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _interactionActive || generation != _interactionGeneration) return;
+      _springBack();
+    });
+  }
+
   /// 松手时若被拖出了合法边界，动画弹回去（微信那种「露背景 → 弹回」）。
   ///
-  /// 合法边界怎么来的：`InteractiveViewer` 默认 `constrained: true`，
+  /// 合法边界怎么来的：`InteractiveViewer` 默认 `constrained: true`,
   /// 所以 child 的尺寸恒等于视口；放大 scale 倍后 child 变成 视口×scale，
   /// 居中摆放时上下左右各多出 视口×(scale-1)/2，这就是能平移的极限。
   ///
@@ -549,8 +592,9 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
             // 允许越过边界再拖一小段，把背景露出来；松手由 _springBack 弹回。
             boundaryMargin: const EdgeInsets.all(_overscrollMargin),
             clipBehavior: Clip.hardEdge,
-            onInteractionStart: (_) => _stopZoomAnimation(),
-            onInteractionEnd: (_) => _springBack(),
+            onInteractionStart: (_) => _handleInteractionStart(),
+            onInteractionUpdate: _handleInteractionUpdate,
+             onInteractionEnd: (_) => _handleInteractionEnd(),
             child: Image(
               image: widget.imageProvider,
               fit: BoxFit.contain,

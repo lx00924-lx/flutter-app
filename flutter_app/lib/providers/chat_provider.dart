@@ -435,8 +435,43 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   ///
   /// **生成中一律不动**：正在流式输出的那条消息还没落库，用库里的列表覆盖
   /// `_messages` 会让气泡当场消失（表现为"聊天气泡闪一下不见了"）。
+  bool _sameMessages(List<ChatMessage> a, List<ChatMessage> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final left = a[i];
+      final right = b[i];
+      if (left.id != right.id ||
+          left.status != right.status ||
+          left.content != right.content ||
+          left.reasoningContent != right.reasoningContent ||
+          left.isStreaming != right.isStreaming) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool _sameSessions(List<ChatSession> a, List<ChatSession> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final left = a[i];
+      final right = b[i];
+      if (left.id != right.id ||
+          left.title != right.title ||
+          left.updatedAt != right.updatedAt ||
+          left.summary != right.summary ||
+          left.isSynced != right.isSynced) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   void _reloadCurrentSession() {
     if (_isGenerating) return;
+    final oldSessions = _sessions;
+    final oldMessages = _messages;
+    final oldCurrentId = _currentSession?.id;
     final currentId = _currentSession?.id;
     _sessions = _storage.getAllSessions();
     if (currentId != null && _sessions.any((s) => s.id == currentId) && _storage.hasSession(currentId)) {
@@ -446,7 +481,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       _currentSession = _sessions.first;
       _messages = _storage.getMessagesForSession(_sessions.first.id);
     }
-    notifyListeners();
+    if (oldCurrentId != _currentSession?.id ||
+        !_sameSessions(oldSessions, _sessions) ||
+        !_sameMessages(oldMessages, _messages)) {
+      notifyListeners();
+    }
   }
 
   /// 断流后向电脑端"取回结果"：**分多次**，而不是打一枪就走。
@@ -1651,18 +1690,22 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         // 它的回调会抱着**旧会话 id** 回来把 _currentSession 顶回旧会话 —— 表现为
         // "刚新建的会话里输入的内容跑进了旧会话"；而新建时那次同步又被 _isSyncing 挡掉，
         // 没有后续同步来纠正，界面就永久停在旧会话上。
+        final oldSessions = _sessions;
+        final oldMessages = _messages;
+        final oldCurrentId = _currentSession?.id;
         final keep = _currentSession;
         _sessions = _storage.getAllSessions();
         final keptInList = keep != null && _sessions.any((s) => s.id == keep.id);
-        // 本地新建、尚未上云的会话必须保住：saveSession 是异步的，这一刻它可能还没落盘，
-        // 若只用 first 兜底就会把它顶掉（同样是"新建的会话变回旧会话"）。
+        // 本地新建、尚未上云的会话必须保住：saveSession 是异步的，这一刻它可能还没落盘。
         final keepUnsynced = keep != null && !keep.isSynced;
         if (keep != null && (keptInList || keepUnsynced)) {
           if (!keptInList) _sessions.insert(0, keep);
           _currentSession = keep;
           _messages = _storage.getMessagesForSession(keep.id);
-        } else if (_sessions.isNotEmpty) {
-          // 当前选中的会话确实已不存在（例如在其它端被删除），才切至第一个会话
+        } else if (_sessions.isNotEmpty && keep == null) {
+          _currentSession = _sessions.first;
+          _messages = _storage.getMessagesForSession(_sessions.first.id);
+        } else if (_sessions.isNotEmpty && keep != null && !keptInList && !keepUnsynced) {
           _currentSession = _sessions.first;
           _messages = _storage.getMessagesForSession(_sessions.first.id);
         } else {
@@ -1675,7 +1718,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
           _currentSession = null;
           _messages = [];
         }
-        notifyListeners();
+        if (oldCurrentId != _currentSession?.id ||
+            !_sameSessions(oldSessions, _sessions) ||
+            !_sameMessages(oldMessages, _messages)) {
+          notifyListeners();
+        }
       },
     );
   }
