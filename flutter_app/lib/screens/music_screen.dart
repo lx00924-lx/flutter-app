@@ -2271,7 +2271,15 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 Text(_fmt(player.position), style: _timeStyle(isDark)),
-                Text(_fmt(player.duration), style: _timeStyle(isDark)),
+                // 总时长未知（曲库里没存、也还没播过）时显示 "--:--"，
+                // 而不是 "00:00" —— 后者会被读成"这首歌时长就是 0"。
+                // 2026-12-02：冷启动恢复上次曲目时正是这个状态。
+                Text(
+                  player.duration > Duration.zero
+                      ? _fmt(player.duration)
+                      : '--:--',
+                  style: _timeStyle(isDark),
+                ),
               ],
             ),
           ),

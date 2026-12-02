@@ -1112,6 +1112,39 @@ class MusicPlayerProvider extends ChangeNotifier {
     _duration = value;
     notifyListeners();
     _syncNotification(force: true);
+    // 顺手把「真实时长」记回曲库。
+    //
+    // 为什么需要：导入本地文件时没去解析时长（那要给每个文件开一次解码器，
+    // 几百首会很慢），所以落盘的是 `durationMs: 0`，读回来 `duration == null`。
+    // 于是 2026-12-02 那个「冷启动恢复上次曲目后显示 00:00 / 00:00」——
+    // 不是恢复逻辑没跑，是**曲库里根本没有时长可读**。
+    //
+    // 这里等播放器真的报出时长（那时已经解码过了），补写一次；
+    // 之后冷启动就能直接读到，不用再等一次播放。
+    unawaited(_persistDuration(_currentIndex, value));
+  }
+
+  /// 把 [duration] 补写到第 [index] 首的曲库记录里（只写本地曲，服务器曲由列表带）。
+  ///
+  /// 静默失败是安全的：写不进去只是下次还得等播放才知道时长，不影响播放本身。
+  Future<void> _persistDuration(int index, Duration duration) async {
+    if (index < 0 || index >= _tracks.length) return;
+    if (duration <= Duration.zero) return;
+    final track = _tracks[index];
+    if (track.duration == duration) return; // 没变就别写盘
+    if (track.serverId.isNotEmpty) return;  // 服务器曲目时长由服务端列表负责
+    try {
+      final updated = track.copyWith(duration: duration);
+      final locals = _tracks.where((t) => t.serverId.isEmpty).toList();
+      final pos = locals.indexWhere((t) => t.id == track.id);
+      if (pos < 0) return;
+      locals[pos] = updated;
+      await _library.saveLocalTracks(locals);
+      // 内存里的那份也换掉，否则本次会话里再切回来还是旧的。
+      _tracks[index] = updated;
+    } catch (e) {
+      debugPrint('[Music] 补写时长失败: $e');
+    }
   }
 
   Future<void> _onCompleted() async {
