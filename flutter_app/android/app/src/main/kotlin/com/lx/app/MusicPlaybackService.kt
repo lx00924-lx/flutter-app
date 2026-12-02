@@ -334,6 +334,22 @@ class MusicPlaybackService : Service() {
             "词",
             controlIntent(MusicNotificationBridge.CMD_LYRICS)
         )
+        // 第五颗：「×」—— 清除这条通知。
+        //
+        // 用户 2026-12-02：「展开状态加一个 x 号，点击后清除通知，和 lg 一样」。
+        // LG 的自带播放器也是这么做的：通知划不动，但展开后给一个 × 让人手动点掉。
+        //
+        // ⚠️ 它走的是 **CMD_STOP**（= Dart 那边的 stopPlayback），和 `setDeleteIntent`
+        // （用户上滑划掉）走的是同一条路：停声音、收通知、**保留**曲目和进度，
+        // 回到 App 还能接着放。两条入口给同一个结果，不会让人疑惑
+        // 「点 × 和划掉为什么不一样」。
+        //
+        // ⚠️ 只有展开态有它 —— compact view 最多 3 颗，塞进去会挤成小点。
+        builder.addAction(
+            R.drawable.ic_music_close,
+            "关闭",
+            controlIntent(MusicNotificationBridge.CMD_STOP)
+        )
 
         if (MusicNotificationBridge.durationMs > 0) {
             builder.setProgress(
