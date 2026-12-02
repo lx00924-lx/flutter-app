@@ -202,6 +202,7 @@ class _MusicScreenState extends State<MusicScreen>
             isDark: isDark,
             onOpenDetail: () => _openPlayerDetail(context),
             onSheetProgressDelta: _nudgeSheet,
+            coverHidden: _sheetProgress > 0.01 && _sheetProgress < 0.99,
             onSheetSettle: _settleSheet,
             onSheetOpen: () {
               _sheetCtrl.value = _sheetProgress;
@@ -218,12 +219,49 @@ class _MusicScreenState extends State<MusicScreen>
               child: Transform.translate(
                 offset: Offset(0, (1 - _sheetProgress) * MediaQuery.of(context).size.height),
                 child: _ImmersivePlayerScreen(
+                  coverHidden: _sheetProgress > 0.01 && _sheetProgress < 0.99,
                   onCollapse: () {
                     _sheetCtrl.stop();
                     _sheetCtrl.value = _sheetProgress;
                     _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
                   },
                 ),
+              ),
+            ),
+
+          // 拖动中间的「飞行封面」：从迷你条那张 44x44，插值长成沉浸页的居中方块。
+          //
+          // 只在 0 < 进度 < 1 时出现 —— 两端都交给各自的正常布局，
+          // 这样不会出现「两个封面同时画」的重影。
+          //
+          // ⚠️ 它画在**最上层**、用屏幕坐标，所以不受沉浸页那层
+          // `Transform.translate` 影响；起点和终点都由 [_miniCoverRect] /
+          // [_bigCoverRect] 直接算出来，不依赖 GlobalKey（沉浸页在移动时
+          // `localToGlobal` 拿到的是"正在走的位置"，不是终点）。
+          if (track != null &&
+              _sheetProgress > 0.01 &&
+              _sheetProgress < 0.99)
+            Positioned.fromRect(
+              rect: Rect.lerp(
+                _miniCoverRect(context),
+                _bigCoverRect(context),
+                Curves.easeOutCubic.transform(_sheetProgress),
+              )!,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(
+                  10 + 2 * _sheetProgress,
+                ),
+                child: player.artwork != null
+                    ? Image.memory(
+                        player.artwork!,
+                        fit: BoxFit.cover,
+                        gaplessPlayback: true,
+                      )
+                    : ColoredBox(
+                        color: isDark
+                            ? const Color(0xFF1E293B)
+                            : const Color(0xFFE2E8F0),
+                      ),
               ),
             ),
         ],
@@ -263,6 +301,43 @@ class _MusicScreenState extends State<MusicScreen>
     setState(() => _sheetProgress = v);
   }
 
+  /// 迷你条那张小封面在屏幕上的位置。
+  ///
+  /// 迷你条是 Column 末尾的一条：`SafeArea(top:false)` 里
+  /// `Padding(12, 8, 4, 8)` 包着 44x44 的封面，所以它距屏幕底是
+  /// `bottomPadding + 8 + 44 + 8`，我们只关心封面的左上角。
+  Rect _miniCoverRect(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    const barH = 60.0; // 8 + 44 + 8
+    return Rect.fromLTWH(
+      12,
+      mq.size.height - mq.padding.bottom - barH + 8,
+      44,
+      44,
+    );
+  }
+
+  /// 沉浸页大封面的目标位置（进度 = 1 时）。
+  ///
+  /// 版面来自 `_ImmersivePlayerScreen`：可用高度按 **10 : 11** 分成封面区和下方区
+  /// （LG `sliding_player` 的实测比例），封面区里是 `PageView`（每页左右各 10dp 的
+  /// `Padding`、上下各 8dp），里面再套 `AspectRatio(1)` + `Center`。
+  ///
+  /// 所以宽 = 屏宽 - 20；高 = min(宽, 封面区高 - 16)。**不能想当然按宽算** ——
+  /// V60 上封面区只有屏高的 10/21 ≈ 171dp，取小的是高度。
+  Rect _bigCoverRect(BuildContext context) {
+    final mq = MediaQuery.of(context);
+    final availH = mq.size.height - mq.padding.top - mq.padding.bottom;
+    final areaH = availH * 10 / 21;
+    final w = mq.size.width - 20;
+    final h = (areaH - 16).clamp(0.0, w);
+    return Rect.fromLTWH(
+      (mq.size.width - w) / 2,
+      mq.padding.top + (areaH - h) / 2,
+      w,
+      h,
+    );
+  }
   /// 松手后收口：过半或甩速够就补满，否则退回。
   void _settleSheet(double velocity) {
     final expand = _sheetProgress > 0.35 || velocity < -700;
@@ -935,6 +1010,7 @@ class _MiniPlayer extends StatelessWidget {
     required this.onSheetOpen,
     required this.onSheetProgressDelta,
     required this.onSheetSettle,
+    this.coverHidden = false,
   });
 
   final MusicPlayerProvider player;
@@ -950,6 +1026,10 @@ class _MiniPlayer extends StatelessWidget {
 
   /// 松手：把甩速交出去，由外层收口。
   final ValueChanged<double> onSheetSettle;
+
+  /// 拖动中隐藏这张小封面 —— 那一刻外层正在画「飞行封面」，
+  /// 两个都显示会出现重影。
+  final bool coverHidden;
 
   @override
   Widget build(BuildContext context) {
@@ -992,7 +1072,9 @@ class _MiniPlayer extends StatelessWidget {
                   // 路由切换时 Flutter 自动做 flight，不用手写动画。
                   // ⚠️ 同一时刻只能有一个 Hero 用这个 tag：沉浸页里只有
                   // "当前播放的那一页"才包 Hero（见 itemBuilder）。
-                  Hero(
+                  Opacity(
+                    opacity: coverHidden ? 0 : 1,
+                    child: Hero(
                     tag: _kCoverHeroTag,
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(10),
@@ -1010,6 +1092,7 @@ class _MiniPlayer extends StatelessWidget {
                             : _miniPlaceholder(accent),
                       ),
                     ),
+                  ),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
@@ -1736,13 +1819,16 @@ class _PlaylistDetailScreen extends StatelessWidget {
 /// ⚠️ 为什么必须 `opaque: false`：`MaterialPageRoute` 全屏不透明，
 /// 往下拖动时背后是黑的，「收起预览」根本看不见 —— 那不叫预览。
 class _ImmersivePlayerScreen extends StatefulWidget {
-  const _ImmersivePlayerScreen({this.onCollapse});
+  const _ImmersivePlayerScreen({this.onCollapse, this.coverHidden = false});
 
   /// 用户在里面把它往下拖过阈值时回调 —— 由音乐页把浮层收回去。
   ///
   /// 2026-12-02 起它不再是路由：视觉上「从底部升起」由音乐页的 Stack + 进度控制，
   /// 所以它自己没有 Navigator.pop 可调了，只能往上报告。
   final VoidCallback? onCollapse;
+
+  /// 拖动中隐藏整块封面区 —— 那一刻音乐页在画「飞行封面」。
+  final bool coverHidden;
 
   @override
   State<_ImmersivePlayerScreen> createState() => _ImmersivePlayerScreenState();
@@ -1959,6 +2045,8 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                       // （LG sliding_player 里 player_screen_*_weight 的实测值）
                       Expanded(
                         flex: 10,
+                        child: Opacity(
+                        opacity: widget.coverHidden ? 0 : 1,
                         child: NotificationListener<ScrollEndNotification>(
                           onNotification: (n) {
                             _commitVisiblePage();
@@ -2011,6 +2099,7 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                           ),
                           ),
                         ),
+                      ),
                       ),
                       // 下方（信息 + 控制）= weight 1.1；内部 标题区:控制区 = 22 : 36
                       Expanded(
