@@ -293,8 +293,18 @@ class MusicPlaybackService : Service() {
             .setDeleteIntent(dismissIntent())
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            // ⚠️ 必须 false：ongoing 的通知划不掉，而用户明确要求这个能划掉。
-            .setOngoing(false)
+            // ⚠️ 2026-12-02 改：true = 左右划不掉，和后台运行那条通知一样。
+            //
+            // 用户的原话：「添加 x 就是为了音乐通知和后台运行通知一样不可滑动清除后
+            // 还有其他清除按钮」。也就是说 **× 是唯一的清除入口**，划动必须失效。
+            // LG 自带音乐播放器就是这个行为。
+            //
+            // 清除通道仍有三条，不会把自己锁死：
+            //   1. 展开态最后一颗「×」→ CMD_STOP（上一条提交加的）；
+            //   2. `setDeleteIntent`（某些 ROM 的「清除全部」仍可能触发它）；
+            //   3. `stopPlayback()` 里主动 dismiss。
+            // 三者都走同一个 stopPlayback：停声音、收通知、保留曲目和进度。
+            .setOngoing(true)
             .setAutoCancel(false)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)

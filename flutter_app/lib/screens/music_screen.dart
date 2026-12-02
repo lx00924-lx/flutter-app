@@ -223,6 +223,7 @@ class _MusicScreenState extends State<MusicScreen>
             track: track,
             isDark: isDark,
             onOpenDetail: () => _openPlayerDetail(context),
+            onOpenFavorites: () => _jumpToFavorites(context),
             onSheetProgressDelta: _nudgeSheet,
             coverHidden: _sheetProgress > 0.01 && _sheetProgress < 0.99,
             onSheetSettle: _settleSheet,
@@ -403,6 +404,31 @@ class _MusicScreenState extends State<MusicScreen>
       side,
     );
   }
+  /// mini 条红心提示里那句「去看看」：直接打开「我喜欢的音乐」。
+  ///
+  /// ⚠️ 必须先收掉沉浸页浮层再 push。不收的话压上去的详情页底下还挂着
+  /// 播放浮层，返回时会先掉回浮层、再掉回音乐页，像浏览器叠栈
+  /// （用户 2026-11-30 报过同一个形状）。
+  ///
+  /// ⚠️ 动画是异步的：不能 `await` 它再 push —— 用户要的是"点了立刻看到"，
+  /// 260ms 的收起动画等着会显得迟钝。所以这里**只启动收起动画、紧接着 push**，
+  /// 浮层在详情页底下收，用户返回时它已经收完了。
+  void _jumpToFavorites(BuildContext context) {
+    final fav = context.read<MusicPlayerProvider>().favoritesPlaylist;
+    if (fav == null) return;
+    if (_sheetProgress > 0) {
+      _sheetCtrl.stop();
+      _sheetCtrl.value = _sheetProgress;
+      _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
+    }
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => _PlaylistDetailScreen(playlistId: fav.id),
+      ),
+    );
+  }
+
   /// 松手后收口：过半或甩速够就补满，否则退回。
   void _settleSheet(double velocity) {
     final expand = _sheetProgress > 0.35 || velocity < -700;
@@ -694,6 +720,148 @@ class _MusicScreenState extends State<MusicScreen>
     );
   }
 
+}
+
+/// 打开「播放列表」面板：当前队列，点一首就跳过去放。
+///
+/// 用户 2026-12-02：「沉浸页下方加三个按钮：红心、播放列表、功能栏」。
+///
+/// ## 为什么要用 `ChangeNotifierProvider.value`
+///
+/// `showModalBottomSheet` 的 builder 拿到的是**一个新的 context**，
+/// 它在 Navigator 那一层，不在本页的 ProviderScope 下面 ——
+/// 直接 `context.watch` 会抛 "Could not find the correct Provider"。
+/// 和 [_openLyricsSheet] 用的是同一招。
+///
+/// ⚠️ 队列用 `currentOrder` 而不是 `tracks`：用户此刻在听的是**某条队列**
+/// （某个文件夹 / 某个歌单 / 云端全部），跟着下一首走的也是这条队列。
+/// 列整个曲库会让"点了怎么不是下一首"变成一个谜。
+Future<void> _showQueueSheet(
+  BuildContext context,
+  MusicPlayerProvider player,
+  bool isDark,
+) async {
+  await showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    showDragHandle: true,
+    backgroundColor: isDark ? const Color(0xFF0F172A) : Colors.white,
+    builder: (_) => ChangeNotifierProvider<MusicPlayerProvider>.value(
+      value: player,
+      child: _QueueSheet(isDark: isDark),
+    ),
+  );
+}
+
+/// 「播放列表」面板的内容：队列 + 当前那首高亮。
+class _QueueSheet extends StatelessWidget {
+  const _QueueSheet({required this.isDark});
+
+  final bool isDark;
+
+  @override
+  Widget build(BuildContext context) {
+    final player = context.watch<MusicPlayerProvider>();
+    final order = player.currentOrder;
+    final currentId = player.currentTrack?.id;
+    final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
+    final sub = isDark ? Colors.white60 : Colors.black54;
+
+    final header = Padding(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              player.queueLabel.isEmpty ? '播放列表' : player.queueLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16),
+            ),
+          ),
+          Text('${order.length} 首', style: TextStyle(fontSize: 12, color: sub)),
+        ],
+      ),
+    );
+
+    if (order.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(0, 0, 0, 32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            header,
+            const SizedBox(height: 24),
+            Text('播放列表是空的', style: TextStyle(color: sub)),
+            const SizedBox(height: 24),
+          ],
+        ),
+      );
+    }
+
+    return SafeArea(
+      top: false,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          header,
+          // 限高 + 可滚：歌单可能几百首，不封顶会把整块屏幕顶掉。
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.of(context).size.height * 0.6,
+            ),
+            child: ListView.builder(
+              shrinkWrap: true,
+              itemCount: order.length,
+              itemBuilder: (_, i) {
+                final t = order[i];
+                final on = t.id == currentId;
+                return ListTile(
+                  dense: true,
+                  selected: on,
+                  leading: SizedBox(
+                    width: 24,
+                    child: on
+                        // 当前那首给个喇叭，比只改颜色更一眼看出来。
+                        ? Icon(Icons.volume_up_rounded,
+                            size: 18, color: accent)
+                        : Text(
+                            '${i + 1}',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: 12, color: sub),
+                          ),
+                  ),
+                  title: Text(
+                    t.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontWeight: on ? FontWeight.w600 : FontWeight.normal,
+                      color: on ? accent : null,
+                    ),
+                  ),
+                  subtitle: t.artist.isEmpty
+                      ? null
+                      : Text(
+                          t.artist,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11, color: sub),
+                        ),
+                  onTap: () {
+                    // 先关面板再播：播放会 notifyListeners 触发整棵树重建，
+                    // 面板还开着会看到它闪一下。
+                    Navigator.of(context).maybePop();
+                    player.playTrack(t, queue: order);
+                  },
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 /// 打开歌词面板。**主页面和播放详情页共用**。
@@ -1107,6 +1275,7 @@ class _MiniPlayer extends StatelessWidget {
     required this.onSheetOpen,
     required this.onSheetProgressDelta,
     required this.onSheetSettle,
+    this.onOpenFavorites,
     this.coverHidden = false,
   });
 
@@ -1114,6 +1283,12 @@ class _MiniPlayer extends StatelessWidget {
   final MusicTrack? track;
   final bool isDark;
   final VoidCallback onOpenDetail;
+
+  /// 点红心后的提示里那句「去看看」→ 打开「我喜欢的音乐」。
+  ///
+  /// ⚠️ 必须是回调，不能在这里自己 `Navigator.push`：收沉浸页浮层要用到
+  /// `_sheetProgress` / `_sheetCtrl`，它们都在 `_MusicScreenState` 上。
+  final VoidCallback? onOpenFavorites;
 
   /// 点迷你条 → 把沉浸页浮层展开。
   final VoidCallback onSheetOpen;
@@ -1209,6 +1384,53 @@ class _MiniPlayer extends StatelessWidget {
                         ),
                       ],
                     ),
+                  ),
+                  IconButton(
+                    // 用户 2026-12-02：「音乐页的 mini 播放器加上一首、加红心，
+                    // 点了红心之后进入我喜欢的音乐」。
+                    tooltip: player.isCurrentFavorite ? '取消喜欢' : '喜欢',
+                    onPressed: hasTrack
+                        ? () async {
+                            await player.toggleFavorite();
+                            if (!context.mounted) return;
+                            // 「点了红心之后进入我喜欢的音乐」—— 只做提示，
+                            // **不跳页**。跳页会把他从正在听的界面拽走，
+                            // 而他点红心的本意通常是"记一下这首"。
+                            // ⚠️ 提示里的点名直接从 provider 读，别在这里拼字符串
+                            // 猜歌单被改成什么名字了。
+                            final name = player.favoritesPlaylist?.name ??
+                                MusicPlayerProvider.kFavoritesPlaylistName;
+                            ScaffoldMessenger.of(context)
+                              ..hideCurrentSnackBar()
+                              ..showSnackBar(SnackBar(
+                                content: Text(player.isCurrentFavorite
+                                    ? '已加入「$name」'
+                                    : '已从「$name」移除'),
+                                duration: const Duration(seconds: 2),
+                                // 点了提示里的「去看看」才进歌单
+                                action: player.isCurrentFavorite
+                                    ? SnackBarAction(
+                                        label: '去看看',
+                                        onPressed: onOpenFavorites ?? () {},
+                                      )
+                                    : null,
+                              ));
+                          }
+                        : null,
+                    icon: Icon(
+                      player.isCurrentFavorite
+                          ? Icons.favorite_rounded
+                          : Icons.favorite_border_rounded,
+                      size: 22,
+                      color: player.isCurrentFavorite
+                          ? const Color(0xFFE11D48)
+                          : (isDark ? Colors.white54 : Colors.black45),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '上一首',
+                    onPressed: hasTrack ? player.previous : null,
+                    icon: const Icon(Icons.skip_previous_rounded, size: 26),
                   ),
                   IconButton(
                     tooltip: player.isPlaying ? '暂停' : '播放',
@@ -1489,7 +1711,8 @@ class _PlaylistSection extends StatelessWidget {
       ),
     );
   }
-}
+
+  }
 
 /// 一张歌单卡片：封面 + 名称 + 首数。
 class _PlaylistCard extends StatelessWidget {
@@ -2216,8 +2439,12 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                           // 「排版还是差一点」就是这个：LG 底部那 17/104 ≈ 16% 是空的，
                           // 内容整体比贴底高一截。
                           //
-                          // ⚠️ 工具按钮区那 15 我没有对应内容（均衡器那种按钮本来就不抄），
-                          // 所以并进空底，总权重按 22+36+14+32 = 104 对齐，间距比例不变。
+                          // ⚠️ 工具按钮区那 15 本来是空的（均衡器那种按钮不抄），所以我把它并进
+                          // 空底、按 22+36+14+32=104 对齐。
+                          //
+                          // 2026-12-02 用户要「沉浸页下方加三个按钮：红心、播放列表、
+                          // 功能栏（功能栏先空着）」—— 正好用回这 15：**总权重不变**，
+                          // 只是把那块空底切成「工具区 15 + 空底 17」，排版比例仍是 LG 的。
                           children: [
                             Expanded(
                               flex: 22,
@@ -2240,7 +2467,14 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                                 child: _progressBlock(player, isDark, screenW),
                               ),
                             ),
-                            const Spacer(flex: 32),
+                            Expanded(
+                              flex: 15,
+                              child: Align(
+                                alignment: Alignment.center,
+                                child: _toolBar(player, isDark),
+                              ),
+                            ),
+                            const Spacer(flex: 17),
                           ],
                         ),
                         ),
@@ -2468,6 +2702,78 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
     final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
     final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
     return '$m:$s';
+  }
+
+  /// 沉浸页下方那排工具按钮（用户 2026-12-02）。
+  ///
+  /// 三颗，从左到右：
+  ///   1. **红心** —— 和 mini 条那颗是同一个 `toggleFavorite`；
+  ///   2. **播放列表** —— 弹出当前队列，能点着跳；
+  ///   3. **功能栏** —— 他明说「先空着，加什么以后再说」，
+  ///      所以这里**是一个真的按钮但不做事**，只提示一句"还没想好放什么"。
+  ///      ⚠️ 不做成灰的禁用态：禁用按钮看起来像"坏了/没权限"，
+  ///      而它的真实状态是"位置留好了、内容待定"。
+  Widget _toolBar(MusicPlayerProvider player, bool isDark) {
+    final dim = isDark ? Colors.white60 : Colors.black45;
+    final favColor = player.isCurrentFavorite
+        ? const Color(0xFFE11D48)
+        : dim;
+    return Padding(
+      // 和 _controls 同一套边距，保证这排按钮和上面控制键左对齐。
+      padding: const EdgeInsets.fromLTRB(21, 0, 21, 0),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          IconButton(
+            tooltip: player.isCurrentFavorite ? '取消喜欢' : '喜欢',
+            icon: Icon(
+              player.isCurrentFavorite
+                  ? Icons.favorite_rounded
+                  : Icons.favorite_border_rounded,
+              color: favColor,
+              size: 24,
+            ),
+            onPressed: player.currentTrack == null
+                ? null
+                : () async {
+                    await player.toggleFavorite();
+                    if (!mounted) return;
+                    final name = player.favoritesPlaylist?.name ??
+                        MusicPlayerProvider.kFavoritesPlaylistName;
+                    ScaffoldMessenger.of(context)
+                      ..hideCurrentSnackBar()
+                      ..showSnackBar(SnackBar(
+                        content: Text(player.isCurrentFavorite
+                            ? '已加入「$name」'
+                            : '已从「$name」移除'),
+                        duration: const Duration(seconds: 2),
+                      ));
+                  },
+          ),
+          IconButton(
+            tooltip: '播放列表',
+            icon: Icon(Icons.queue_music_rounded, color: dim, size: 24),
+            onPressed: player.currentTrack == null
+                ? null
+                : () => _showQueueSheet(context, player, isDark),
+          ),
+          IconButton(
+            tooltip: '更多功能',
+            icon: Icon(Icons.more_horiz_rounded, color: dim, size: 24),
+            onPressed: () {
+              // 功能栏是**占位**：用户说「先空着，加什么以后再说」。
+              // 这里给一句明确的话，别让人点了以为没反应。
+              ScaffoldMessenger.of(context)
+                ..hideCurrentSnackBar()
+                ..showSnackBar(const SnackBar(
+                  content: Text('这里先留着，还没想好放什么'),
+                  duration: Duration(seconds: 2),
+                ));
+            },
+          ),
+        ],
+      ),
+    );
   }
 }
 

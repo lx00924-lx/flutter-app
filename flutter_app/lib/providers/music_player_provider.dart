@@ -320,6 +320,10 @@ class MusicPlayerProvider extends ChangeNotifier {
       // 歌单和曲库在同一个 Hive box 里，一起读。
       // ⚠️ 漏了这句的话歌单区永远是空的 —— 而「没报错」会让人以为是没有歌单。
       _playlists = _library.loadPlaylists();
+      // 「我喜欢的音乐」是常驻入口（2026-12-02），启动时补齐。
+      // 放 try 里面：建它要写 Hive，写失败就和曲库读取失败一起报出来，
+      // 不要让它变成一个吞掉异常的旁支。
+      await ensureFavoritesPlaylist();
     } catch (e) {
       _error = '音乐库读取失败：$e';
       debugPrint('[Music] init failed: $e');
@@ -1739,8 +1743,87 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   Future<void> deletePlaylist(String id) async {
+    // ⚠️ 2026-12-02：「我喜欢的音乐」**不允许删除**（用户明确要求）。
+    // 它不是普通歌单 —— 红心按钮直接往里写，删掉了红心就没地方落了。
+    if (id == kFavoritesPlaylistId) return;
     _playlists = _playlists.where((p) => p.id != id).toList();
     await _persistPlaylists();
+  }
+
+  // ------------------------------------------------------- 我喜欢的音乐
+
+  /// 「我喜欢的音乐」这个默认歌单的固定 id。
+  ///
+  /// ## 为什么是写死的常量，不是 uuid
+  ///
+  /// 1. **必须唯一**：全库只该有一个「我喜欢的音乐」。uuid 靠"建之前先查名字"
+  ///    来保证唯一，但名字可以被改、也可能历史上有两个同名的 —— 固定 id 才是硬保证。
+  /// 2. **红心按钮要能跨重启找到它**：mini 条和沉浸页点红心时只知道自己
+  ///    在听哪首，不关心歌单 id；固定 id 让它不必先查一遍。
+  /// 3. 用户改了这个歌单的名字（允许），id 也不变 —— 收藏关系还在。
+  static const String kFavoritesPlaylistId = 'sys:favorites';
+
+  /// 这个歌单显示的名字（建的时候用；之后允许改名）。
+  static const String kFavoritesPlaylistName = '我喜欢的音乐';
+
+  /// 「我喜欢的音乐」这个歌单；还没有就返回 null。
+  MusicPlaylist? get favoritesPlaylist => playlistById(kFavoritesPlaylistId);
+
+  /// 当前这首是不是已经红心过。
+  bool get isCurrentFavorite {
+    final t = currentTrack;
+    if (t == null) return false;
+    final fav = favoritesPlaylist;
+    return fav != null && fav.trackIds.contains(t.id);
+  }
+
+  bool isFavorite(MusicTrack track) {
+    final fav = favoritesPlaylist;
+    return fav != null && fav.trackIds.contains(track.id);
+  }
+
+  /// **保证「我喜欢的音乐」存在**，返回它。
+  ///
+  /// ⚠️ 它**可以在还没歌的时候存在**（这一条和 [createPlaylist] 相反）：
+  /// 普通歌单空着没意义、所以 `createPlaylist` 拒绝建空的；
+  /// 但「我喜欢的音乐」是**常驻入口** —— 用户第一次点红心时才建的话，
+  /// 歌单列表里会先没有它，看起来像"红心点了个寂寞"。
+  /// 所以曲库初始化后就建好，列表里一直是它。
+  Future<MusicPlaylist> ensureFavoritesPlaylist() async {
+    final existing = favoritesPlaylist;
+    if (existing != null) return existing;
+
+    final now = DateTime.now();
+    // ⚠️ 放在**列表末尾**而不是开头：`_playlists` 的约定是"按创建时间倒序、
+    // 新建的在前"，但这一条是系统歌单、位置固定更好找 —— 用户没规定位置，
+    // 我选末尾，免得它每次都被人新建的歌单挤下去、看上去像"不见了"。
+    final created = MusicPlaylist(
+      id: kFavoritesPlaylistId,
+      name: kFavoritesPlaylistName,
+      trackIds: const [],
+      createdAt: now,
+      updatedAt: now,
+    );
+    _playlists = [..._playlists, created];
+    await _persistPlaylists();
+    return created;
+  }
+
+  /// 红心开关：没收藏就加、收藏了就移除。返回**操作后**是不是收藏状态。
+  ///
+  /// ⚠️ 不移除也不报错的那种"静默假成功"这里刻意避免：
+  /// 拿不到当前曲目时直接返回 false（没收藏），UI 上红心也就不会亮。
+  Future<bool> toggleFavorite([MusicTrack? track]) async {
+    final t = track ?? currentTrack;
+    if (t == null) return false;
+    final fav = await ensureFavoritesPlaylist();
+    final on = !fav.trackIds.contains(t.id);
+    if (on) {
+      await addTrackToPlaylist(kFavoritesPlaylistId, t.id);
+    } else {
+      await removeTrackFromPlaylist(kFavoritesPlaylistId, t.id);
+    }
+    return on;
   }
 
   /// 点歌单播放：**设队列 → 从第一首开始**。
