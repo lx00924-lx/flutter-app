@@ -79,4 +79,51 @@ void main() {
       }
     });
   });
+
+  /// 冷启动恢复「上次播到第几秒」（用户 2026-12-02）。
+  ///
+  /// 上一版恢复逻辑把位置写死成 0，所以他看到的是：滑掉通知栏 / 停止之后
+  /// 歌曲回来了，**但进度没了**。这段夹取规则是恢复进度唯一的风险点
+  /// （时长没读到、文件换过、刚播完），所以单独钉住。
+  group('clampResumePosition', () {
+    test('正常情况：原样返回那几秒', () {
+      expect(
+        MusicPlayerProvider.clampResumePosition(
+            42500, const Duration(minutes: 3)),
+        const Duration(milliseconds: 42500),
+      );
+    });
+
+    test('没存过（0 或负数）→ 从 0 开始', () {
+      expect(MusicPlayerProvider.clampResumePosition(0, const Duration(minutes: 3)),
+          Duration.zero);
+      expect(MusicPlayerProvider.clampResumePosition(-1, const Duration(minutes: 3)),
+          Duration.zero);
+    });
+
+    test('时长还没读到（0）→ 位置只能给 0，不能画到范围外', () {
+      expect(MusicPlayerProvider.clampResumePosition(30000, Duration.zero),
+          Duration.zero);
+    });
+
+    test('存的比当前时长还大（换过文件）→ 夹到末尾但不越界', () {
+      final r = MusicPlayerProvider.clampResumePosition(
+          999999, const Duration(seconds: 200));
+      expect(r, lessThanOrEqualTo(const Duration(seconds: 200)));
+    });
+
+    test('只剩最后 2 秒（上次听完被杀）→ 从头来，否则一按就"播完"', () {
+      expect(
+        MusicPlayerProvider.clampResumePosition(
+            119000, const Duration(seconds: 120)),
+        Duration.zero,
+      );
+      // 距末尾正好 2 秒以上则保留
+      expect(
+        MusicPlayerProvider.clampResumePosition(
+            117000, const Duration(seconds: 120)),
+        const Duration(seconds: 117),
+      );
+    });
+  });
 }

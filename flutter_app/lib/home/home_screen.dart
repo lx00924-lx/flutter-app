@@ -11,7 +11,8 @@ import '../providers/settings_provider.dart';
 import '../services/widget_deep_link_service.dart';
 import '../utils/app_colors.dart';
 import '../widgets/app_avatar.dart';
-import '../widgets/music_mini_player.dart';
+// 注意：`music_mini_player.dart` 已不再被本页引用（2026-12-02 取消主界面迷你条），
+// 但聊天页仍在用那个组件 —— 别顺手把这个文件删了。
 
 /// App 的启动落地页。
 ///
@@ -123,16 +124,12 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
             ),
-            // 迷你播放条：只在真有歌在放/暂停时占位，否则 SizedBox.shrink。
-            // 放主界面而不是只放聊天页 —— 他现在可以在音乐模块里起播再退回主界面。
+            // 2026-12-02 用户要求取消主界面这条迷你播放条（「取消主界面的 mini 播放器」）——
+            // 主界面回归纯入口，音乐页自己的迷你条保留。所以这里刻意**不再挂**
+            // `MusicMiniPlayer`：`music_mini_player.dart` 仍被聊天页引用，不能删。
             //
-            // ⚠️ 单独包一层 `SafeArea(top: false)`（2026-11-30 复查时发现的）：
-            // 外层 SafeArea 是 `bottom: false`（让网格能滚到底），但那也意味着
-            // 这块播放条会压在**底部手势条 / 导航栏**下面 —— 它的上一首/播放/
-            // 下一首三个按钮正好在条子最右边，被手势条盖住一半时点不到。
-            // 播放条是「要点的东西」，必须避开系统手势区；网格是「滚动的东西」，
-            // 让它滚到屏幕真正底边才自然。两者取不同的边距是对的。
-            const SafeArea(top: false, child: MusicMiniPlayer()),
+            // ⚠️ 别把 import 留在这儿占位：analyze 会报 unused_import，
+            // 而交接里记过「warning 数要盯着」这条教训。
           ],
         ),
       ),

@@ -126,26 +126,68 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 放出一首完全不相干的歌。
   static const String _kLastTrackId = 'music_last_track_id';
 
-  /// 记住当前曲目，供「App 被系统杀掉后点小组件播放键」续上。
+  /// 上次播到第几秒（毫秒）。独立成键而不是塞进曲目本身 ——
+  /// 曲目是「这首歌是什么」，进度是「这次听到哪」，两者生命周期不同。
+  static const String _kLastPositionMs = 'music_last_position_ms';
+
+  /// 上次是不是正在播。
+  ///
+  /// ⚠️ 用户 2026-12-02 的明确要求：「冷启动恢复上次曲目时**不能**有网络动作，
+  /// 也不能把『从没播过』演成『上次放到第 1 首』」。所以这里只恢复**显示**，
+  /// 恢复之后一律是停着的 —— 这一个键目前不参与"自动开播"的判断，
+  /// 留着是为了以后想让「滑掉通知栏 = 停播」时不恢复声音时有依据。
+  static const String _kLastWasPlaying = 'music_last_was_playing';
+
+  /// 位置落盘的节流：position 每秒回一次，不能每次都写盘。
+  ///
+  /// 4 秒的理由：滑掉通知栏 / 被系统杀进程都是**随时**发生的，
+  /// 间隔太长会丢最后一段；太短又会在蓝牙耳机的 position 高频回调下反复写文件。
+  /// 4 秒是「最多丢 4 秒进度」和「写盘次数可接受」的折中。
+  static const Duration _kPositionSaveEvery = Duration(seconds: 4);
+  DateTime _lastPosSavedAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// 记住当前曲目 + 进度，供「App 被系统杀掉 / 通知栏被滑掉」后恢复。
   ///
   /// 用户 2026-12-01 00:24 解释得很清楚：
   /// > 「因为放音乐需要 app 运行，没运行点小组件播放没反应，
   /// >   所以才需要点击播放能唤醒 app」
   ///
-  /// 光把 App 拉起来不够 —— 起来之后得知道**放哪首**。所以换歌时落一次盘。
-  /// 只在换歌时写，不跟 position（那会把 SharedPreferences 写成高频写盘）。
+  /// 光把 App 拉起来不够 —— 起来之后得知道**放哪首、放到哪**。所以换歌时落一次盘。
   Future<void> _rememberTrack(MusicTrack? t) async {
     try {
       final sp = await SharedPreferences.getInstance();
       if (t == null) {
         await sp.remove(_kLastTrackId);
+        await sp.remove(_kLastPositionMs);
+        await sp.remove(_kLastWasPlaying);
         return;
       }
-      if (sp.getString(_kLastTrackId) == t.id) return; // 没变就别写
-      await sp.setString(_kLastTrackId, t.id);
+      final changed = sp.getString(_kLastTrackId) != t.id;
+      // ⚠️ 换歌时**必须**把进度一起清掉。不清的话新歌会从上一首的秒数开始，
+      // 表现是「切歌后进度条莫名跑到中间」。
+      if (changed) await sp.setInt(_kLastPositionMs, 0);
+      if (changed) await sp.setString(_kLastTrackId, t.id);
     } catch (e) {
       // 落盘失败不该影响播放本身 —— 大不了下次从第一首开始。
       debugPrint('[Music] 记住上次曲目失败: $e');
+    }
+  }
+
+  /// 记下「现在播到哪、在不在播」。由 [onPosition] 按 [_kPositionSaveEvery] 节流调用。
+  ///
+  /// 播放中才写时间戳，暂停瞬间要立刻写一次 —— 否则「暂停后滑掉通知栏」
+  /// 会退回到 4 秒前的位置。
+  Future<void> _saveProgress(Duration pos, {bool force = false}) async {
+    if (_currentIndex < 0) return;
+    final now = DateTime.now();
+    if (!force && now.difference(_lastPosSavedAt) < _kPositionSaveEvery) return;
+    _lastPosSavedAt = now;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setInt(_kLastPositionMs, pos.inMilliseconds);
+      await sp.setBool(_kLastWasPlaying, _playing);
+    } catch (e) {
+      debugPrint('[Music] 记录播放进度失败: $e');
     }
   }
   /// 冷启动时"想起来上次那首是哪个"，但**不播**。
@@ -155,9 +197,11 @@ class MusicPlayerProvider extends ChangeNotifier {
   Future<void> _restoreLastTrack() async {
     if (_tracks.isEmpty) return;
     String? lastId;
+    int lastPosMs = 0;
     try {
       final sp = await SharedPreferences.getInstance();
       lastId = sp.getString(_kLastTrackId);
+      lastPosMs = sp.getInt(_kLastPositionMs) ?? 0;
     } catch (e) {
       debugPrint('[Music] 读取上次曲目失败: $e');
       return;
@@ -171,15 +215,38 @@ class MusicPlayerProvider extends ChangeNotifier {
     if (idx < 0) return;
 
     _currentIndex = idx;
-    // 时长用曲目自带的（本地导入时读过的），这样进度条能显示总长、
-    // 进度停在 0 —— 看起来就是"切到这首、还没播"，而不是"0:00 / 0:00"。
+    // 时长用曲目自带的（本地导入时读过的），这样进度条能显示总长。
+    // ⚠️ 2026-12-02：上一版把进度写死成 0，用户报「滑掉通知栏 / 停止后
+    // 没有进度保存，上次只把时长修出来了」—— 所以现在把上次的秒数也恢复。
     _duration = _tracks[idx].duration ?? Duration.zero;
-    _position = Duration.zero;    // 封面走磁盘/内嵌元数据，不涉及网络。
+    _position = _clampResumePosition(lastPosMs, _duration);
+    _lastPosSavedAt = DateTime.fromMillisecondsSinceEpoch(0);
+    // 封面走磁盘/内嵌元数据，不涉及网络。
     unawaited(_loadArtwork(_tracks[idx]));
     // 歌词同理（本地 .lrc 已经读过了）。
     _lyricsTrackId = _tracks[idx].id;
     unawaited(_loadLyrics(_tracks[idx]));
     notifyListeners();
+  }
+
+  /// 把「上次存下的毫秒」夹进合理区间 —— **纯函数，好测**。
+  ///
+  /// 三个边界都是真会撞上的：
+  /// - 存的时候还没读到时长（`duration == 0`）→ 位置只能给 0，
+  ///   否则进度条会画到一个不存在的范围外；
+  /// - 存的比当前曲目的时长还大（换过文件 / 文件被裁过）→ 夹到末尾；
+  /// - 只剩最后 2 秒（上次是听完被杀）→ 回到 0，否则一按播放就"播完了"。
+  @visibleForTesting
+  static Duration clampResumePosition(int savedMs, Duration duration) =>
+      _clampResumePosition(savedMs, duration);
+
+  static Duration _clampResumePosition(int savedMs, Duration duration) {
+    if (savedMs <= 0) return Duration.zero;
+    if (duration <= Duration.zero) return Duration.zero;
+    final ms = savedMs.clamp(0, duration.inMilliseconds);
+    // 距结尾不到 2 秒就从头来。
+    if (duration.inMilliseconds - ms < 2000) return Duration.zero;
+    return Duration(milliseconds: ms);
   }
 
   /// 小组件播放键把 App 拉起来之后调用：接着上次那首放。
@@ -645,6 +712,25 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   Future<void> play() async {
     _clearError();
+    // ⚠️ 2026-12-02：`stop()` 之后 `player.audioSource` 是被清掉的，
+    // 这时直接 `play()` 什么都不会发生（也不报错）—— 正是「停止后无法播放」
+    // 的另一半原因。所以这里先判断「有没有音源」，没有就按当前曲目重新加载。
+    if (_player.audioSource == null) {
+      if (_currentIndex < 0 || _currentIndex >= _tracks.length) {
+        if (_tracks.isEmpty) {
+          _error = '曲库是空的，先导入歌曲再点播放';
+          notifyListeners();
+          return;
+        }
+        await _playIndex(0);
+        return;
+      }
+      // 记住"接着哪一秒放"，重新加载完成后跳回去。
+      final resumeAt = _position;
+      await _playIndex(_currentIndex);
+      if (resumeAt > Duration.zero) await seek(resumeAt);
+      return;
+    }
     // ⚠️ **不能 await `_player.play()`** —— 它的 Future 要等播放结束/暂停/停止
     // 才完成（just_audio 0.10.6 文档）。await 它等于把调用方也一起挂住。
     // 详细的踩坑经过写在 `_playIndex` 里那句同样的注释上。
@@ -656,6 +742,9 @@ class MusicPlayerProvider extends ChangeNotifier {
   Future<void> pause() async {
     try {
       await _player.pause();
+      // 暂停那一刻立刻把进度写盘（不走 4 秒节流）——
+      // 否则「暂停后滑掉通知栏」会退回到最多 4 秒前的位置。
+      unawaited(_saveProgress(_position, force: true));
     } catch (e) {
       _setPlaybackError(e);
     }
@@ -738,13 +827,27 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   /// 停止播放并收起通知（通知被划掉时走这里）。
+  ///
+  /// ## 2026-12-02 修：划掉通知不该等于「把这首去掉」
+  ///
+  /// 用户报：「滑掉通知栏也会清空播放，变为没有正在播放的歌曲，和上个问题一样。
+  /// 停止后无法播放，无进度保存，上次只把歌曲时长修复出来了。」
+  ///
+  /// 原来的实现把 `_currentIndex = -1`、位置和时长清零 —— 于是：
+  /// 1. 界面上变成「当前暂时无播放歌曲」，等于**把这一首从播放器里踢掉**了；
+  /// 2. `togglePlayPause` 看到 `currentTrack == null` 只会去放第 0 首，
+  ///    用户听着 A 却被切到列表第一首 —— 「停止后无法播放」的实感就是这个；
+  /// 3. 进度一起没了，接着播也无从谈起。
+  ///
+  /// 现在**保留曲目和进度，只停声音**：划掉通知 = 停止这一次播放，
+  /// 歌曲、位置、封面、歌词原样留着，按播放就接着那一秒放。
+  /// 真正要从播放器里移除一首，走 [removeTrack]（那里的 `_currentIndex = -1` 是对的）。
   Future<void> stopPlayback() async {
+    // 停之前先把进度写盘（不走节流）—— 之后哪怕进程被杀也能恢复到这一刻。
+    await _saveProgress(_position, force: true);
     await _stopInternal();
-    _currentIndex = -1;
-    _position = Duration.zero;
-    _duration = Duration.zero;
-    _lyrics = Lyrics.empty;
-    _lyricsTrackId = null;
+    _position = _clampResumePosition(_position.inMilliseconds, _duration);
+    _playing = false;
     notifyListeners();
     await MusicNotificationService.instance.dismiss();
     // ⚠️ 这三样必须一起收（2026-11-30 复查补的）。
@@ -756,6 +859,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     //
     // 三样都是「看起来还在放，其实已经停了」的形状 —— 和他最讨厌的
     // 「坏的链路假装自己是好的」是同一个坑。
+    //
+    // ⚠️ 但 `_lyrics` 本身**不清**：曲目还在，歌词就该还在（重新打开音乐页
+    // 要能立刻看到这首歌的词，而不是先空一帧再去读文件）。
     await DesktopLyricsService.instance.hide();
     await MusicWidgetService.instance.clear();
   }
@@ -1053,8 +1159,18 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   void _onPlayerState(PlayerState state) {
+    final wasPlaying = _playing;
     _playing = state.playing;
     _processing = state.processingState;
+    // 播放中 → 暂停（含"播完了"、"被系统抢焦点"）时，把进度和状态立刻落一次盘。
+    //
+    // 用户 2026-12-02：「滑掉通知栏也会清空播放，变为没有正在播放的歌曲，
+    // 和上个问题一样。停止后无法播放，无进度保存」——
+    // 这里就是给「状态一变就没了」兜底：只要从"在播"变成"不播"，
+    // 磁盘上就有一份「哪首、第几秒」，冷启动能原样摆回来。
+    if (wasPlaying && !state.playing) {
+      unawaited(_saveProgress(_position, force: true));
+    }
     notifyListeners();
     _syncNotification();
     unawaited(MusicWidgetService.instance.sync(
@@ -1083,6 +1199,8 @@ class MusicPlayerProvider extends ChangeNotifier {
   void _onPosition(Duration value) {
     _position = value;
     notifyListeners();
+    // 进度落盘（节流 4 秒）。滑掉通知栏 / 被系统杀进程都能恢复到这里。
+    unawaited(_saveProgress(value));
     // 桌面歌词只在「换行」时才真的过通道（服务内部判重），所以这里每帧调
     // 是安全的、也是必要的 —— 不能靠定时器猜，那样暂停时它还在跳。
     unawaited(DesktopLyricsService.instance.sync(
