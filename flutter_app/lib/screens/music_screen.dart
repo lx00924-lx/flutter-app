@@ -242,7 +242,11 @@ class _MusicScreenState extends State<MusicScreen>
                 offset: Offset(0, (1 - _sheetProgress) * MediaQuery.of(context).size.height),
                 child: _ImmersivePlayerScreen(
                   coverHidden: _sheetProgress > 0.01 && _sheetProgress < 0.99,
-                  onOpenLyrics: () => _openLyricsScreen(context),
+                  onOpenLyrics: () => _openLyricsScreen(context, () {
+                    _sheetCtrl.stop();
+                    _sheetCtrl.value = _sheetProgress;
+                    _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
+                  }),
                   onCollapse: () {
                     _sheetCtrl.stop();
                     _sheetCtrl.value = _sheetProgress;
@@ -658,14 +662,20 @@ class _MusicScreenState extends State<MusicScreen>
   /// 不是一条独立的导航路径，退出去还得再找音乐页。
   /// 沉浸页单击 → 整屏歌词页。
   ///
-  /// 浮层还在底下那条不收起：从歌词屏返回时应该回到沉浸页原样，
+  /// 浮层还在底下那条不收起：从歌词屏**单击**返回时应该回到沉浸页原样，
   /// 而不是先掉回音乐页。所以这里只是压一个新路由上去。
-  void _openLyricsScreen(BuildContext context) {
+  ///
+  /// `onCollapse` 透传给歌词屏：歌词屏的收起按钮要和沉浸页的**同一个行为**
+  /// —— 收起整个播放浮层（回音乐页），而不是只退回沉浸页。
+  /// 两条路分工（用户 2026-12-02 指定）：
+  ///   单击屏幕      → 只回沉浸页
+  ///   收起按钮/下滑  → 收掉整个浮层
+  void _openLyricsScreen(BuildContext context, VoidCallback onCollapse) {
     Navigator.of(context).push(
       PageRouteBuilder<void>(
         opaque: true,
         transitionDuration: const Duration(milliseconds: 240),
-        pageBuilder: (_, __, ___) => const _LyricsScreen(),
+        pageBuilder: (_, __, ___) => _LyricsScreen(onCollapse: onCollapse),
         // 从下往上淡入，和沉浸页浮层升起的方向一致。
         transitionsBuilder: (_, anim, __, child) {
           final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
@@ -2860,7 +2870,19 @@ class _MiniPlayerDragAreaState extends State<_MiniPlayerDragArea> {
 ///
 /// 点击歌词行仍然会 seek（`LyricsView.onSeek`），这是他在 2026-12-01 定的行为。
 class _LyricsScreen extends StatelessWidget {
-  const _LyricsScreen();
+  const _LyricsScreen({this.onCollapse});
+
+  /// 收起按钮要做的事 —— 和沉浸页的收起**同一个行为**（收掉整个播放浮层）。
+  ///
+  /// 用户 2026-12-02：「再次单击返回沉浸页，而不是现在的点击收起按钮或返回键
+  /// 返回沉浸页，歌词页的收起按钮应该和沉浸页一样收起界面。」
+  ///
+  /// 所以两件事必须分开：
+  ///   - 点屏幕空白处（`GestureDetector.onTap`）→ 只 `maybePop` 回沉浸页，
+  ///     **保留浮层**，用户能继续看封面；
+  ///   - 顶栏那颗 `⌄` → 先 pop 掉歌词路由，再调 `onCollapse` 把浮层收掉，
+  ///     和沉浸页那颗按钮落到同一个结果（回到音乐页）。
+  final VoidCallback? onCollapse;
 
   @override
   Widget build(BuildContext context) {
@@ -2873,7 +2895,14 @@ class _LyricsScreen extends StatelessWidget {
     return Scaffold(
       backgroundColor: isDark ? const Color(0xFF0B1220) : const Color(0xFFF8FAFC),
       body: SafeArea(
-        child: Column(
+        child: GestureDetector(
+          // 单击任意空白处回沉浸页。`behavior: opaque` 是必须的 ——
+          // 否则点在没有子控件覆盖的地方（行与行之间的空隙）不触发，
+          // 用户会觉得"点了没反应"。`LyricsView` 自己要处理点击行跳转，
+          // 它在手势竞技场里先拿到，不会被这里抢走。
+          behavior: HitTestBehavior.opaque,
+          onTap: () => Navigator.of(context).maybePop(),
+          child: Column(
           children: [
             // 顶栏
             Padding(
@@ -2881,10 +2910,15 @@ class _LyricsScreen extends StatelessWidget {
               child: Row(
                 children: [
                   IconButton(
-                    tooltip: '返回',
+                    tooltip: '收起',
                     icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 30),
                     color: fg,
-                    onPressed: () => Navigator.of(context).maybePop(),
+                    onPressed: () {
+                      // 先退出歌词这一层，再收掉底下的播放浮层。
+                      // 顺序不能反：浮层收起是动画，叠在歌词路由底下看不见。
+                      Navigator.of(context).maybePop();
+                      onCollapse?.call();
+                    },
                   ),
                   Expanded(
                     child: Column(
@@ -2932,10 +2966,11 @@ class _LyricsScreen extends StatelessWidget {
                       lyrics: player.lyrics,
                       position: player.position,
                       onSeek: player.seek,
-                      emptyPlaceholder: '这首歌还没有歌词',
+                      emptyPlaceholder: '暂时没有歌词请添加歌词文件',
                     ),
             ),
           ],
+        ),
         ),
       ),
     );
