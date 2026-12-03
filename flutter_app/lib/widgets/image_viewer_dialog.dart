@@ -545,11 +545,19 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
     final double limitY = _viewport.height * (scale - 1);
     if (limitX <= 0 && limitY <= 0) return;
 
+    // ⚠️ 2026-12-03：`InteractiveViewer` 自己会把平移夹在
+    // 「合法范围 ± boundaryMargin」里。所以慢速拖到露出黑边后松手，
+    // 位置正好停在 `-limit - 24`（或 `0 + 24`）这种**差一点点**的地方，
+    // 下面那个「差 < 0.5 就不动」的判断会认为"已经合法"，于是不回弹 ——
+    // 这就是用户说的「慢速拖到露黑边不回弹、只快速拖才回弹」。
+    // 只要有任何一个方向越出了**合法边界**（不是 overscroll 边界），就该弹。
+    const double eps = 0.5;
+    final bool outX = t.x < -limitX - eps || t.x > eps;
+    final bool outY = t.y < -limitY - eps || t.y > eps;
+    if (!outX && !outY) return;
+
     final double clampedX = t.x.clamp(-limitX, 0.0).toDouble();
     final double clampedY = t.y.clamp(-limitY, 0.0).toDouble();
-
-    // 已经在合法范围内，不动（避免每次松手都触发一次动画）
-    if ((clampedX - t.x).abs() < 0.5 && (clampedY - t.y).abs() < 0.5) return;
 
     // 重建一个干净矩阵：缩放 + 精确贴边的平移。不用 clone() 再 setTranslationRaw ——
     // 那样会把拖动过程中累积的其它矩阵项带进插值路径，落点偏一点就留黑边。

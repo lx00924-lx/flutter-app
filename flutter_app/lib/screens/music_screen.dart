@@ -2036,6 +2036,15 @@ class _PlaylistDetailScreen extends StatelessWidget {
             icon: const Icon(Icons.edit_outlined),
             onPressed: () => _rename(context, playlist),
           ),
+          // ⚠️ 2026-12-03：用户报「自己新建的歌单页删不掉」。
+          // 查下来不是删除被拦，是**这个按钮根本没做过** ——
+          // provider 的 `deletePlaylist` 一直在，但 UI 里从没有入口。
+          if (playlist.id != MusicPlayerProvider.kFavoritesPlaylistId)
+            IconButton(
+              tooltip: '删除歌单',
+              icon: const Icon(Icons.delete_outline),
+              onPressed: () => _delete(context, player, playlist),
+            ),
         ],
       ),
       body: items.isEmpty
@@ -2111,6 +2120,42 @@ class _PlaylistDetailScreen extends StatelessWidget {
     ctrl.dispose();
     if (name == null || !context.mounted) return;
     await context.read<MusicPlayerProvider>().renamePlaylist(p.id, name);
+  }
+
+  /// 删歌单：先确认，删完退回歌单列表。
+  ///
+  /// ⚠️ 「我喜欢的音乐」走不到这里（按钮不给它画），这里再挡一道 ——
+  /// 万一以后别处也调，不该靠"UI 没画按钮"来保证。
+  Future<void> _delete(
+    BuildContext context,
+    MusicPlayerProvider player,
+    MusicPlaylist p,
+  ) async {
+    if (p.id == MusicPlayerProvider.kFavoritesPlaylistId) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除歌单'),
+        content: Text(
+          p.trackIds.isEmpty
+              ? '删除「${p.name}」？'
+              : '删除「${p.name}」？\n\n歌单里有 ${p.trackIds.length} 首歌，'
+                  '删除歌单不会删掉歌曲本身。',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await player.deletePlaylist(p.id);
+    if (!context.mounted) return;
+    // 删的是当前这个页面的歌单 —— 留着会变成「这个歌单已经不在了」的空壳页。
+    Navigator.of(context).pop();
   }
 }
 

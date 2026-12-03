@@ -730,8 +730,13 @@ class MusicPlayerProvider extends ChangeNotifier {
         return;
       }
       // 记住"接着哪一秒放"，重新加载完成后跳回去。
+      // ⚠️ 传进 `_playIndex` 而不是在外面补一次 `seek` —— 否则界面会先把
+      // 进度条画到 0（_position 被归零的那一刻），再跳回上次的位置，
+      // 用户看到的就是「进度条闪回开头一下」。
       final resumeAt = _position;
-      await _playIndex(_currentIndex);
+      await _playIndex(_currentIndex, resumeAt: resumeAt);
+      // 流里报上来的位置可能还是 0（解码器刚起），而我们要的是"接上"。
+      // 所以这里再补一次 seek 兜底：resumeAt 有效就确保回到那一秒。
       if (resumeAt > Duration.zero) await seek(resumeAt);
       return;
     }
@@ -984,7 +989,14 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 用户看到明确错误、并且可以立刻重试，而不是整个播放器假死。
   static const Duration _loadTimeout = Duration(seconds: 30);
 
-  Future<void> _playIndex(int index) async {
+  /// [resumeAt] 只给「恢复播放」用（停止后再按播放）。
+  ///
+  /// ⚠️ 2026-12-03：为什么要有这个参数 —— 用户报「点播放会接着上次那一秒，
+  /// 但进度条先闪回开头一下」。根因是这里无条件 `_position = Duration.zero`
+  /// 并立刻 `notifyListeners()`，界面先把进度条画到 0，等 `setAudioSource`
+  /// 完成后才 seek 回去 —— **声音是对的，画面先错了一下**。
+  /// 传了 resumeAt 就直接把位置设成它，少这一跳。
+  Future<void> _playIndex(int index, {Duration? resumeAt}) async {
     if (index < 0 || index >= _tracks.length) return;
     if (_busy) {
       // 不再静默丢弃 —— 这是「点了没反应」最难查的形状。
@@ -995,7 +1007,7 @@ class MusicPlayerProvider extends ChangeNotifier {
     _busy = true;
     _clearError();
     _currentIndex = index;
-    _position = Duration.zero;
+    _position = resumeAt ?? Duration.zero;
     _duration = Duration.zero;
     notifyListeners();
     // 记下落盘的「上次曲目」，供小组件播放键把 App 拉起来后续播。
@@ -1025,6 +1037,17 @@ class MusicPlayerProvider extends ChangeNotifier {
             '加载音频超时（${_loadTimeout.inSeconds} 秒），可能是网络问题或文件读不到'),
       );
       await _player.setVolume(_volume);
+      // ⚠️ 2026-12-03：**必须在 play() 之前 seek**，否则会先从头出声再跳，
+      // 用户听到的是一瞬间的开头。先跳到位再播，第一声就是对的。
+      if (resumeAt != null && resumeAt > Duration.zero) {
+        try {
+          await _player.seek(resumeAt);
+          _position = resumeAt;
+        } catch (e) {
+          // seek 失败不该让整首歌放不出来 —— 从头发也算有个结果。
+          debugPrint('[Music] 恢复位置 seek 失败，从开头播: $e');
+        }
+      }
       // ⚠️⚠️ **绝对不能 await 这一句。** 这是 2026-11-30 真机抓日志挖出来的根因：
       //
       // just_audio 的 `play()` 文档原话（0.10.6，`just_audio.dart` 1068 行）：

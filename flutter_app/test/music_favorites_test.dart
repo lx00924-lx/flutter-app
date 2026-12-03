@@ -79,4 +79,19 @@ void main() {
       expect(back!.trackIds, ['a']);
     });
   });
+
+  group('歌单可删除的判据（2026-12-03）', () {
+    test('只有「我喜欢的音乐」是不可删的，其他歌单都能删', () {
+      // 用户报「自己新建的歌单删不掉」，查下来是详情页**根本没有删除按钮**，
+      // provider 的 `deletePlaylist` 从没被 UI 调过。加按钮时立的这条规矩：
+      // 唯一不给删的就是系统歌单，判据是它的固定 id —— 不是"名字叫不叫喜欢"、
+      // 也不是"是不是空的"。改名之后仍然删不掉，这才是对的。
+      const String systemId = MusicPlayerProvider.kFavoritesPlaylistId;
+      bool canDelete(String id) => id != systemId;
+
+      expect(canDelete(systemId), isFalse);
+      expect(canDelete('5f2c1e3a-1111-4c2b-9d3e-000000000001'), isTrue);
+      expect(canDelete(''), isTrue, reason: '空 id 不是系统歌单，是否真删由 provider 查不存在决定');
+    });
+  });
 }

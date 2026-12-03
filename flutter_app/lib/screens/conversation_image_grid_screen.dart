@@ -220,22 +220,37 @@ class _ConversationImageGridScreenState
     final bool isDark = Theme.of(context).brightness == Brightness.dark;
     final Color bg = isDark ? Colors.black : Colors.white;
     final Color fg = isDark ? Colors.white : Colors.black87;
-    return Scaffold(
-      backgroundColor: bg,
-      appBar: AppBar(
+    return PopScope(
+      // ⚠️ 2026-12-03：用户报「多选时点返回键直接退出网格，应该先退出多选」。
+      // 多选是我们自己加的一层状态，返回键应该先收这一层，再退出页面。
+      // `canPop: false` + 手动 pop 的组合会吞掉真正的退出，所以这里只在
+      // 多选态下拦，其余情况照常返回。
+      canPop: !_selectionMode,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_selectionMode) {
+          setState(() {
+            _selectionMode = false;
+            _selectedIndices.clear();
+          });
+        }
+      },
+      child: Scaffold(
         backgroundColor: bg,
-        foregroundColor: fg,
-        title: const Text('图片'),
-        actions: [
-          if (_selectionMode)
-            IconButton(
-              tooltip: '退出多选',
-              icon: const Icon(Icons.close),
-              onPressed: () => setState(() {
-                _selectionMode = false;
-                _selectedIndices.clear();
-              }),
-            ),
+        appBar: AppBar(
+          backgroundColor: bg,
+          foregroundColor: fg,
+          title: const Text('图片'),
+          actions: [
+            if (_selectionMode)
+              IconButton(
+                tooltip: '退出多选',
+                icon: const Icon(Icons.close),
+                onPressed: () => setState(() {
+                  _selectionMode = false;
+                  _selectedIndices.clear();
+                }),
+              ),
           if (_selectionMode && _hasSelection)
             IconButton(
               tooltip: '保存选中图片',
@@ -369,6 +384,7 @@ class _ConversationImageGridScreenState
                 );
               },
             ),
+      ),
     );
   }
 }
