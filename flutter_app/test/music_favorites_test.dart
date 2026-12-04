@@ -94,4 +94,52 @@ void main() {
       expect(canDelete(''), isTrue, reason: '空 id 不是系统歌单，是否真删由 provider 查不存在决定');
     });
   });
+
+  group('进度条位置的夹取（2026-12-04）', () {
+    // 用户先报「点播放，进度条先闪回开头」，我改成提前设位置；
+    // 他又报「现在变成往后闪了」。两次是同一个根因：位置对，但时长是 0，
+    // 界面把上限当成 1 毫秒，位置被压到最左，等真时长回来再窜回中间。
+    // 这组测试钉住的就是「时长未知时不许动位置」。
+    const Duration twoMin = Duration(minutes: 2);
+
+    test('时长已知：正常夹在 [0, duration]', () {
+      expect(
+        MusicPlayerProvider.displayPosition(const Duration(seconds: 30), twoMin),
+        const Duration(seconds: 30),
+      );
+    });
+
+    test('时长已知：拖过尾巴贴住末尾，而不是回弹到 0', () {
+      expect(
+        MusicPlayerProvider.displayPosition(const Duration(minutes: 5), twoMin),
+        twoMin,
+      );
+    });
+
+    test('时长未知（0）：位置原样返回，不能被夹成 0', () {
+      // ⚠️ 这一条就是「往后闪」的根因。夹成 0 会让滑块先跳到最左，
+      // 等 `_onDuration` 报回真时长又跳回中间。
+      const Duration pos = Duration(seconds: 45);
+      expect(
+        MusicPlayerProvider.displayPosition(pos, Duration.zero),
+        pos,
+        reason: '时长还没读到，不能把位置当成 0 —— 那是"先跳开头再窜回来"的来源',
+      );
+    });
+
+    test('时长未知（0）：也不能夹成 1 毫秒这种假上限', () {
+      const Duration pos = Duration(seconds: 45);
+      final shown = MusicPlayerProvider.displayPosition(pos, Duration.zero);
+      expect(shown.inMilliseconds, greaterThan(1000),
+          reason: '旧代码 dur==0 时 clamp 上限是 1ms，位置会被压到最左端');
+    });
+
+    test('负位置兜底成 0（时长已知时）', () {
+      expect(
+        MusicPlayerProvider.displayPosition(
+            const Duration(seconds: -5), twoMin),
+        Duration.zero,
+      );
+    });
+  });
 }

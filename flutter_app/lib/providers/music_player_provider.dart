@@ -241,6 +241,28 @@ class MusicPlayerProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 把「要显示的位置」夹进界面能画的范围 —— **纯函数，好测**。
+  ///
+  /// ⚠️ 2026-12-04：这个 bug 我改错过两轮，所以把判据抽出来钉住。
+  ///
+  /// 用户先报「进度条往前闪（回到开头）」，改完报「变成往后闪」——
+  /// 两次是同一个根因的两面：**位置是对的，但时长空着**。
+  /// 界面那行原本写 `pos.clamp(0, dur > 0 ? dur : 1)`，`dur == 0` 时
+  /// 上限变成 **1 毫秒**，位置被压到最左端；等真时长报回来，位置一下
+  /// 窜回中间 —— 看起来就是「往后闪」。
+  ///
+  /// 规则：
+  /// - 时长已知（> 0）→ 正常夹到 `[0, duration]`（拖过尾巴要贴住末尾）；
+  /// - 时长未知 → **原样返回**，绝不夹成 0，也不夹成 1 毫秒。
+  ///   后者会把「还没读到时长」演成「这首歌就 1 毫秒」。
+  @visibleForTesting
+  static Duration displayPosition(Duration position, Duration duration) {
+    if (duration <= Duration.zero) return position;
+    if (position < Duration.zero) return Duration.zero;
+    if (position > duration) return duration;
+    return position;
+  }
+
   /// 把「上次存下的毫秒」夹进合理区间 —— **纯函数，好测**。
   ///
   /// 三个边界都是真会撞上的：
@@ -424,6 +446,14 @@ class MusicPlayerProvider extends ChangeNotifier {
 
     notifyListeners();
     _syncNotification(force: true);
+    // ⚠️ 2026-12-04：**必须补这一句**。上面 `_restoreLastTrack()` 只是把
+    // 「上次那首」摆回内存，而小组件早在 `AudioPlayer` 吐出 idle 状态那一刻
+    // 就被 `_onPlayerState` 写成「没有正在播放」了（那时 currentTrack 还是
+    // null）。不在这里补，用户看到的就是：
+    //   强制停止 → 点小组件播放键 → App 起来（进音乐页）→ 回桌面 →
+    //   小组件显示「没有正在播放」。
+    // 通知栏没这个症状，是因为上面那句 `_syncNotification` 一直兜着。
+    _syncWidget();
   }
 
   // ---------------------------------------------------------------- 曲库操作
@@ -872,7 +902,17 @@ class MusicPlayerProvider extends ChangeNotifier {
   Future<void> seek(Duration position) async {
     try {
       await _player.seek(position);
-      _position = position;
+      // ⚠️ 2026-12-04：这里原先直接 `_position = position`。用户拖进度条时
+      // 位置只会在 `_duration` 之内，看起来没事。但**程序自己在切换/恢复时
+      // 调 seek(resumeAt)**，而那一刻 `_duration` 可能还是 0（新歌没报时长），
+      // 界面 `pos.clamp(0, dur>0?dur:1)` 就把它压成 1ms，于是出现
+      // 「往后闪」。
+      // 这里只做**上限**夹取（不夹下限、也不套 `_clampResumePosition` 那条
+      // 「距结尾 2 秒退回 0」的恢复语义 —— 那条会让用户把进度拖到最后两秒时
+      // 被弹回开头）。时长未知就原样保留，绝不能夹成 0。
+      _position = _duration > Duration.zero && position > _duration
+          ? _duration
+          : position;
       notifyListeners();
       // 拖进度是"用户在动"，指纹会变，顺手同步一次通知上的进度条。
       _syncNotification(force: true);
@@ -1078,7 +1118,17 @@ class MusicPlayerProvider extends ChangeNotifier {
     _clearError();
     _currentIndex = index;
     _position = resumeAt ?? Duration.zero;
-    _duration = Duration.zero;
+    // ⚠️ **不要无条件归零。** 2026-12-04 用户报「进度条改成往后闪了」——
+    // 上一版把位置提前设对（`_position = resumeAt`）修掉了往前闪，
+    // 但这一行仍然把 `_duration` 清成 0，界面那边是
+    // `pos.clamp(0, dur > 0 ? dur : 1)`：dur=0 时上限变成 **1 毫秒**，
+    // 位置被压到最左端；等 `_onDuration` 报回真时长，位置又从 1ms 弹回
+    // 原来那一秒 —— 视觉上就是「先跳到开头，再一下窜回中间」。
+    // 往前闪和往后闪是同一个根因的两种表现：**位置对，但时长空着**。
+    //
+    // 有新歌的已知时长就用它；没有（本地曲导入时没解析）就保留原值不清零，
+    // 让界面上那根条的 max 至少不是 1。
+    _duration = _tracks[index].duration ?? _duration;
     notifyListeners();
     // 记下落盘的「上次曲目」，供小组件播放键把 App 拉起来后续播。
     unawaited(_rememberTrack(_tracks[index]));
@@ -1255,6 +1305,31 @@ class MusicPlayerProvider extends ChangeNotifier {
     await refreshCacheFlags();
   }
 
+  /// 把当前状态推给桌面小组件。
+  ///
+  /// ⚠️ 2026-12-04：抽出来是因为**漏过一处**。冷启动时 `AudioPlayer` 一建好
+  /// 就吐 idle 状态，`_onPlayerState` 里会 sync 一次 —— 而那一刻
+  /// `_restoreLastTrack()` 还没跑，`currentTrack` 是 null，于是
+  /// `music_has_track=false` 被写进小组件。等曲目恢复之后只调了
+  /// `notifyListeners()` / `_syncNotification()`，**小组件没人再管** →
+  /// 用户看到的正是「强制停止再打开，返回桌面小组件变成没有正在播放」。
+  /// （通知栏没事，因为它有 `_syncNotification` 兜着。）
+  ///
+  /// 所有需要让小组件跟上的时机都该走这里，别再各写一份参数列表。
+  void _syncWidget() {
+    unawaited(MusicWidgetService.instance.sync(
+      track: currentTrack,
+      isPlaying: _playing,
+      position: _position,
+      duration: _duration,
+      artwork: _artworkBytes,
+      lyric: _settings.settings.musicWidgetLyric ? _currentLyricLine : '',
+      shuffle: _shuffle,
+      repeatMode: _repeatMode.name,
+      lyricsOn: _settings.settings.desktopLyricsEnabled,
+    ));
+  }
+
   void _onPlayerState(PlayerState state) {
     final wasPlaying = _playing;
     _playing = state.playing;
@@ -1270,20 +1345,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     }
     notifyListeners();
     _syncNotification();
-    unawaited(MusicWidgetService.instance.sync(
-      track: currentTrack,
-      isPlaying: _playing,
-      position: _position,
-      duration: _duration,
-      // 用户 2026-11-30：小组件要「控件播放 + 上一首下一首 + 歌词 + 专辑背景图」。
-      // 控件那三颗在 Kotlin 侧（走广播），这里只喂数据。
-      artwork: _artworkBytes,
-      lyric: _settings.settings.musicWidgetLyric ? _currentLyricLine : '',
-      // 三颗新按钮的状态（用户 2026-11-30 晚要的循环 / 随机 / 词）。
-      shuffle: _shuffle,
-      repeatMode: _repeatMode.name,
-      lyricsOn: _settings.settings.desktopLyricsEnabled,
-    ));
+    // 统一走 `_syncWidget`。这里原来内联了一份参数列表 —— 和 `_onPosition`
+    // 那份是两处拷贝，改一处忘一处就是「小组件不动」的来源。
+    _syncWidget();
     if (state.processingState == ProcessingState.completed) {
       unawaited(_onCompleted());
     }
@@ -1309,17 +1373,7 @@ class MusicPlayerProvider extends ChangeNotifier {
     //
     // 小组件上的歌词是**另一回事**：它由用户 2026-11-30 要的「桌面小组件加
     // 显示歌词按钮」控制，跟通知栏无关（通知栏不放歌词，太挤）。
-    unawaited(MusicWidgetService.instance.sync(
-      track: currentTrack,
-      isPlaying: _playing,
-      position: value,
-      duration: _duration,
-      artwork: _artworkBytes,
-      lyric: _settings.settings.musicWidgetLyric ? _currentLyricLine : '',
-      shuffle: _shuffle,
-      repeatMode: _repeatMode.name,
-      lyricsOn: _settings.settings.desktopLyricsEnabled,
-    ));
+    _syncWidget();
   }
 
   void _onDuration(Duration? value) {

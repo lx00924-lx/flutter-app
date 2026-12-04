@@ -388,6 +388,19 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
   bool _interactionActive = false;
   Offset _lastInteractionTranslation = Offset.zero;
 
+  /// 这次拖动过程中**是否真的顶到过合法边界外**。
+  ///
+  /// 为什么不能只看松手那一刻的位置：`InteractiveViewer` 松手会跑自己的
+  /// 回边动画，等我们下一帧去看时它可能已经把位置夹回合法范围了 ——
+  /// 于是 `_springBack` 判定「已合法」直接返回，表现为「慢拖不回弹」。
+  /// 记一个"过程中越界过"的标记，松手时据此决定要不要接管。
+  bool _draggedOutOfBounds = false;
+
+  /// 松手后由我们接管回弹期间置 false，让 `panEnabled` 变 false 打断
+  /// `InteractiveViewer` 自己的惯性/回边动画（它和我们的动画写同一个
+  /// controller，谁后写谁赢 —— 这就是「先回弹再闪回锁边」的根因）。
+  bool _springingBack = false;
+
   double get _currentScale =>
       _transformationController.value.getMaxScaleOnAxis();
 
@@ -467,6 +480,8 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
   void _handleInteractionStart() {
     _interactionGeneration++;
     _interactionActive = true;
+    _draggedOutOfBounds = false;
+    _springingBack = false;
     final t = _transformationController.value.getTranslation();
     _lastInteractionTranslation = Offset(t.x, t.y);
     _stopZoomAnimation();
@@ -478,6 +493,13 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
     final scale = _currentScale;
     final limitX = _viewport.width * (scale - 1);
     final limitY = _viewport.height * (scale - 1);
+    // 过程中越界过一次就记住。松手时 `InteractiveViewer` 可能已经把位置
+    // 夹回合法范围，只看那一刻会漏判（见 `_draggedOutOfBounds` 的注释）。
+    if (scale > 1.0 + 0.001 &&
+        (t.x < -limitX - 0.5 || t.x > 0.5 ||
+            t.y < -limitY - 0.5 || t.y > 0.5)) {
+      _draggedOutOfBounds = true;
+    }
     final hitLeft = t.x <= -limitX + 0.5 && _lastInteractionTranslation.dx <= t.x;
     final hitRight = t.x >= -0.5 && _lastInteractionTranslation.dx >= t.x;
     final hitTop = t.y <= -limitY + 0.5 && _lastInteractionTranslation.dy <= t.y;
@@ -497,9 +519,40 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
   void _handleInteractionEnd() {
     _interactionActive = false;
     final generation = ++_interactionGeneration;
+    // ⚠️ 2026-12-04：**必须在同一帧里就动手**，不能再等 postFrameCallback。
+    //
+    // 用户报「快划先回弹、然后闪回到带黑边的锁边」。原因是两套动画抢同一个
+    // `TransformationController`：`InteractiveViewer` 松手会立刻启动它自己的
+    // 回边/惯性动画；我们晚一帧才 `_animateTo`，于是先看到它弹回（或者它
+    // 覆盖我们的结果），中途又被它拽回 `-limit-24` 那种锁边位置。
+    //
+    // 现在的做法：**当场把 `panEnabled` 置 false**（build 里读
+    // `_springingBack`），Flutter 会因此停掉 InteractiveViewer 内部的手势
+    // 动画；再由我们独占 controller 跑回弹；动画结束后恢复。
+    final Matrix4 m = _transformationController.value;
+    final double scale = m.getMaxScaleOnAxis();
+    final t = m.getTranslation();
+    final double limitX = _viewport.width * (scale - 1);
+    final double limitY = _viewport.height * (scale - 1);
+    final bool outOfBounds = scale > 1.0 + 0.001 &&
+        (t.x < -limitX - 0.5 || t.x > 0.5 ||
+            t.y < -limitY - 0.5 || t.y > 0.5);
+    // 松手位置已经合法，但过程中越界过（被它自己夹回来的）—— 也要接管，
+    // 否则就是用户说的「慢拖不回弹」。这种情况下位置已经在合法范围，
+    // `_springBack` 会算出一个几乎相邻的落点，动画很短，观感是"贴边吸附"。
+    if (outOfBounds || _draggedOutOfBounds) {
+      _springingBack = true;
+      if (mounted) setState(() {});
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _interactionActive || generation != _interactionGeneration) return;
-      _springBack();
+      if (!mounted || _interactionActive || generation != _interactionGeneration) {
+        if (_springingBack) {
+          _springingBack = false;
+          if (mounted) setState(() {});
+        }
+        return;
+      }
+      _springBack(fromInteraction: true);
     });
   }
 
@@ -525,7 +578,7 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
   ///
   /// 现在改成：**按当前 scale 重建一个干净的矩阵**（只有缩放 + 平移），
   /// 平移量直接夹到 `[-W(s-1), 0]`，这样落点必然贴边、不会留黑边。
-  void _springBack() {
+  void _springBack({bool fromInteraction = false}) {
     final Matrix4 m = _transformationController.value;
     final double scale = m.getMaxScaleOnAxis();
     final t = m.getTranslation();
@@ -535,6 +588,7 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
       if (t.x.abs() > 0.5 || t.y.abs() > 0.5) {
         _animateTo(Matrix4.identity());
       }
+      if (fromInteraction) _releaseSpringLock();
       return;
     }
 
@@ -543,7 +597,10 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
     //   视图原点相对 child 左上角的偏移范围即 [-W(s-1), 0]。）
     final double limitX = _viewport.width * (scale - 1);
     final double limitY = _viewport.height * (scale - 1);
-    if (limitX <= 0 && limitY <= 0) return;
+    if (limitX <= 0 && limitY <= 0) {
+      if (fromInteraction) _releaseSpringLock();
+      return;
+    }
 
     // ⚠️ 2026-12-03：`InteractiveViewer` 自己会把平移夹在
     // 「合法范围 ± boundaryMargin」里。所以慢速拖到露出黑边后松手，
@@ -554,7 +611,12 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
     const double eps = 0.5;
     final bool outX = t.x < -limitX - eps || t.x > eps;
     final bool outY = t.y < -limitY - eps || t.y > eps;
-    if (!outX && !outY) return;
+    if (!outX && !outY) {
+      // 位置已经合法：可能是 InteractiveViewer 自己弹回去了。
+      // 这种情况下我们不该再插手，但要把锁解开。
+      if (fromInteraction) _releaseSpringLock();
+      return;
+    }
 
     final double clampedX = t.x.clamp(-limitX, 0.0).toDouble();
     final double clampedY = t.y.clamp(-limitY, 0.0).toDouble();
@@ -567,6 +629,26 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
       ..setEntry(0, 3, clampedX)
       ..setEntry(1, 3, clampedY);
     _animateTo(target);
+    if (fromInteraction) _releaseSpringLock();
+  }
+
+  /// 回弹动画结束后解除 `panEnabled` 的临时封锁。
+  ///
+  /// 直接立刻恢复会太早 —— 我们的 `_animateTo` 还要跑 200ms，期间若把
+  /// panEnabled 打开，`InteractiveViewer` 又可能接管。所以等动画跑完。
+  void _releaseSpringLock() {
+    if (!_springingBack) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      // 动画没跑完就再等一帧（`_animateTo` 用同一个 controller）。
+      if (_zoomAnimation.isAnimating) {
+        _releaseSpringLock();
+        return;
+      }
+      _springingBack = false;
+      _draggedOutOfBounds = false;
+      if (mounted) setState(() {});
+    });
   }
 
   void _handleTap() {
@@ -596,7 +678,13 @@ class _ImageViewerPageState extends State<_ImageViewerPage>
             maxScale: ImageViewerDialog.maxScale,
             scaleEnabled: true,
             // 缩放到 1.0 时把单指横向手势留给 PageView；放大后才启用图片平移。
-            panEnabled: _isZoomed,
+            //
+            // ⚠️ 2026-12-04：回弹期间（`_springingBack`）**必须关掉**。
+            // `InteractiveViewer` 松手会启动它自己的回边/惯性动画，和我们的
+            // `_animateTo` 抢同一个 controller —— 谁后写谁赢，表现成
+            // 「先回弹再闪回带黑边的锁边」。关掉 panEnabled 会打断它内部
+            // 那套手势动画，controller 就只剩我们在写。
+            panEnabled: _isZoomed && !_springingBack,
             // 允许越过边界再拖一小段，把背景露出来；松手由 _springBack 弹回。
             boundaryMargin: const EdgeInsets.all(_overscrollMargin),
             clipBehavior: Clip.hardEdge,

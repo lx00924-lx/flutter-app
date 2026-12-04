@@ -2031,20 +2031,58 @@ class _PlaylistDetailScreen extends StatelessWidget {
             icon: const Icon(Icons.play_circle_outline),
             onPressed: items.isEmpty ? null : () => player.playPlaylist(playlist),
           ),
-          IconButton(
-            tooltip: '重命名',
-            icon: const Icon(Icons.edit_outlined),
-            onPressed: () => _rename(context, playlist),
+          // ⚠️ 2026-12-04 用户需求：「歌单右上角编辑修改为三个点，点击后的
+          // 功能是修改歌单名称和修改歌单封面」。
+          //
+          // 原来这里是一颗「重命名」铅笔 + 一颗删除，写死了功能。
+          // 改成三点菜单：改名 / 换封面 / 删歌单。
+          // `setPlaylistCover` 早就在 provider 里（和当初的 `deletePlaylist`
+          // 一样，属于"能力有了、UI 没挂"），这次一并接上。
+          PopupMenuButton<String>(
+            tooltip: '更多',
+            icon: const Icon(Icons.more_vert),
+            onSelected: (v) {
+              switch (v) {
+                case 'rename':
+                  _rename(context, playlist);
+                case 'cover':
+                  _pickCover(context, player, playlist);
+                case 'delete':
+                  _delete(context, player, playlist);
+              }
+            },
+            itemBuilder: (_) => [
+              const PopupMenuItem(
+                value: 'rename',
+                child: ListTile(
+                  leading: Icon(Icons.drive_file_rename_outline),
+                  title: Text('修改歌单名称'),
+                  contentPadding: EdgeInsets.zero,
+                ),
+              ),
+              PopupMenuItem(
+                value: 'cover',
+                // 空歌单没有歌可选封面 —— 置灰，别点进去给个空列表。
+                enabled: items.isNotEmpty,
+                child: ListTile(
+                  leading: const Icon(Icons.image_outlined),
+                  title: const Text('修改歌单封面'),
+                  subtitle: items.isEmpty ? const Text('歌单里还没有歌') : null,
+                  contentPadding: EdgeInsets.zero,
+                ),
+              ),
+              // 「我喜欢的音乐」不给删除项 —— 它删不掉，就别画出来让人点。
+              if (playlist.id != MusicPlayerProvider.kFavoritesPlaylistId)
+                const PopupMenuItem(
+                  value: 'delete',
+                  child: ListTile(
+                    leading: Icon(Icons.delete_outline),
+                    title: Text('删除歌单'),
+                    contentPadding: EdgeInsets.zero,
+                  ),
+                ),
+            ],
           ),
-          // ⚠️ 2026-12-03：用户报「自己新建的歌单页删不掉」。
-          // 查下来不是删除被拦，是**这个按钮根本没做过** ——
-          // provider 的 `deletePlaylist` 一直在，但 UI 里从没有入口。
-          if (playlist.id != MusicPlayerProvider.kFavoritesPlaylistId)
-            IconButton(
-              tooltip: '删除歌单',
-              icon: const Icon(Icons.delete_outline),
-              onPressed: () => _delete(context, player, playlist),
-            ),
         ],
       ),
       body: items.isEmpty
@@ -2094,6 +2132,91 @@ class _PlaylistDetailScreen extends StatelessWidget {
               },
             ),
     );
+  }
+
+  /// 选一首歌当歌单封面（2026-12-04 用户要的功能）。
+  ///
+  /// 为什么是「选歌」而不是「选图」：`MusicPlaylist` 存的是
+  /// `coverTrackId`（一首歌的 id），封面图是从那首歌里抠出来的内嵌图。
+  /// 想支持任选一张图，得给模型加图片字段 + 走设置那套 2MB 预算，
+  /// 那是另一件事。这里按现有数据结构做。
+  Future<void> _pickCover(
+    BuildContext context,
+    MusicPlayerProvider player,
+    MusicPlaylist p,
+  ) async {
+    final items = player.playlistTracks(p);
+    if (items.isEmpty) return;
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) {
+        final isDark = Theme.of(ctx).brightness == Brightness.dark;
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text('选一首歌当封面', style: TextStyle(fontSize: 16)),
+                    ),
+                    Text(
+                      '现在是「${_coverLabel(p, items)}」',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: isDark ? Colors.white54 : Colors.black45,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Flexible(
+                child: ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: items.length,
+                  itemBuilder: (_, i) {
+                    final t = items[i];
+                    final selected = t.id == p.effectiveCoverTrackId;
+                    return ListTile(
+                      leading: Icon(
+                        selected
+                            ? Icons.radio_button_checked
+                            : Icons.radio_button_unchecked,
+                        size: 20,
+                      ),
+                      title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: t.artist.isEmpty
+                          ? null
+                          : Text(t.artist,
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                      onTap: () => Navigator.pop(ctx, t.id),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    if (picked == null || !context.mounted) return;
+    await player.setPlaylistCover(p.id, picked);
+  }
+
+  /// 底稿上那句「现在是 X」的措辞 —— 让用户知道当前按哪首算，
+  /// 而不是只给一个列表让他猜。
+  String _coverLabel(MusicPlaylist p, List<MusicTrack> items) {
+    if (p.coverTrackId.isEmpty) {
+      final first = items.first;
+      return '自动（${first.title}）';
+    }
+    for (final t in items) {
+      if (t.id == p.coverTrackId) return t.title;
+    }
+    return '自动（${items.first.title}）';
   }
 
   Future<void> _rename(BuildContext context, MusicPlaylist p) async {
@@ -2628,9 +2751,14 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
     double screenW,
   ) {
     final dur = player.duration.inMilliseconds;
-    final pos = player.position.inMilliseconds
-        .clamp(0, dur > 0 ? dur : 1)
-        .toDouble();
+    // ⚠️ 2026-12-04：夹取规则统一收在 `MusicPlayerProvider.displayPosition`
+    // 里（带测试），这里不再自己写一份 clamp —— 之前就是各写一份、其中
+    // 一份把 `dur == 0` 的上限当成 1 毫秒，于是「进度条往后闪」。
+    final shown = MusicPlayerProvider.displayPosition(
+      player.position,
+      player.duration,
+    );
+    final pos = shown.inMilliseconds.toDouble();
     final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
     return Padding(
       // LG：seek_bar_side_margin = 21dp，seek_bar_max_height = 2.5dp。
@@ -2648,7 +2776,11 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
             ),
             child: Slider(
               value: pos,
-              max: dur > 0 ? dur.toDouble() : 1,
+              // 时长未知时 max 必须 >= value（Slider 会断言），
+              // 且不能让 1 毫秒这种假上限把滑块钉在左边 —— 所以取
+              // 「位置本身」当上限，滑块就停在右端且禁用拖动，
+              // 视觉上比「钉在最左」诚实：位置是对的，只是总长还不知道。
+              max: dur > 0 ? dur.toDouble() : (pos > 0 ? pos : 1),
               onChanged: dur <= 0
                   ? null
                   : (v) => player.seek(Duration(milliseconds: v.round())),
