@@ -53,6 +53,18 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 但订阅泄漏本身是隐患）。
   StreamSubscription<void>? _noisySub;
 
+  /// 「音频输出设备变了」的订阅。
+  ///
+  /// 用户 2026-12-04 报：**手动关蓝牙会自动暂停，蓝牙没电不会**。
+  /// 两者的差别不在我们代码里，在系统：`ACTION_AUDIO_BECOMING_NOISY`
+  /// 是「音频路由即将切回外放」才发的；而没电的设备是猝死，
+  /// 手机要等蓝牙链路超时才知道它没了。这条订阅是第二道判据。
+  StreamSubscription<AudioDevicesChangedEvent>? _devicesSub;
+
+  /// 两条判据在同一次断开里会前后脚到达，1 秒内只处理一次 ——
+  /// 否则日志会打两遍「自动暂停」，排查时看着像发生了两次断开。
+  DateTime? _lastOutputLostAt;
+
   List<MusicTrack> _tracks = [];
   int _currentIndex = -1;
   bool _playing = false;
@@ -345,11 +357,41 @@ class MusicPlayerProvider extends ChangeNotifier {
       // 不加的后果很具体：蓝牙耳机一断开，声音立刻从手机外放喷出来 ——
       // 在办公室/地铁上这是很难堪的事，而且用户以为"断了就会停"。
       _noisySub = session.becomingNoisyEventStream.listen(
-        (_) {
-          debugPrint('[Music] 音频输出断开（耳机/蓝牙），自动暂停');
-          if (_playing) unawaited(pause());
-        },
+        (_) => _onAudioOutputLost('系统广播 becomingNoisy'),
         onError: (Object e) => debugPrint('[Music] becomingNoisy 订阅出错: $e'),
+      );
+
+      // 第二道判据：**蓝牙没电 / 走出范围**这类断开。
+      //
+      // 为什么 becomingNoisy 盖不住它：那条广播的语义是「声音要喷到外放了」，
+      // 由路由切换触发。而没电的设备是**猝死** —— 手机这端还认为 A2DP 挂着，
+      // 音频继续往一个已经没人收的链路送（所以手机自己不出一声），要等蓝牙
+      // 链路超时（实测十几秒到几十秒，看耳机型号）才判定断开。
+      // 用户看到的就是「进度还在走，但没有自动暂停」。
+      //
+      // `devicesChangedEventStream` 下面走的是 Android 的
+      // `AudioManager.registerAudioDeviceCallback`（见 audio_session 的
+      // AndroidAudioManager.kt），系统一旦把设备从列表里摘掉就回调，
+      // 拔耳机 / 蓝牙断电 / USB 拔出全覆盖 —— 比 becomingNoisy 更接近
+      // 「你现在没得听了」这个事实本身。
+      //
+      // ⚠️ 延迟消不掉：设备没电不会发任何信号，任何软件都得等同一个超时。
+      // 这条只能保证「一旦系统认了，我们一定停」，不能保证「立刻停」。
+      _devicesSub = session.devicesChangedEventStream.listen(
+        (event) {
+          // 只看输出设备。「移除」这一侧非空就说明真掉了东西 ——
+          // 内置扬声器/听筒永远不会被移除，所以不必再判断类型。
+          final removedOutput =
+              event.devicesRemoved.where((d) => d.isOutput).toList();
+          if (removedOutput.isEmpty) return;
+          // 换到另一个外部输出（蓝牙 → 有线、拔耳机 → 插 USB）不算「没得听」：
+          // 声音照样有人接，这时候暂停反而是打断。
+          if (event.devicesAdded.any(_isExternalOutput)) return;
+          _onAudioOutputLost(
+            '设备移除 ${removedOutput.map((d) => '${d.name}/${d.type.name}').join(', ')}',
+          );
+        },
+        onError: (Object e) => debugPrint('[Music] 设备变化订阅出错: $e'),
       );
     } catch (e) {
       debugPrint('[Music] 音频会话配置失败: $e');
@@ -746,6 +788,34 @@ class MusicPlayerProvider extends ChangeNotifier {
     unawaited(_player.play().catchError((Object e) {
       _setPlaybackError(e);
     }));
+  }
+
+  /// 音频输出没了 → 暂停。
+  ///
+  /// 两个触发源（系统 becomingNoisy 广播 / 设备列表变化）共用一个入口，
+  /// 才有地方做防抖和统一日志。
+  void _onAudioOutputLost(String source) {
+    final now = DateTime.now();
+    final last = _lastOutputLostAt;
+    if (last != null && now.difference(last) < const Duration(seconds: 1)) {
+      return;
+    }
+    _lastOutputLostAt = now;
+    debugPrint('[Music] 音频输出断开（$source），自动暂停');
+    if (_playing) unawaited(pause());
+  }
+
+  /// 是不是「外接」输出。内置扬声器 / 听筒不算，其余（有线、蓝牙、USB、HDMI）都算。
+  ///
+  /// `AudioDeviceType` 在 audio_session 里标着 `@experimental`（映射可能给
+  /// `unknown`，也会让 analyzer 报 `experimental_member_use`）。这里刻意用它，
+  /// 并在行尾 ignore：`unknown` 当外接 —— 宁可多认一个，也别把认不出的蓝牙
+  /// 当成内置，那样「蓝牙换成 USB」会被误判成「没得听了」而暂停。
+  static bool _isExternalOutput(AudioDevice d) {
+    if (!d.isOutput) return false;
+    return d.type != AudioDeviceType.builtInSpeaker && // ignore: experimental_member_use
+        d.type != AudioDeviceType.builtInEarpiece && // ignore: experimental_member_use
+        d.type != AudioDeviceType.telephony; // ignore: experimental_member_use
   }
 
   Future<void> pause() async {
@@ -1647,6 +1717,8 @@ class MusicPlayerProvider extends ChangeNotifier {
     unawaited(DesktopLyricsService.instance.hide());
     unawaited(_noisySub?.cancel());
     _noisySub = null;
+    unawaited(_devicesSub?.cancel());
+    _devicesSub = null;
     unawaited(_player.dispose());
     super.dispose();
   }
