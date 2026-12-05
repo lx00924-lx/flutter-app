@@ -286,10 +286,13 @@ class _ConversationImageGridScreenState
         ],
       ),
       body: _images.isEmpty
-          ? const Center(
+          ? Center(
               child: Text(
                 '这个对话还没有图片',
-                style: TextStyle(color: Colors.white70, fontSize: 15),
+                style: TextStyle(
+                  color: isDark ? Colors.white70 : Colors.black54,
+                  fontSize: 15,
+                ),
               ),
             )
           : GridView.builder(
@@ -305,8 +308,8 @@ class _ConversationImageGridScreenState
                       padding: const EdgeInsets.only(left: 2, top: 4),
                       child: Text(
                         cell.title!,
-                        style: const TextStyle(
-                          color: Colors.white70,
+                        style: TextStyle(
+                          color: isDark ? Colors.white70 : Colors.black54,
                           fontSize: 13,
                         ),
                       ),

@@ -1425,7 +1425,7 @@ class SettingsProvider extends ChangeNotifier {
             '${hasUnpushedLocalEdits ? "（本地有未推送改动）" : ""}，保留本地并等推送',
           );
           // 这里不再设 "待补推" 标记：允许离线改+暂存那条路已经废弃（改成推送失败
-          // 就回滚）。残留的旧标记由 retryPendingSettingsPush 消化掉即可。
+          // 就回滚）。旧版待补推标记已废弃。
           // 这种情况下的本地值会在随后的 _pushSettingsGated 里作为 delta 推上去。
         }
         _settings.isHarnessOnline = keepHarnessOnline;
@@ -1739,18 +1739,6 @@ class SettingsProvider extends ChangeNotifier {
       debugPrint('[Settings] 推送失败提示已自动过期（60 秒）');
     });
   }
-
-  /// 补推"上次没推上去"的设置。由同步循环周期性调用（见 ChatProvider 的周期同步）。
-  ///
-  /// 设置是"最新状态覆盖"语义，所以只需要一个布尔标记 + 重推一次即可，
-  /// 不需要像消息那样排队。没有待补推标记时是个空操作，开销可忽略。
-  Future<void> retryPendingSettingsPush() async {
-    if (!StorageService.instance.pendingSettingsPush) return;
-    if (!_settings.isLoggedIn || _settings.loginAccount.trim().isEmpty) return;
-    debugPrint('[Settings] 检测到待补推设置，重试推送…');
-    await _pushSettingsGated();
-  }
-
 
   /// 从服务端获取模型限制表并自动校验修正当前已配置的端点
   Future<void> fetchAndApplyModelLimits() async {

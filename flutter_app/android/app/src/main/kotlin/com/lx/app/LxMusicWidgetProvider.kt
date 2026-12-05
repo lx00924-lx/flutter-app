@@ -208,18 +208,24 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
         // 所以用 `setImageViewResource` 换整张图：每颗按钮备 on/off 两张，
         // 只差 tint 颜色。这是 RemoteViews 唯一可靠的做法。
         if (form == MusicWidgetForm.STANDARD || form == MusicWidgetForm.LARGE) {
-            views.setImageViewResource(
-                R.id.music_widget_repeat,
-                if (repeatOn) R.drawable.ic_music_repeat_on else R.drawable.ic_music_repeat
-            )
-            views.setImageViewResource(
-                R.id.music_widget_shuffle,
-                if (shuffle) R.drawable.ic_music_shuffle_on else R.drawable.ic_music_shuffle
-            )
-            views.setImageViewResource(
-                R.id.music_widget_lyrics,
-                if (lyricsOn) R.drawable.ic_music_lyrics_on else R.drawable.ic_music_lyrics_off
-            )
+            val modeButtonVisibility = if (hasTrack) View.VISIBLE else View.GONE
+            views.setViewVisibility(R.id.music_widget_repeat, modeButtonVisibility)
+            views.setViewVisibility(R.id.music_widget_shuffle, modeButtonVisibility)
+            views.setViewVisibility(R.id.music_widget_lyrics, modeButtonVisibility)
+            if (hasTrack) {
+                views.setImageViewResource(
+                    R.id.music_widget_repeat,
+                    if (repeatOn) R.drawable.ic_music_repeat_on else R.drawable.ic_music_repeat
+                )
+                views.setImageViewResource(
+                    R.id.music_widget_shuffle,
+                    if (shuffle) R.drawable.ic_music_shuffle_on else R.drawable.ic_music_shuffle
+                )
+                views.setImageViewResource(
+                    R.id.music_widget_lyrics,
+                    if (lyricsOn) R.drawable.ic_music_lyrics_on else R.drawable.ic_music_lyrics_off
+                )
+            }
         }
 
         // 专辑封面：从 SharedPreferences 里取 PNG 字节。

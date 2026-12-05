@@ -848,9 +848,6 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       // 每 12 秒问一次的开销可以忽略。
       unawaited(refreshPendingQuestions());
       unawaited(refreshPendingApprovals());
-      // 设置补推：服务器没开时改的设置会被打上待补推标记（见 SettingsProvider），
-      // 这里周期性试一次。没有标记时是空操作，所以放在提前 return 之前也几乎零开销。
-      unawaited(settingsProvider.retryPendingSettingsPush());
       // 推送通道只负责"推"，它丢了的那些还得靠这里的对账补 —— 所以**不再因为
       // 推送已连上就把轮询降到 60 秒**。以前那行是
       // `if (pushConnected && _periodicSyncTicks % 5 != 0) return;`，

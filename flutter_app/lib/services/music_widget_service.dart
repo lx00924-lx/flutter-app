@@ -115,6 +115,11 @@ class MusicWidgetService {
       await HomeWidget.saveWidgetData<String>('music_title', '');
       await HomeWidget.saveWidgetData<String>('music_artist', '');
       await HomeWidget.saveWidgetData<bool>('music_is_playing', false);
+      await HomeWidget.saveWidgetData<int>('music_duration_ms', 0);
+      await HomeWidget.saveWidgetData<int>('music_position_ms', 0);
+      await HomeWidget.saveWidgetData<bool>('music_shuffle', false);
+      await HomeWidget.saveWidgetData<String>('music_repeat', 'all');
+      await HomeWidget.saveWidgetData<bool>('music_lyrics_on', false);
       // 歌词和封面也要清 —— 不清的话「停止播放」后小组件上还挂着上一首的
       // 歌词行和封面图，看起来像还在放。
       await HomeWidget.saveWidgetData<String>('music_lyric', '');

@@ -1487,7 +1487,7 @@ class _FolderSongsScreen extends StatelessWidget {
           IconButton(
             tooltip: '播放这个文件夹',
             icon: const Icon(Icons.play_circle_outline),
-            onPressed: items.isEmpty ? null : () => player.playTrack(items.first),
+            onPressed: items.isEmpty ? null : () => player.playTrack(items.first, queue: items),
           ),
         ],
       ),
