@@ -14,6 +14,7 @@ import '../models/music_playlist.dart';
 import '../models/music_track.dart';
 import '../services/artwork_reader.dart';
 import '../services/desktop_lyrics_service.dart';
+import '../services/local_audio_server.dart';
 import '../services/lyrics_service.dart';
 import '../services/music_api_service.dart';
 import '../services/music_cache_service.dart';
@@ -1060,6 +1061,20 @@ class MusicPlayerProvider extends ChangeNotifier {
       if (!track.exists) {
         throw StateError('文件不存在：${track.path}');
       }
+      // ⚠️ Windows 上**不能**把本地路径直接交给插件。
+      //
+      // `just_audio_windows` 的 `player.hpp` 没有「打开文件」这个入口，它把路径
+      // 写成 `file:///...` 递给 WinRT 的 `MediaSource::CreateFromUri`；名字里有
+      // 非 ASCII 字符时 Windows 还原路径失败，媒体栈既不报错也不给时长，空等到
+      // 我们的超时。实测 2026-12-07：`a.mp3` 能播，`中文名测试.mp3` 与
+      // `サヨナラの意味（Cover 乃木坂46）.mp3` 一律失败。
+      //
+      // 所以 Windows 上改由我们自己读文件、用回环 http 端出去 —— 播放器拿到的
+      // 地址和云端歌一模一样（那条路已经验证过能播、能拖进度条）。
+      if (!kIsWeb && Platform.isWindows) {
+        final url = await LocalAudioServer.instance.urlFor(track.path);
+        return AudioSource.uri(Uri.parse(url), tag: track);
+      }
       return AudioSource.file(track.path, tag: track);
     }
 
@@ -1146,6 +1161,10 @@ class MusicPlayerProvider extends ChangeNotifier {
     notifyListeners();
     // 记下落盘的「上次曲目」，供小组件播放键把 App 拉起来后续播。
     unawaited(_rememberTrack(_tracks[index]));
+    // 失败时告诉用户「卡在哪一步」。不加这个的话，Windows 上各种失败都只显示
+    // 一句「播放失败」，2026-12-07 就遇到过一次只报 `MissingPluginException(method
+    // pause)`、完全看不出是谁在调 pause。
+    var step = '解析音源';
     try {
       final track = _tracks[index];
       // 网络源要等首包和索引，给 30 秒；本地文件是本地 IO，12 秒还没打开
@@ -1171,15 +1190,18 @@ class MusicPlayerProvider extends ChangeNotifier {
       //
       // ⚠️ 这个 await 是死锁的主要来源：`LockCachingAudioSource` 要等网络，
       // 服务器曲目在弱网下可能长时间不返回。必须设上限。
+      step = '加载音源';
       await _player.setAudioSource(source).timeout(
         loadTimeout,
         onTimeout: () => throw TimeoutException(
             '加载音频超时（${loadTimeout.inSeconds} 秒），可能是网络问题或文件读不到'),
       );
+      step = '设置音量';
       await _player.setVolume(_volume);
       // ⚠️ 2026-12-03：**必须在 play() 之前 seek**，否则会先从头出声再跳，
       // 用户听到的是一瞬间的开头。先跳到位再播，第一声就是对的。
       if (resumeAt != null && resumeAt > Duration.zero) {
+        step = '恢复播放位置';
         try {
           await _player.seek(resumeAt);
           _position = resumeAt;
@@ -1205,8 +1227,9 @@ class MusicPlayerProvider extends ChangeNotifier {
       // `[Music][WARN] 上一次加载还没结束（_busy=true）`，持续 10 秒，
       // 而 30 秒的 `_loadTimeout` **一次都没触发** —— 因为卡住的不是加载，
       // 是这一行。上一轮给 `setAudioSource` 加超时没修到根上。
+      step = '开始播放';
       unawaited(_player.play().catchError((Object e) {
-        _setPlaybackError(e);
+        _setPlaybackError(e, step: step);
       }));
 
       // 封面：换歌后异步抠内嵌图，抠好了再刷一次通知。
@@ -1231,7 +1254,7 @@ class MusicPlayerProvider extends ChangeNotifier {
       // 这里清掉音源：`stop()` 之后 `_player.audioSource` 会变 null，下次按播放
       // 走 `play()` 里「没有音源 → 重新加载当前曲目」那条分支，和界面对得上。
       await _stopInternal();
-      _setPlaybackError(e);
+      _setPlaybackError(e, step: step);
     } finally {
       _busy = false;
       final pending = _pendingIndex;
@@ -1765,15 +1788,20 @@ class MusicPlayerProvider extends ChangeNotifier {
     }
   }
 
-  void _setPlaybackError(Object error) {
+  void _setPlaybackError(Object error, {String? step}) {
     // 只写「播放失败：歌名」的话，用户和排查的人都拿不到原因 —— Windows 上
     // just_audio_windows 的报错尤其含糊（MissingPlugin / sourceNotSupported 都长一样）。
     // 把真实原因带出来，截断到一行放得下的长度；完整堆栈仍进 AppLogger。
+    //
+    // `step` 是「失败卡在哪一步」（解析音源 / 加载音源 / 设音量 / 恢复位置 /
+    // 开始播放）。2026-12-07 遇到过一次只报 `MissingPluginException(method pause)`、
+    // 完全看不出是谁在调 pause —— 有了这一步就知道是哪一段抛的。
     final title = currentTrack?.title ?? '音乐';
     final raw = error.toString();
     final brief = raw.length > 120 ? '${raw.substring(0, 120)}…' : raw;
-    _error = '播放失败：$title（$brief）';
-    debugPrint('[Music] playback failed: $error');
+    final where = (step == null || step.isEmpty) ? '' : '[$step] ';
+    _error = '播放失败：$title（$where$brief）';
+    debugPrint('[Music] playback failed${step == null ? '' : ' @$step'}: $error');
     notifyListeners();
   }
 
@@ -1813,6 +1841,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     unawaited(_devicesSub?.cancel());
     _devicesSub = null;
     unawaited(_player.dispose());
+    // 本地文件的回环服务跟着 provider 一起关。不关的话这条回环监听会一直挂着，
+    // 而且下次进来还要重新建一遍 catalog。
+    unawaited(LocalAudioServer.instance.close());
     super.dispose();
   }
 
