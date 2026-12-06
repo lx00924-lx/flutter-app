@@ -222,7 +222,6 @@ class _MusicScreenState extends State<MusicScreen>
             player: player,
             track: track,
             isDark: isDark,
-            onOpenDetail: () => _openPlayerDetail(context),
             onOpenFavorites: () => _jumpToFavorites(context),
             onSheetProgressDelta: _nudgeSheet,
             coverHidden: _sheetProgress > 0.01 && _sheetProgress < 0.99,
@@ -578,15 +577,6 @@ class _MusicScreenState extends State<MusicScreen>
         );
       },
     );
-  }
-
-  /// 打开沉浸式播放页。
-  ///
-  /// ⚠️ 路由必须 `opaque: false` —— 沉浸页支持「往下拖动收起」，
-  /// 拖的时候要能看见背后音乐页的迷你条（用户原话：「拖动收起预览」）。
-  /// `MaterialPageRoute` 是全屏不透明的，那样拖下去背后是黑的，不叫预览。
-  void _openPlayerDetail(BuildContext context) {
-    openImmersivePlayer(context);
   }
 
   Future<void> _cleanMissing(BuildContext context) async {
@@ -1271,7 +1261,6 @@ class _MiniPlayer extends StatelessWidget {
     required this.player,
     required this.track,
     required this.isDark,
-    required this.onOpenDetail,
     required this.onSheetOpen,
     required this.onSheetProgressDelta,
     required this.onSheetSettle,
@@ -1282,7 +1271,6 @@ class _MiniPlayer extends StatelessWidget {
   final MusicPlayerProvider player;
   final MusicTrack? track;
   final bool isDark;
-  final VoidCallback onOpenDetail;
 
   /// 点红心后的提示里那句「去看看」→ 打开「我喜欢的音乐」。
   ///
@@ -1321,7 +1309,13 @@ class _MiniPlayer extends StatelessWidget {
             ),
           ),
           child: InkWell(
-            onTap: hasTrack ? onOpenDetail : null,
+            // ⚠️ 必须和 [_MiniPlayerDragArea] 的 onTap 走**同一个回调**。
+            // 以前这里接的是 `onOpenDetail`（老的路由版沉浸页：一整页
+            // SlideTransition 从下滑上来，没有封面飞行、也没有跟手），而
+            // 内层拖区接的是 `onSheetOpen`（浮层版，有飞行封面）。于是
+            // 点封面和点空白进了两条不同的路 —— 用户 2026-12-06 报的
+            // 「点图片有动画、点空白没动画」就是这个分裂。
+            onTap: hasTrack ? onSheetOpen : null,
           // 上滑展开：**跟手**，不是"识别一次手势"。
           //
           // 用户 2026-12-01：「上滑有了，你做的好像是手势，和下滑不一样」——
@@ -1541,10 +1535,6 @@ class _FolderSongsScreen extends StatelessWidget {
         player: player,
         track: current,
         isDark: isDark,
-        onOpenDetail: () {
-          if (current == null) return;
-          openImmersivePlayer(context);
-        },
         // ⚠️ 这一页（文件夹里的歌曲列表）**没有**跟手浮层：浮层挂在音乐首页的
         // Stack 上，而这里是另一个路由的 Scaffold。所以三个回调给空实现，
         // 点开仍走老的路由跳转。等以后把浮层抽成公共组件再接上来。

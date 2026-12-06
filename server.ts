@@ -519,6 +519,19 @@ const getDb = (): DatabaseSync => {
     );
     CREATE INDEX IF NOT EXISTS idx_music_user ON music_tracks(user_id, created_at);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_music_user_sha ON music_tracks(user_id, sha256);
+
+    -- 歌单/红心的跨端同步（2026-12-06）。
+    --
+    -- 存整份歌单 JSON（一份就是全部歌单），不是以单个歌单为行：
+    -- 合并策略是「整份覆盖」，按歌单拆行反而要处理"哪个歌单被删了"、
+    -- 需要墓碑，而单人两设备不值得那个复杂度。
+    -- updated_at 用**服务端接收时间**（不信客户端时钟 —— 这台机器上
+    -- 出现过系统时间快 8 小时，用客户端时间会让"新的"永远赢）。
+    CREATE TABLE IF NOT EXISTS music_playlists (
+      user_id    TEXT PRIMARY KEY,
+      data       TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
   `);
   settingsDb = db;
   return db;
@@ -5997,6 +6010,56 @@ async function startServer() {
     } catch (err: any) {
       console.error("[Music] 列表读取失败:", err?.message ?? err);
       res.status(500).json({ error: "读取曲库失败" });
+    }
+  });
+
+  /**
+   * 歌单/红心跨端同步（2026-12-06）。
+   *
+   * GET → 拿服务端那份（可能为空）；PUT → 整份覆盖，返回服务端接收时间。
+   *
+   * 为什么是整份覆盖而不是按歌单合并：单人两设备，同时改同一个歌单的概率很低；
+   * 按条合并要维护墓碑和时钟，收益不值。后写赢 —— 丢了另一边的改动，用户
+   * 下次自己会发现（歌单不是核心数据，不会丢消息/设置）。
+   */
+  app.get("/api/music/playlists", async (req: any, res: any) => {
+    const userId = String(req.query?.userId ?? req.headers["x-user-id"] ?? "").trim();
+    if (!userId) return res.status(401).json({ error: "缺少 userId" });
+    if (!(await verifyUserIdentity(req, res, userId, "读取歌单"))) return;
+    try {
+      const row = getDb()
+        .prepare("SELECT data, updated_at FROM music_playlists WHERE user_id = ?")
+        .get(userId) as any;
+      if (!row) return res.json({ ok: true, data: null, updatedAt: 0 });
+      res.json({ ok: true, data: row.data, updatedAt: row.updated_at });
+    } catch (err: any) {
+      console.error("[Music] 歌单读取失败:", err?.message ?? err);
+      res.status(500).json({ error: "读取歌单失败" });
+    }
+  });
+
+  app.put("/api/music/playlists", async (req: any, res: any) => {
+    const userId = String(req.body?.userId ?? req.headers["x-user-id"] ?? "").trim();
+    if (!userId) return res.status(401).json({ error: "缺少 userId" });
+    if (!(await verifyUserIdentity(req, res, userId, "保存歌单"))) return;
+    const data = typeof req.body?.data === "string" ? req.body.data : "";
+    if (!data) return res.status(400).json({ error: "缺少歌单数据" });
+    // 上限：一份歌单 JSON 通常几 KB，防的是被当成上传通道塞大文件。
+    if (data.length > 512 * 1024) {
+      return res.status(413).json({ error: "歌单数据过大" });
+    }
+    try {
+      const now = Date.now();
+      getDb()
+        .prepare(
+          `INSERT INTO music_playlists (user_id, data, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+        )
+        .run(userId, data, now);
+      res.json({ ok: true, updatedAt: now });
+    } catch (err: any) {
+      console.error("[Music] 歌单保存失败:", err?.message ?? err);
+      res.status(500).json({ error: "保存歌单失败" });
     }
   });
 

@@ -14,6 +14,7 @@ class MusicPlaylist {
     required this.id,
     required this.name,
     required this.trackIds,
+    this.trackTitles = const {},
     this.coverTrackId = '',
     required this.createdAt,
     required this.updatedAt,
@@ -22,8 +23,18 @@ class MusicPlaylist {
   final String id;
   final String name;
 
-  /// 歌单里的歌（**有序**，就是播放顺序）。存 `MusicTrack.id`。
+  /// 歌单里的歌（**有序**，就是播放顺序）。存 [MusicTrack.stableKey]。
+  ///
+  /// ⚠️ 2026-12-06 之前存的是 `MusicTrack.id`（每端随机 uuid），
+  /// 跨端对不上。旧数据由 `MusicPlayerProvider._migratePlaylistKeys` 读时迁移，
+  /// 这里不再区分，统一当 key 用。
   final List<String> trackIds;
+
+  /// key → 标题快照。
+  ///
+  /// 只为了**本机没有这首歌时还能显示歌名**（另一台设备上的本地文件）。
+  /// 不存快照的话占位只能显示「另一台设备上的文件」，用户根本不知道是哪首。
+  final Map<String, String> trackTitles;
 
   /// 用哪首歌的封面当歌单封面。空 = 用第一首能取到封面的。
   ///
@@ -55,6 +66,7 @@ class MusicPlaylist {
   MusicPlaylist copyWith({
     String? name,
     List<String>? trackIds,
+    Map<String, String>? trackTitles,
     String? coverTrackId,
     DateTime? updatedAt,
   }) {
@@ -62,6 +74,7 @@ class MusicPlaylist {
       id: id,
       name: name ?? this.name,
       trackIds: trackIds ?? this.trackIds,
+      trackTitles: trackTitles ?? this.trackTitles,
       coverTrackId: coverTrackId ?? this.coverTrackId,
       createdAt: createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
@@ -69,18 +82,25 @@ class MusicPlaylist {
   }
 
   /// 加一首歌（已在里面就原样返回，不重复）。
-  MusicPlaylist withTrack(String trackId) {
+  ///
+  /// [title] 只用来给「本机没有这首歌」的那一端显示占位，空就没记。
+  MusicPlaylist withTrack(String trackId, {String title = ''}) {
     if (trackIds.contains(trackId)) return this;
     return copyWith(
       trackIds: [...trackIds, trackId],
+      trackTitles: title.isEmpty
+          ? trackTitles
+          : {...trackTitles, trackId: title},
       updatedAt: DateTime.now(),
     );
   }
 
   MusicPlaylist withoutTrack(String trackId) {
     if (!trackIds.contains(trackId)) return this;
+    final titles = Map<String, String>.from(trackTitles)..remove(trackId);
     return copyWith(
       trackIds: trackIds.where((id) => id != trackId).toList(),
+      trackTitles: titles,
       // 移掉的正好是封面那首 → 清掉指定，让 [effectiveCoverTrackId] 退回第一首。
       coverTrackId: coverTrackId == trackId ? '' : coverTrackId,
       updatedAt: DateTime.now(),
@@ -91,6 +111,7 @@ class MusicPlaylist {
         'id': id,
         'name': name,
         'trackIds': trackIds,
+        'trackTitles': trackTitles,
         'coverTrackId': coverTrackId,
         'createdAt': createdAt.toIso8601String(),
         'updatedAt': updatedAt.toIso8601String(),
@@ -114,10 +135,25 @@ class MusicPlaylist {
               .where((e) => e.isNotEmpty && e != 'null')
               .toList() ??
           const [],
+      trackTitles: _parseTitles(raw['trackTitles']),
       coverTrackId: raw['coverTrackId']?.toString() ?? '',
       createdAt: created,
       updatedAt:
           DateTime.tryParse(raw['updatedAt']?.toString() ?? '') ?? created,
     );
+  }
+
+  /// 标题快照的解析。Hive 里可能存成 `Map<dynamic, dynamic>`，键值也要过滤空串。
+  static Map<String, String> _parseTitles(Object? raw) {
+    if (raw is! Map) return const {};
+    final out = <String, String>{};
+    raw.forEach((k, v) {
+      final key = k?.toString() ?? '';
+      final value = v?.toString() ?? '';
+      if (key.isNotEmpty && value.isNotEmpty && value != 'null') {
+        out[key] = value;
+      }
+    });
+    return out;
   }
 }

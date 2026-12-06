@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -354,6 +355,9 @@ class MusicPlayerProvider extends ChangeNotifier {
       // 歌单和曲库在同一个 Hive box 里，一起读。
       // ⚠️ 漏了这句的话歌单区永远是空的 —— 而「没报错」会让人以为是没有歌单。
       _playlists = _library.loadPlaylists();
+      // 旧歌单存的是每端随机的 uuid，迁移成跨端 key（见 [MusicTrack.stableKey]）。
+      // 幂等：已经是 `s:` / `h:` / `l:` 前缀的条目原样保留。
+      await _migratePlaylistKeys();
       // 「我喜欢的音乐」是常驻入口（2026-12-02），启动时补齐。
       // 放 try 里面：建它要写 Hive，写失败就和曲库读取失败一起报出来，
       // 不要让它变成一个吞掉异常的旁支。
@@ -362,6 +366,9 @@ class MusicPlayerProvider extends ChangeNotifier {
       _error = '音乐库读取失败：$e';
       debugPrint('[Music] init failed: $e');
     }
+
+    // 歌单跨端对齐：放到启动流程里但**不阻塞**（网络慢时界面先进）。
+    unawaited(_syncPlaylistsFromServer());
 
     // 音频焦点：不加这一步，来电/别的 App 响的时候我们不会让路，
     // 表现成"打电话时音乐还在放、挂断后两边都哑"。
@@ -1742,7 +1749,13 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   void _setPlaybackError(Object error) {
-    _error = '播放失败：${currentTrack?.title ?? '音乐'}';
+    // 只写「播放失败：歌名」的话，用户和排查的人都拿不到原因 —— Windows 上
+    // just_audio_windows 的报错尤其含糊（MissingPlugin / sourceNotSupported 都长一样）。
+    // 把真实原因带出来，截断到一行放得下的长度；完整堆栈仍进 AppLogger。
+    final title = currentTrack?.title ?? '音乐';
+    final raw = error.toString();
+    final brief = raw.length > 120 ? '${raw.substring(0, 120)}…' : raw;
+    _error = '播放失败：$title（$brief）';
     debugPrint('[Music] playback failed: $error');
     notifyListeners();
   }
@@ -1770,6 +1783,8 @@ class MusicPlayerProvider extends ChangeNotifier {
     // ⚠️ 必须是**第一行**：下面几行都会触发异步收尾（hide / cancel / dispose），
     // 而它们的回调可能立刻就回到 notifyListeners。
     _disposed = true;
+    _playlistPushTimer?.cancel();
+    _playlistPushTimer = null;
     _settings.removeListener(_onSettingsChanged);
     MusicNotificationService.instance.onCommand = null;
     // 浮窗是原生 View，**不属于这个 widget 树**，provider 销毁不会连带收掉它。
@@ -1794,6 +1809,9 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   List<MusicPlaylist> _playlists = [];
 
+  /// 歌单上云的防抖定时器（连续改名/加歌只推最后一次）。
+  Timer? _playlistPushTimer;
+
   /// 全部歌单（按创建时间倒序）。
   List<MusicPlaylist> get playlists => _playlists;
 
@@ -1805,7 +1823,118 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   Future<void> _persistPlaylists() async {
     await _library.savePlaylists(_playlists);
+    // 标记「本地有未推送改动」：App 重启后靠它决定是推本地还是拉云端。
+    await _library.setPlaylistDirty(true);
+    _schedulePlaylistPush();
     notifyListeners();
+  }
+
+  /// 歌单推送的防抖：连续操作（改名、加歌、排序）只推最后一次。
+  void _schedulePlaylistPush() {
+    _playlistPushTimer?.cancel();
+    _playlistPushTimer = Timer(const Duration(milliseconds: 1200), () {
+      unawaited(_pushPlaylists());
+    });
+  }
+
+  Future<void> _pushPlaylists() async {
+    final s = _settings.settings;
+    final userId = s.loginAccount.trim();
+    final sid = s.clientSessionId.trim();
+    if (userId.isEmpty || sid.isEmpty) return;
+    try {
+      final data = jsonEncode(_playlists.map((p) => p.toMap()).toList());
+      await MusicApiService.instance.savePlaylists(
+        userId: userId,
+        clientSessionId: sid,
+        data: data,
+      );
+      await _library.setPlaylistDirty(false);
+    } catch (e) {
+      // 推失败就留着 dirty 标记，下次本地改动 / 重启时再推。
+      debugPrint('[Music] 歌单推送失败: $e');
+    }
+  }
+
+  /// 启动时对齐歌单。
+  ///
+  /// 规则只有一条：**本地有未推送改动就以本地为准推上去，否则用云端覆盖本地**。
+  /// 这样「上次推失败」不会被云端旧数据盖掉，正常情况又能拿到另一台设备的改动。
+  Future<void> _syncPlaylistsFromServer() async {
+    final s = _settings.settings;
+    final userId = s.loginAccount.trim();
+    final sid = s.clientSessionId.trim();
+    if (userId.isEmpty || sid.isEmpty) return;
+    try {
+      if (_library.playlistDirty) {
+        await _pushPlaylists();
+        return;
+      }
+      final remote = await MusicApiService.instance.loadPlaylists(
+        userId: userId,
+        clientSessionId: sid,
+      );
+      final raw = remote.data;
+      if (raw == null) {
+        // 云端还没有：把本地这份推上去（首次同步）。
+        await _pushPlaylists();
+        return;
+      }
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return;
+      final parsed = <MusicPlaylist>[];
+      for (final item in decoded) {
+        if (item is Map) {
+          final p = MusicPlaylist.fromMap(item);
+          if (p != null) parsed.add(p);
+        }
+      }
+      _playlists = parsed;
+      await _library.savePlaylists(_playlists);
+      // 云端可能还没有「我喜欢的音乐」（旧数据 / 另一端没建过），补一个。
+      await ensureFavoritesPlaylist();
+      notifyListeners();
+      debugPrint('[Music] 歌单已从云端对齐（${_playlists.length} 个）');
+    } catch (e) {
+      debugPrint('[Music] 歌单拉取失败: $e');
+    }
+  }
+
+  /// 把旧歌单里的 `MusicTrack.id` 迁成 [MusicTrack.stableKey]。
+  ///
+  /// 幂等：带 `s:` / `h:` / `l:` 前缀的条目原样保留；曲库里找不到的原样保留
+  /// （死链由播放侧跳过，不在这里删 —— 删了就没法再从另一端捞回来）。
+  Future<void> _migratePlaylistKeys() async {
+    final byId = <String, MusicTrack>{};
+    for (final t in _tracks) {
+      byId[t.id] = t;
+    }
+    var anyChanged = false;
+    final next = <MusicPlaylist>[];
+    for (final p in _playlists) {
+      var changed = false;
+      final keys = <String>[];
+      final titles = Map<String, String>.from(p.trackTitles);
+      for (final k in p.trackIds) {
+        final isKey =
+            k.startsWith('s:') || k.startsWith('h:') || k.startsWith('l:');
+        final t = byId[k];
+        if (!isKey && t != null && t.stableKey != k) {
+          keys.add(t.stableKey);
+          titles[t.stableKey] = t.title;
+          titles.remove(k);
+          changed = true;
+        } else {
+          keys.add(k);
+        }
+      }
+      next.add(changed ? p.copyWith(trackIds: keys, trackTitles: titles) : p);
+      anyChanged = anyChanged || changed;
+    }
+    if (!anyChanged) return;
+    _playlists = next;
+    await _persistPlaylists();
+    debugPrint('[Music] 歌单 key 迁移完成（${_playlists.length} 个）');
   }
 
   MusicPlaylist? playlistById(String id) {
@@ -1815,16 +1944,80 @@ class MusicPlayerProvider extends ChangeNotifier {
     return null;
   }
 
+  MusicTrack? _trackById(String id) {
+    for (final t in _tracks) {
+      if (t.id == id) return t;
+    }
+    return null;
+  }
+
   /// 歌单里**还活着**的歌（按歌单顺序，跳过已删除的）。
   ///
-  /// ⚠️ 必须过滤：歌单存的是 id，歌可能已经从曲库删了。
+  /// ⚠️ 必须过滤：歌单存的是跨端 key（见 [MusicTrack.stableKey]），
+  /// 歌可能已经从曲库删了、也可能是**另一台设备上才有**的文件。
   /// 不过滤的话「点歌单播放」会拿到死链，第一条就播不出来。
+  ///
+  /// 同时索引 `id`：2026-12-06 之前的旧歌单存的是本地 uuid，读的时候要能对上。
   List<MusicTrack> playlistTracks(MusicPlaylist playlist) {
-    final byId = {for (final t in _tracks) t.id: t};
+    final byKey = <String, MusicTrack>{};
+    for (final t in _tracks) {
+      byKey[t.stableKey] = t;
+      byKey[t.id] = t;
+    }
     return playlist.trackIds
-        .map((id) => byId[id])
+        .map((k) => byKey[k])
         .whereType<MusicTrack>()
         .toList();
+  }
+
+  /// 歌单里**本机没有**的条目（另一台设备上的本地文件）。
+  ///
+  /// 返回 `(key, 标题快照)` 列表 —— 歌单详情页用它们画灰条，
+  /// 让「这份歌单在别的设备上还有几首」看得见，而不是悄悄少几条。
+  List<({String key, String title})> missingPlaylistTracks(
+      MusicPlaylist playlist) {
+    final byKey = <String, MusicTrack>{};
+    for (final t in _tracks) {
+      byKey[t.stableKey] = t;
+      byKey[t.id] = t;
+    }
+    final out = <({String key, String title})>[];
+    for (final k in playlist.trackIds) {
+      if (byKey.containsKey(k)) continue;
+      final title = playlist.trackTitles[k] ?? '';
+      out.add((key: k, title: title.isEmpty ? '另一台设备上的文件' : title));
+    }
+    return out;
+  }
+
+  /// 把 `MusicTrack.id` 换成歌单里该存的跨端 key。
+  ///
+  /// 本地曲目第一次进歌单时会**顺手算 sha256**（几百毫秒，一首 100MB 的 FLAC
+  /// 也就一两秒）；算过一次就落盘，之后不再算。算失败就退回 `l:<uuid>`，
+  /// 至少本机能用，另一端显示占位而不是崩掉。
+  Future<String> stableKeyOf(String trackId) async {
+    MusicTrack? found;
+    for (final t in _tracks) {
+      if (t.id == trackId) {
+        found = t;
+        break;
+      }
+    }
+    if (found == null) return trackId;
+    final t = found;
+    if (t.serverId.isNotEmpty || t.sha256.isNotEmpty) return t.stableKey;
+    try {
+      final hash = await _library.fileSha256(t.path);
+      final updated = await _library.setLocalSha256(t.id, hash);
+      _tracks = [...updated, ..._library.loadServerTracks()];
+      for (final x in _tracks) {
+        if (x.id == t.id) return x.stableKey;
+      }
+      return 'l:${t.id}';
+    } catch (e) {
+      debugPrint('[Music] 计算 sha256 失败 ${t.path}: $e');
+      return 'l:${t.id}';
+    }
   }
 
   /// 新建歌单。
@@ -1838,15 +2031,27 @@ class MusicPlayerProvider extends ChangeNotifier {
     String coverTrackId = '',
   }) async {
     final cleanName = name.trim();
-    final ids = trackIds.where((id) => id.trim().isNotEmpty).toList();
+    final ids = <String>[];
+    final titles = <String, String>{};
+    for (final id in trackIds) {
+      if (id.trim().isEmpty) continue;
+      final key = await stableKeyOf(id);
+      if (ids.contains(key)) continue;
+      ids.add(key);
+      final t = _trackById(id);
+      if (t != null) titles[key] = t.title;
+    }
     if (cleanName.isEmpty || ids.isEmpty) return null;
+    final coverKey =
+        coverTrackId.isEmpty ? '' : await stableKeyOf(coverTrackId);
 
     final now = DateTime.now();
     final playlist = MusicPlaylist(
       id: const Uuid().v4(),
       name: cleanName,
       trackIds: ids,
-      coverTrackId: coverTrackId,
+      trackTitles: titles,
+      coverTrackId: coverKey,
       createdAt: now,
       updatedAt: now,
     );
@@ -1882,8 +2087,10 @@ class MusicPlayerProvider extends ChangeNotifier {
   Future<void> addTrackToPlaylist(String playlistId, String trackId) async {
     final idx = _playlists.indexWhere((p) => p.id == playlistId);
     if (idx < 0) return;
+    final key = await stableKeyOf(trackId);
+    final title = _trackById(trackId)?.title ?? '';
     final list = [..._playlists];
-    list[idx] = list[idx].withTrack(trackId);
+    list[idx] = list[idx].withTrack(key, title: title);
     _playlists = list;
     await _persistPlaylists();
   }
@@ -1892,8 +2099,14 @@ class MusicPlayerProvider extends ChangeNotifier {
       String playlistId, String trackId) async {
     final idx = _playlists.indexWhere((p) => p.id == playlistId);
     if (idx < 0) return;
+    final t = _trackById(trackId);
+    var p = _playlists[idx];
+    // 新歌单存的是跨端 key，旧歌单存的是 uuid —— 两个都要试，
+    // 否则「移除」在旧歌单上会静默无效（点了没反应）。
+    if (t != null) p = p.withoutTrack(t.stableKey);
+    p = p.withoutTrack(trackId);
     final list = [..._playlists];
-    list[idx] = list[idx].withoutTrack(trackId);
+    list[idx] = p;
     _playlists = list;
     await _persistPlaylists();
   }
@@ -1929,13 +2142,15 @@ class MusicPlayerProvider extends ChangeNotifier {
   bool get isCurrentFavorite {
     final t = currentTrack;
     if (t == null) return false;
-    final fav = favoritesPlaylist;
-    return fav != null && fav.trackIds.contains(t.id);
+    return isFavorite(t);
   }
 
   bool isFavorite(MusicTrack track) {
     final fav = favoritesPlaylist;
-    return fav != null && fav.trackIds.contains(track.id);
+    if (fav == null) return false;
+    // 旧歌单存的是 uuid，新歌单存的是 stableKey —— 两个都认。
+    return fav.trackIds.contains(track.stableKey) ||
+        fav.trackIds.contains(track.id);
   }
 
   /// **保证「我喜欢的音乐」存在**，返回它。
@@ -1972,8 +2187,8 @@ class MusicPlayerProvider extends ChangeNotifier {
   Future<bool> toggleFavorite([MusicTrack? track]) async {
     final t = track ?? currentTrack;
     if (t == null) return false;
-    final fav = await ensureFavoritesPlaylist();
-    final on = !fav.trackIds.contains(t.id);
+    await ensureFavoritesPlaylist();
+    final on = !isFavorite(t);
     if (on) {
       await addTrackToPlaylist(kFavoritesPlaylistId, t.id);
     } else {

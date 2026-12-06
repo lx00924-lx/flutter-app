@@ -37,6 +37,9 @@ dependencies:
   # Utility & Hardware
   uuid: ^4.4.0
   intl: ">=0.19.0 <=0.20.4"
+  # 本地曲目算 sha256，给歌单/红心做跨端身份（同一份文件在另一台设备上能对上）。
+  # 它本来就在依赖树里（transitive 3.0.7），这里只是提成直接依赖，不新增下载。
+  crypto: ^3.0.7
   flutter_spinkit: ^5.2.1
   flutter_animate: ^4.5.0
   path_provider: ^2.1.3

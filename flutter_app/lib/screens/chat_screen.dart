@@ -409,6 +409,13 @@ class _ChatScreenState extends State<ChatScreen> {
         ? '${settings.aiName} (${settings.activeModelDisplayName})'
         : settings.activeModelDisplayName;
 
+    // Windows 上**没有系统返回手势**（手机靠右滑/返回键）。而 Scaffold 带 drawer 时
+    // Flutter 会把 AppBar 的 leading 自动换成菜单按钮 —— 桌面用户进来就出不去了。
+    // 桌面端把 leading 让给返回键，抽屉入口挪到 actions 第一位。
+    final isWindowsDesktop =
+        Theme.of(context).platform == TargetPlatform.windows;
+    final canPop = Navigator.canPop(context);
+
     return Scaffold(
       onDrawerChanged: (isOpen) {
         // 打开时记下输入法状态，关闭时按原样还回去 —— 顺手翻一下会话列表再回来，
@@ -427,6 +434,9 @@ class _ChatScreenState extends State<ChatScreen> {
         }
       },
       appBar: AppBar(
+        // 桌面：显式给返回键（画一个「←」，点了回主界面）。
+        // 手机保持 null → Flutter 继续用默认的抽屉按钮（手势返回也在）。
+        leading: isWindowsDesktop && canPop ? const BackButton() : null,
         title: InkWell(
           onTap: () => _showModelSelector(context),
           borderRadius: BorderRadius.circular(8),
@@ -446,6 +456,16 @@ class _ChatScreenState extends State<ChatScreen> {
           ),
         ),
         actions: [
+          // 桌面：抽屉（会话列表）入口从 leading 挪到这里，否则它被返回键顶掉后
+          // 桌面上就没有任何地方能打开会话列表了。
+          if (isWindowsDesktop)
+            Builder(
+              builder: (ctx) => IconButton(
+                icon: const Icon(Icons.menu),
+                tooltip: '会话列表',
+                onPressed: () => Scaffold.of(ctx).openDrawer(),
+              ),
+            ),
           IconButton(
             icon: Icon(
               settings.autoSpeakResponse ? Icons.volume_up : Icons.volume_off_outlined,

@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 
 import '../config/app_config.dart';
+import '../models/app_settings.dart';
 import '../models/music_track.dart';
 import '../utils/http_client_helper.dart';
 
@@ -45,7 +46,10 @@ class MusicApiService {
     return Options(headers: {
       'x-user-id': userId,
       'x-client-session-id': clientSessionId,
-      'x-device-type': 'mobile',
+      // ⚠️ 不能写死 'mobile'：Windows 端登录槽位是 desktop，服务端按设备类型
+      // 找槽位，写死 mobile 会让电脑端的每个音乐请求都被判 SESSION_INVALID
+      // （2026-12-06 实测：Windows 拉曲库 401，手机正常）。
+      'x-device-type': AppSettings.currentDeviceType,
     });
   }
 
@@ -69,6 +73,43 @@ class MusicApiService {
         .whereType<Map>()
         .map((e) => MusicTrack.fromServerJson(Map<String, dynamic>.from(e)))
         .toList();
+  }
+
+  /// 拉服务端那份歌单（可能为空）。
+  ///
+  /// 返回原始 JSON 字符串而不是解析好的对象：解析交给 provider —— 它才知道
+  /// 当前曲库里有哪些曲目、哪些 key 是本机没有的。
+  Future<({String? data, int updatedAt})> loadPlaylists({
+    required String userId,
+    required String clientSessionId,
+  }) async {
+    _ensureConfigured();
+    final resp = await _dio.get<Map<String, dynamic>>(
+      '$_base/api/music/playlists',
+      queryParameters: {'userId': userId},
+      options: _opts(userId: userId, clientSessionId: clientSessionId),
+    );
+    final data = resp.data;
+    if (data == null) return (data: null, updatedAt: 0);
+    final raw = data['data']?.toString();
+    return (
+      data: (raw == null || raw.isEmpty) ? null : raw,
+      updatedAt: int.tryParse(data['updatedAt']?.toString() ?? '') ?? 0,
+    );
+  }
+
+  /// 整份覆盖服务端歌单（跨端同步用）。
+  Future<void> savePlaylists({
+    required String userId,
+    required String clientSessionId,
+    required String data,
+  }) async {
+    _ensureConfigured();
+    await _dio.put<Map<String, dynamic>>(
+      '$_base/api/music/playlists',
+      data: {'userId': userId, 'data': data},
+      options: _opts(userId: userId, clientSessionId: clientSessionId),
+    );
   }
 
   /// 上传一首（或几首）本地文件到服务器曲库。

@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:hive/hive.dart';
@@ -87,6 +88,31 @@ class MusicLibraryService {
     );
   }
 
+  // ---------------------------------------------------------------- 内容哈希
+  //
+  // 本地曲目要跨端认同一首歌，只能靠内容哈希（路径和 uuid 都是每端自己的）。
+  // **只在第一次把某首歌加进歌单/红心时算**，不在导入时批量算 ——
+  // 曲库几千首、一首 100MB 的 FLAC，全量算一遍要十几分钟，而绝大多数歌
+  // 一辈子都不会进歌单。
+
+  /// 算一个本地文件的 sha256（流式读，不把整个文件读进内存）。
+  Future<String> fileSha256(String path) async {
+    final digest = await sha256.bind(File(path).openRead()).first;
+    return digest.toString();
+  }
+
+  /// 把算好的哈希写回本地曲库（下次不用再算）。
+  ///
+  /// 返回更新后的本地曲目列表；找不到这条就原样返回。
+  Future<List<MusicTrack>> setLocalSha256(String trackId, String hash) async {
+    final tracks = loadLocalTracks();
+    final idx = tracks.indexWhere((t) => t.id == trackId);
+    if (idx < 0) return tracks;
+    tracks[idx] = tracks[idx].copyWith(sha256: hash);
+    await saveLocalTracks(tracks);
+    return tracks;
+  }
+
   // ------------------------------------------------------------------ 歌单
   //
   // 用户 2026-12-01：「歌单可以选择云端或者本地歌曲到歌单…歌单封面名称可以自定义」。
@@ -117,6 +143,19 @@ class MusicLibraryService {
       _playlistsKey,
       playlists.map((p) => p.toMap()).toList(),
     );
+  }
+
+  static const _playlistDirtyKey = 'playlistDirty';
+
+  /// 本地歌单有没有还没推上云的改动。
+  ///
+  /// 必须**落盘**：只在内存里的话，App 被杀掉再开，启动时会以为本地是干净的、
+  /// 直接拿云端旧数据把刚改的歌单盖掉。
+  bool get playlistDirty => (_box?.get(_playlistDirtyKey) as bool?) ?? false;
+
+  Future<void> setPlaylistDirty(bool dirty) async {
+    await init();
+    await _box?.put(_playlistDirtyKey, dirty);
   }
 
   Future<List<MusicTrack>> pickAudioFiles() async {

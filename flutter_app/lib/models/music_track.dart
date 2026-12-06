@@ -66,6 +66,21 @@ class MusicTrack {
 
   bool get isServer => source == MusicSource.server;
 
+  /// 跨端稳定的身份。**歌单/红心一律存这个，不要存 [id]。**
+  ///
+  /// 三种前缀：
+  /// - `s:<serverId>` —— 服务器曲目，两端同一个文件就是同一个 id；
+  /// - `h:<sha256>` —— 本地曲目且算过内容哈希，同一份文件在另一台设备上也能对上；
+  /// - `l:<id>` —— 本地曲目还没算哈希，**只在本机有效**，同步到另一端只能显示占位。
+  ///
+  /// [id] 是每端导入时随机生成的 uuid（服务器曲目也是本地生成的），
+  /// 拿它当跨端身份会导致「同一首歌在两端是两个 id」—— 这正是歌单不能直接同步的原因。
+  String get stableKey {
+    if (serverId.isNotEmpty) return 's:$serverId';
+    if (sha256.isNotEmpty) return 'h:$sha256';
+    return 'l:$id';
+  }
+
   /// 本地文件是否存在。服务器曲目恒为 false（文件在服务器上，不在本地）。
   bool get exists => !isServer && File(path).existsSync();
 
@@ -119,6 +134,7 @@ class MusicTrack {
     String? streamPath,
     DateTime? ticketExpiresAt,
     Duration? duration,
+    String? sha256,
   }) {
     return MusicTrack(
       id: id,
@@ -131,7 +147,7 @@ class MusicTrack {
       serverId: serverId,
       streamPath: streamPath ?? this.streamPath,
       ticketExpiresAt: ticketExpiresAt ?? this.ticketExpiresAt,
-      sha256: sha256,
+      sha256: sha256 ?? this.sha256,
       mime: mime,
       sizeBytes: sizeBytes,
       duration: duration ?? this.duration,
