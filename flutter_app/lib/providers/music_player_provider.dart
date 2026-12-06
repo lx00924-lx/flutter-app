@@ -77,6 +77,9 @@ class MusicPlayerProvider extends ChangeNotifier {
   bool _shuffle = false;
   bool _initialized = false;
   bool _busy = false;
+
+  /// 加载中用户又点了别的歌：先记下来，等当前这次结束自动切过去。
+  int? _pendingIndex;
   bool _refreshingLibrary = false;
   bool _handlingCompletion = false;
   String? _error;
@@ -1116,9 +1119,13 @@ class MusicPlayerProvider extends ChangeNotifier {
   Future<void> _playIndex(int index, {Duration? resumeAt}) async {
     if (index < 0 || index >= _tracks.length) return;
     if (_busy) {
-      // 不再静默丢弃 —— 这是「点了没反应」最难查的形状。
-      debugPrint('[Music][WARN] 上一次加载还没结束（_busy=true），忽略这次切歌。'
-          '如果反复出现说明加载卡住了，看 _loadTimeout。');
+      // 不再静默丢弃，也不只是打日志：**记下来等这次结束再切**。
+      //
+      // 2026-12-06 用户反馈：本地文件加载失败时，30 秒超时期间点哪首都
+      // 「没反应」，体验很差。记成 pending 后，当前这次一结束（成功/失败/超时）
+      // 就自动切过去，不用再点一次。
+      _pendingIndex = index;
+      debugPrint('[Music][WARN] 上一次加载还没结束（_busy=true），把这次切歌记成待处理：$index');
       return;
     }
     _busy = true;
@@ -1141,6 +1148,12 @@ class MusicPlayerProvider extends ChangeNotifier {
     unawaited(_rememberTrack(_tracks[index]));
     try {
       final track = _tracks[index];
+      // 网络源要等首包和索引，给 30 秒；本地文件是本地 IO，12 秒还没打开
+      // 就是真出问题了 —— 统一 30 秒会让本地失败时白等半分钟
+      // （用户 2026-12-06 反馈：这段时间点哪首歌都不动，体验很差）。
+      final loadTimeout = track.isServer
+          ? _loadTimeout
+          : const Duration(seconds: 12);
       // 切歌先把上一首的歌词清掉：不清的话在新歌词读完之前，界面上会挂着
       // 上一首的词，看起来像「歌词串了」。
       if (_lyricsTrackId != track.id) {
@@ -1150,8 +1163,8 @@ class MusicPlayerProvider extends ChangeNotifier {
         unawaited(_loadLyrics(track));
       }
       final source = await _buildSource(track).timeout(
-        _loadTimeout,
-        onTimeout: () => throw TimeoutException('解析音源超时（${_loadTimeout.inSeconds} 秒）'),
+        loadTimeout,
+        onTimeout: () => throw TimeoutException('解析音源超时（${loadTimeout.inSeconds} 秒）'),
       );
       // `useLazyPreparation: false` 不设 —— 默认行为就是"设源即开始缓冲"，
       // 我们要的就是立刻能听到，而不是等下一帧。
@@ -1159,9 +1172,9 @@ class MusicPlayerProvider extends ChangeNotifier {
       // ⚠️ 这个 await 是死锁的主要来源：`LockCachingAudioSource` 要等网络，
       // 服务器曲目在弱网下可能长时间不返回。必须设上限。
       await _player.setAudioSource(source).timeout(
-        _loadTimeout,
+        loadTimeout,
         onTimeout: () => throw TimeoutException(
-            '加载音频超时（${_loadTimeout.inSeconds} 秒），可能是网络问题或文件读不到'),
+            '加载音频超时（${loadTimeout.inSeconds} 秒），可能是网络问题或文件读不到'),
       );
       await _player.setVolume(_volume);
       // ⚠️ 2026-12-03：**必须在 play() 之前 seek**，否则会先从头出声再跳，
@@ -1221,8 +1234,12 @@ class MusicPlayerProvider extends ChangeNotifier {
       _setPlaybackError(e);
     } finally {
       _busy = false;
+      final pending = _pendingIndex;
+      _pendingIndex = null;
       notifyListeners();
       _syncNotification(force: true);
+      // 等待期间用户点过别的歌：这一轮已经结束（成功/失败/超时），切过去。
+      if (pending != null) unawaited(_playIndex(pending));
     }
   }
 

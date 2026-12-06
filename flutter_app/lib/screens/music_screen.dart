@@ -247,9 +247,14 @@ class _MusicScreenState extends State<MusicScreen>
                     _sheetCtrl.value = _sheetProgress;
                     _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
                   }),
-                  onCollapse: () {
+                  onCollapse: (draggedPx) {
                     _sheetCtrl.stop();
-                    _sheetCtrl.value = _sheetProgress;
+                    // 内容已经被拖下去 draggedPx；把这个位移折算成整层的起始进度。
+                    // 松手瞬间整层的可见位置和刚才那一帧完全一致，所以只有
+                    // 「整层往下收」一套动画，不会先弹回原位再滑下去。
+                    final screenH = MediaQuery.of(context).size.height;
+                    final from = (1 - draggedPx / screenH).clamp(0.0, 1.0);
+                    _sheetCtrl.value = from;
                     _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
                   },
                 ),
@@ -2300,11 +2305,13 @@ class _ImmersivePlayerScreen extends StatefulWidget {
   /// 单击（不是拖）时回调 —— 用户 2026-12-02 要的是「沉浸页单击进入第二屏歌词页」。
   final VoidCallback? onOpenLyrics;
 
-  /// 用户在里面把它往下拖过阈值时回调 —— 由音乐页把浮层收回去。
+  /// 用户在里面把它往下拖过阈值时回调，参数是**已经拖下去多少像素**。
   ///
-  /// 2026-12-02 起它不再是路由：视觉上「从底部升起」由音乐页的 Stack + 进度控制，
-  /// 所以它自己没有 Navigator.pop 可调了，只能往上报告。
-  final VoidCallback? onCollapse;
+  /// 为什么要带像素：慢拖松手时，内容已经用 `_drag` 往下移了；如果把 `_drag`
+  /// 归零再从头收整层，用户会看到「内容先弹回去、整层再滑下去」= 两套动画
+  /// （2026-12-06 反馈）。带上来之后，外层可以从「当前实际位置」继续收，
+  /// 视觉上只有一套。
+  final ValueChanged<double>? onCollapse;
 
   /// 拖动中隐藏整块封面区 —— 那一刻音乐页在画「飞行封面」。
   final bool coverHidden;
@@ -2468,8 +2475,9 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
             // 二级页那种还走路由的场景才用 Navigator。
             final collapse = widget.onCollapse;
             if (collapse != null) {
+              final dragged = _drag;
               setState(() => _drag = 0);
-              collapse();
+              collapse(dragged);
             } else {
               Navigator.pop(context);
             }
