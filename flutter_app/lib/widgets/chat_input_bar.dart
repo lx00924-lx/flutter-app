@@ -271,7 +271,8 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
     for (final m in sp.agentModels) {
       final id = m['id']?.toString().trim() ?? '';
       if (id.isEmpty) continue;
-      final providerRaw = m['provider']?.toString().trim() ?? '';
+      final providerName = m['providerName']?.toString().trim() ?? '';
+      final providerRaw = providerName.isNotEmpty ? providerName : (m['provider']?.toString().trim() ?? '');
       models.add(SlashCommandOption(
         id,
         SettingsProvider.agentModelLabel(m),
@@ -376,6 +377,7 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
         s.agentReasoningEffort = value;
       case 'model':
         s.agentModel = value;
+        sp.markAgentModelPicked();
         // 换模型后档位集合可能不同，顺手对齐，避免下发非法档位
         final efforts = sp.reasoningEffortsFor(value);
         if (efforts.isNotEmpty && !efforts.contains(s.agentReasoningEffort)) {

@@ -1159,7 +1159,10 @@ class SettingsProvider extends ChangeNotifier {
         .map((m) => m['id']?.toString().trim() ?? '')
         .where((e) => e.isNotEmpty)
         .toList();
-    var nextModel = realModel.isNotEmpty ? realModel : _settings.agentModel.trim();
+    // 用户刚手动选过模型：保护窗口内以用户选择为准，不被会话里的旧值覆盖
+    final pickedRecently = _agentModelPickedAt != null &&
+        DateTime.now().difference(_agentModelPickedAt!) < const Duration(seconds: 60);
+    var nextModel = (realModel.isNotEmpty && !pickedRecently) ? realModel : _settings.agentModel.trim();
     if (catalogIds.isNotEmpty && !catalogIds.contains(nextModel)) {
       debugPrint('[Settings] 当前模型 "$nextModel" 不在电脑端目录中，改用目录首个模型');
       nextModel = catalogIds.first;
@@ -1204,6 +1207,12 @@ class SettingsProvider extends ChangeNotifier {
   /// 用户在自动刷新（尤其是带重试的那次，窗口最长约 10 秒）期间点刷新，
   /// 会立刻拿到 false，界面据此弹出"没取到目录"——纯属误报。
   Future<bool>? _agentCatalogPending;
+
+  /// 用户最近一次手动选模型的时刻（防止目录同步把选择改回会话旧值）。
+  DateTime? _agentModelPickedAt;
+
+  /// 模型选择器在用户手动选模型时调用。
+  void markAgentModelPicked() => _agentModelPickedAt = DateTime.now();
 
   /// 「用户主动点刷新」才为 true —— 界面**只在这个窗口转圈**。
   ///

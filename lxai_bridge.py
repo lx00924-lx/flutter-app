@@ -1321,7 +1321,24 @@ async def query_dsh_models(harness_url: str):
                 continue
             data = json.loads(raw)
             if isinstance(data, dict) and "models" in data:
-                return data.get("models", [])
+                models = data.get("models") or []
+                # 用 providers 对照表补可读的分组名（App 按 provider 分组，组名优先用 providerName）
+                names = {}
+                provs = data.get("providers")
+                if isinstance(provs, dict):
+                    for pid, pv in provs.items():
+                        if isinstance(pv, dict):
+                            names[str(pid)] = pv.get("name") or pv.get("label") or pv.get("displayName") or str(pid)
+                        elif isinstance(pv, str):
+                            names[str(pid)] = pv
+                elif isinstance(provs, list):
+                    for pv in provs:
+                        if isinstance(pv, dict) and pv.get("id"):
+                            names[str(pv["id"])] = pv.get("name") or pv.get("label") or pv.get("displayName") or str(pv["id"])
+                for m in models:
+                    if isinstance(m, dict) and m.get("provider") and not m.get("providerName"):
+                        m["providerName"] = names.get(str(m["provider"]), str(m["provider"]))
+                return models
             elif isinstance(data, list):
                 return data
         except Exception:
@@ -1784,28 +1801,54 @@ async def apply_dsh_session_model(harness_url: str, session_id: str, model: str,
     if "3080" in harness_base:
         candidates.append(f"{harness_base.replace('3080', '3081')}/v1/session/model")
 
-    body = {"sessionId": session_id}
-    if model:
-        body["model"] = model
+    if not model:
+        # 宿主 selectModel 必须带 model，只给档位必然 400 model-required
+        return False, "切换失败：App 未传 model（宿主要求必须同时指定模型 ID）"
+
+    body = {"sessionId": session_id, "model": model}
     if reasoning_effort and reasoning_effort != "default":
         body["reasoningEffort"] = reasoning_effort
 
+    last_conn_err = None
     for url in candidates:
-        def do_post():
+        def do_post(url=url):
             req = urllib.request.Request(
                 url,
                 data=json.dumps(body).encode("utf-8"),
                 headers=dsh_headers(url, {"Content-Type": "application/json; charset=utf-8"}),
                 method="POST"
             )
-            with GLOBAL_HTTP_CLIENT.direct_opener.open(req, timeout=6) as resp:
+            with GLOBAL_HTTP_CLIENT.direct_opener.open(req, timeout=3) as resp:
                 return resp.read().decode("utf-8")
         try:
             raw = await loop.run_in_executor(None, do_post)
+            try:
+                logger.info(f"[session/model] OK model={model} effort={reasoning_effort} -> {raw[:200]}")
+            except Exception:
+                pass
             return True, raw
-        except Exception:
+        except urllib.error.HTTPError as e:
+            # 宿主已响应但拒绝：把真实原因带回 App，不再尝试其它端口
+            detail = ""
+            try:
+                text = e.read().decode("utf-8", "replace")
+                try:
+                    err = (json.loads(text) or {}).get("error") or {}
+                    detail = f"{err.get('code', '')}: {err.get('message', '')}".strip(": ")
+                except Exception:
+                    detail = text[:300]
+            except Exception:
+                pass
+            msg = f"切换失败：宿主返回 HTTP {e.code}" + (f"（{detail}）" if detail else "") + f"，model={model}"
+            try:
+                logger.warning(f"[session/model] {msg}")
+            except Exception:
+                pass
+            return False, msg
+        except Exception as e:
+            last_conn_err = e
             continue
-    return False, "思考深度切换失败：本地宿主未响应（可能插件版本过旧，缺少 /v1/session/model）"
+    return False, f"切换失败：本地宿主无法连接（{last_conn_err!r}）"
 
 async def query_dsh_permission_presets(harness_url: str):
     """读取本地宿主真实可用的权限预设列表 (GET /v1/permission-presets)。"""

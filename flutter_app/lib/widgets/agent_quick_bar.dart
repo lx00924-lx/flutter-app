@@ -90,7 +90,8 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
     for (final m in models) {
       final id = m['id']?.toString().trim() ?? '';
       if (id.isEmpty) continue;
-      final providerRaw = m['provider']?.toString().trim() ?? '';
+      final providerName = m['providerName']?.toString().trim() ?? '';
+      final providerRaw = providerName.isNotEmpty ? providerName : (m['provider']?.toString().trim() ?? '');
       final provider = providerRaw.isNotEmpty ? providerRaw : '默认';
       if (!byProvider.containsKey(provider)) {
         byProvider[provider] = [];
@@ -431,6 +432,7 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
                     onSelected: (v) {
                       if (v.isEmpty) return;
                       s.agentModel = v;
+                      sp.markAgentModelPicked();
                       final efforts = sp.reasoningEffortsFor(v);
                       if (efforts.isNotEmpty && !efforts.contains(s.agentReasoningEffort)) {
                         s.agentReasoningEffort = efforts.contains('high') ? 'high' : efforts.first;
