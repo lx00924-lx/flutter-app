@@ -119,6 +119,11 @@
     而生产跑的正是这份目录（`dist/server.cjs` + 老 `server.ts` 曾长期不一致也会混淆排查）；
   - 它的 `messages_data/`（消息/设置/会话数据）在 `.gitignore` 里，git 操作不会动它，但也不要挪动。
   - ⚠️ 别和**打包目录** `F:\ai\flutter\flutter-app` 搞混（不同目录，一个 `flutter-app`、一个 `flutter\flutter-app`）。
+- **三个目录别搞混**（2026-12-06 又搞错过一次）：`F:\ai\flutter\123` 是源码目录，只在这里改代码和提交；`F:\ai\flutter\flutter-app` 是打包目录，只做 `fetch` + `reset --hard origin/main` 和构建；`F:\ai\flutter-app` 是生产中继，不要碰。**不要在 123 里跑 `flutter build`**，误跑一次会留下约 330 MB 的 `build/` 和 `ephemeral/`。
+- 这台机器**没有 `pwsh`**（PowerShell 7），打包脚本要用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ...` 来跑。
+- 宿主 `/v1/session/model` 的判断依据（12-06 实测）：不带 Cookie 回 401；Cookie 对但不带 model 回 `400 model-required`；3081 端口没有服务在监听。桥接以前把这些错误都吞掉，只报一句“本地宿主未响应（插件过旧）”，**那句提示是误导**。
+- App 的“启动时自动拉起桥接”（`autoStartBridgeOnLaunch`）**默认是关的**，装完新版后桥接不会自己起来，要去 Harness 设置页手动启动。启动前 `ensureScriptUpToDate()` 会拿 App 资源里的脚本覆盖安装目录根下的 `lxai_bridge.py`，只要内容不一致就覆盖，所以根下那份不用手动改。
+- **安装目录里 `LxAI.exe` 的修改时间不代表版本**：只改了 Dart 代码时 runner 不会重新链接。要核对版本，看 `data\app.so` 的哈希。
 - 用户插件**没有热重载**：`lib/index.js` 改完必须重启宿主 web 服务才生效（`dsh plugin` 子命令只管安装）。
 - 桥接「注册成功 → 推出第一份目录」约 **4 秒**（40 余次重启实测）。这期间 `/api/agent/sessions`
   的 `online=true` 但 `workspaces/sessions/models` 全是空数组 —— 用户此时点刷新会看到

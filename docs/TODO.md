@@ -462,6 +462,19 @@ A 的数据在 box 里，B 登录后读的还是同一批 box，所以 B 看到�
 
 **没有别的了。** 中继的存储、鉴权、登录互斥、删除同步、消息收发都在本次迁移里实测过。
 
+## 13. Agent 模式切换模型：剩下的尾巴（2026-12-06）
+
+**已做**（`a2f4008`，已打包装机）：
+- 桥接 `apply_dsh_session_model` 不再吞掉宿主返回的 HTTP 错误，会把 `error.code: message` 原样带回 App。`model` 为空时直接拒绝（宿主要求必须带 model，否则回 `400 model-required`）。超时从 6 秒改成 3 秒，只有连接失败才去试 3081。日志里会写 `[session/model]`。
+- 桥接 `query_dsh_models` 用宿主 `/v1/models` 返回的 `providers` 数组给每个模型补上 `providerName`。
+- App：手动选模型后 60 秒内不会被 `_adoptAgentStateFromSession` 用会话里的旧值覆盖（`markAgentModelPicked`）。快捷栏和 `/model` 面板的分组标题优先显示 `providerName`。
+
+**还没解决**：
+1. 会话选“自动”（`targetSessionId` 为空）时，App 只提示“下一条消息生效”，**不会发切换请求**。这是 12-06 桥接日志一直没有切换记录的原因。
+2. 中继切换失败时回 HTTP 502，Cloudflare 会把正文换成 `error code: 502`，中文原因看不到。要改成回 200 加 `success:false`。
+3. 分组“混在一起”**不是代码问题**：`cordis.patch.yml` 的 `llm-pi-ai` 里只配了一个 provider `a`，15 个模型都挂在它下面，显示名也是 `a`。想按多个 API 分组，得在那里给每个 API 单独加 provider。
+4. 还没实测：先选一个具体会话，再切到 `claude-opus-5.5`，看 App 的提示和桥接日志里的 `[session/model]`。
+
 ## 记录格式（沿用即可）
 
 每条至少写清四件事，否则下次还得重新摸一遍代码：
