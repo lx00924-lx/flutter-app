@@ -471,7 +471,7 @@ A 的数据在 box 里，B 登录后读的还是同一批 box，所以 B 看到�
 
 **还没解决**：
 1. 会话选“自动”（`targetSessionId` 为空）时，App 只提示“下一条消息生效”，**不会发切换请求**。这是 12-06 桥接日志一直没有切换记录的原因。
-2. ~~中继切换失败时回 HTTP 502~~ —— **2026-12-06 已改**：`server.ts:7112` 改成 `200 + {success:false,error}`（5xx 会被 Cloudflare 换页）。App 侧本来就先判 `success`，能显示中文原因。⚠️ **只在源码里，中继未部署**。
+2. ~~中继切换失败时回 HTTP 502~~ —— **2026-12-06 已改并部署**：`server.ts:7112` 改成 `200 + {success:false,error}`（5xx 会被 Cloudflare 换页）。App 侧本来就先判 `success`，能显示中文原因。生产 `F:\ai\flutter-app` 于 21:16 重启，`dist/server.cjs` 已确认含新分支。
 3. 分组“混在一起”**不是代码问题**：`cordis.patch.yml` 的 `llm-pi-ai` 里只配了一个 provider `a`，15 个模型都挂在它下面，显示名也是 `a`。想按多个 API 分组，得在那里给每个 API 单独加 provider。
 4. 还没实测：先选一个具体会话，再切到 `claude-opus-5.5`，看 App 的提示和桥接日志里的 `[session/model]`。
 
