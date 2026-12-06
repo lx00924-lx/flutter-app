@@ -3702,8 +3702,11 @@ async def run_bridge_client(args):
                     except Exception as handler_err:
                         logger.error(f"消息处理异常: {handler_err}")
 
-                # async for 结束 = 这条 WS 断了：停掉选择框轮询，避免重连后叠加多个轮询协程
+                # async for 结束 = 这条 WS 断了：停掉选择框轮询和审批轮询，避免重连后叠加多个轮询协程
+                # （之前漏了 approval_task：每重连一次就多一个每秒拉 approvals/pending 的旧协程）
                 question_task.cancel()
+                approval_task.cancel()
+                await asyncio.gather(question_task, approval_task, return_exceptions=True)
 
         except Exception as ws_err:
             ws_fail_count += 1

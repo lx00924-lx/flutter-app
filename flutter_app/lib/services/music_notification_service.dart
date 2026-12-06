@@ -195,9 +195,11 @@ class MusicNotificationService {
   Future<void> setDesktopLyricsOn(bool on) async {
     if (!_available) return;
     if (on == _lastLyricsOn) return;
-    _lastLyricsOn = on;
     try {
       await _channel.invokeMethod('setLyricsOn', <String, Object?>{'on': on});
+      // 成功后才记缓存：失败时保留旧值，下次同步还会重试，
+      // 否则缓存会短路掉重试，按钮图标就一直和实际开关对不上。
+      _lastLyricsOn = on;
     } catch (e) {
       debugPrint('[MusicNotification] 同步「词」按钮状态失败: $e');
     }
@@ -209,6 +211,9 @@ class MusicNotificationService {
   Future<void> dismiss() async {
     if (!_available) return;
     _lastFingerprint = '';
+    // 原生 clear() 会把 lyricsOn 复位成 false；这里同步复位缓存，
+    // 否则再播放时 setDesktopLyricsOn(true) 被缓存短路，「词」按钮显示成关。
+    _lastLyricsOn = false;
     try {
       await _channel.invokeMethod('dismiss');
     } catch (e) {
