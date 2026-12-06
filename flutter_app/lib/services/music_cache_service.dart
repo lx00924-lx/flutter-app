@@ -110,10 +110,19 @@ class MusicCacheService {
     }
     if (total <= capBytes) return 0;
 
+    // 按"最久没听"排。这里**不能抛**：调用方是 `unawaited(_enforceCacheCap())`，
+    // 异常会被直接吞掉 —— 表现为「缓存早超上限了，但一个文件都没清掉，界面也不知道」。
+    // 排序那一刻文件被删（系统清理 / 用户删歌）就拿不到 mtime，当成最老优先删。
+    DateTime mtimeOf(File f) {
+      try {
+        return f.statSync().modified;
+      } catch (_) {
+        return DateTime.fromMillisecondsSinceEpoch(0);
+      }
+    }
+
     files.sort((a, b) {
-      final ta = a.statSync().modified;
-      final tb = b.statSync().modified;
-      return ta.compareTo(tb); // 最老的在前
+      return mtimeOf(a).compareTo(mtimeOf(b)); // 最老的在前
     });
 
     var freed = 0;

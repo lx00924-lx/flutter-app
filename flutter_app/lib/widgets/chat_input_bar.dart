@@ -288,10 +288,17 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
       if (id.isEmpty) continue;
       sessions.add(SlashCommandOption(id, SettingsProvider.agentSessionLabel(item)));
     }
+    // 思考档位不能写死四档：自定义模型可能一个档位都没声明，
+    // 写死会让 /effort 列出宿主根本不接受的档位（切模型 502 的来源之一）。
+    final efforts = <SlashCommandOption>[
+      for (final e in sp.reasoningEffortsFor(sp.settings.agentModel))
+        SlashCommandOption(e, SettingsProvider.reasoningEffortLabel(e)),
+    ];
     return [
       for (final cmd in kSlashCommands)
         switch (cmd.name) {
           'model' => SlashCommand(name: cmd.name, description: cmd.description, options: models),
+          'effort' => SlashCommand(name: cmd.name, description: cmd.description, options: efforts),
           'workspace' => SlashCommand(name: cmd.name, description: cmd.description, options: workspaces),
           'session' => SlashCommand(name: cmd.name, description: cmd.description, options: sessions),
           _ => cmd,
@@ -374,6 +381,12 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
       case 'permission':
         s.agentPermission = value;
       case 'effort':
+        // 该模型没声明任何档位：宿主会回 "does not support reasoning effort"，
+        // 别把它存进设置再原样发出去（那正是切模型报 502 的来源）。
+        if (sp.reasoningEffortsFor(s.agentModel).isEmpty) {
+          _slashToast('当前模型不支持调整思考深度（宿主未声明档位），已跳过');
+          return;
+        }
         s.agentReasoningEffort = value;
       case 'model':
         s.agentModel = value;
@@ -391,13 +404,15 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
       _slashToast('已保存，下一条消息生效（当前没有选中会话）');
       return;
     }
+    // 不支持调档的模型：这一轮干脆不带 reasoningEffort（空串 = 不写进请求体）
+    final supportsEffort = sp.reasoningEffortsFor(s.agentModel).isNotEmpty;
     final res = await SyncService.instance.applyAgentSessionOption(
       token: s.harnessToken,
       userId: sp.syncUserId,
       kind: kind == 'effort' ? 'model' : kind,
       sessionId: sessionId,
       permission: s.agentPermission,
-      reasoningEffort: s.agentReasoningEffort,
+      reasoningEffort: supportsEffort ? s.agentReasoningEffort : '',
       model: s.agentModel,
       harnessUrl: s.harnessServiceUrl,
     );

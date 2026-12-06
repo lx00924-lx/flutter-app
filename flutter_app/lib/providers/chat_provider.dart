@@ -105,10 +105,14 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       // 一轮结束 = Agent 回话了：托盘图标该提示"有新的 Agent 回复"
       _markAgentUnread();
       _generatingMessageId = null;
+      // 轮次结束才清归属：中途切会话不清，否则切回来会把这轮误当成"别人的"。
+      _activeTurnSessionId = null;
       scheduleMicrotask(_dispatchNextQueued);
     } else if (!was && value) {
       _turnPhase = TurnPhase.polishing;
       _generatingMessageId = _lastStreamingAssistantId();
+      // 开轮时记下归属会话（此刻 `_currentSession` 就是发起这一轮的那个）。
+      _activeTurnSessionId = _currentSession?.id;
     }
   }
 
@@ -143,6 +147,20 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   /// 轮次编号：每开一轮 +1；SSE 事件按编号认领，过期事件一律丢弃
   int _turnSeq = 0;
+
+  /// 正在跑的那一轮属于哪个会话。
+  ///
+  /// 切会话时**不取消流**：取消了这一轮就永远收不到 `done`，消息会永远停在
+  /// streaming、`_isGenerating` 可能卡死（`#92` 的两难）。现在的策略是
+  /// 「让它跑完，只是不刷当前界面」—— 靠这个 id 判断此刻该不该把过程、
+  /// 生成状态、引用显示出来。
+  String? _activeTurnSessionId;
+
+  /// 现在看到的会话，是不是正在跑那一轮的会话。
+  ///
+  /// 没有活跃轮次时恒为 true（空闲状态不存在串台）。
+  bool get isViewingActiveTurn =>
+      _activeTurnSessionId == null || _activeTurnSessionId == _currentSession?.id;
 
   /// 宿主（电脑端 DSH）这一轮的**真实思考**文本，与 [ChatMessage.reasoningContent] 对应。
   ///
@@ -422,14 +440,22 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   /// 本轮实时收集到的执行步骤（执行中给界面用；结束后以 message.agentExecution 为准）。
-  List<String> get liveSteps => List<String>.unmodifiable(_stepLog);
+  ///
+  /// 两个条件缺一不可：必须**正在生成**（结束后读消息里的 `agentExecution`，
+  /// 不能读这份临时缓冲），而且**看的还是这一轮的会话**（`#92`：`_stepLog`
+  /// 是全局单份，不挡就会「A 的思考跑进 B 的过程卡片」）。
+  List<String> get liveSteps =>
+      (_generating && isViewingActiveTurn) ? List<String>.unmodifiable(_stepLog) : const [];
 
   /// 与 [liveSteps] 一一对应的完整参数（折叠展示用）。
-  List<String> get liveStepDetails => List<String>.unmodifiable(_stepDetails);
+  List<String> get liveStepDetails => (_generating && isViewingActiveTurn)
+      ? List<String>.unmodifiable(_stepDetails)
+      : const [];
 
   /// 本轮实时收集的过程时间线（思考/行动/提示/宿主原话，按顺序）。
-  List<Map<String, dynamic>> get liveTimeline =>
-      _timeline.map((e) => Map<String, dynamic>.from(e)).toList();
+  List<Map<String, dynamic>> get liveTimeline => (_generating && isViewingActiveTurn)
+      ? _timeline.map((e) => Map<String, dynamic>.from(e)).toList()
+      : const [];
 
   /// 把当前会话视图按本地库重建（对账导入新版本后调用）。
   ///
@@ -604,6 +630,10 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   /// 记录一条待处理的授权：更新状态 + 弹窗 + 系统通知
   void _setPendingApproval(Map<String, dynamic> approval) {
+    // 后台那一轮（属于别的会话）的授权弹窗不要弹到当前界面上：
+    // 用户在 B 聊天，突然跳出 A 的「是否允许执行 xxx」是纯惊吓。
+    // 切回原会话时 refreshPendingQuestions() 会重新从服务端拉到它。
+    if (!isViewingActiveTurn) return;
     final sameId = _pendingApproval?['approvalId']?.toString() == approval['approvalId']?.toString();
     _pendingApproval = approval;
     notifyListeners();
@@ -937,7 +967,13 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   ChatSession? get currentSession => _currentSession;
   List<ChatMessage> get messages => _messages;
   ChatMessage? get quotedMessage => _quotedMessage;
-  bool get isGenerating => _isGenerating;
+
+  /// 给界面看的「当前会话是否在生成」。
+  ///
+  /// 用 [isViewingActiveTurn] 收窄：原会话那一轮在后台继续跑时，切到别的会话后
+  /// 输入框不该一直显示「生成中」（那会让用户以为 B 也在跑）。内部逻辑仍然用
+  /// 私有的 `_isGenerating`（全局），排队/收尾不受影响。
+  bool get isGenerating => _isGenerating && isViewingActiveTurn;
 
   /// 当前轮次阶段
   TurnPhase get turnPhase => _turnPhase;
@@ -1290,6 +1326,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   void _setPendingQuestion(Map<String, dynamic> question) {
     final questionId = question['questionId']?.toString() ?? '';
     if (questionId.isEmpty) return;
+    // 后台那一轮（属于别的会话）的卡片不要弹到当前界面：
+    // 切回原会话时 refreshPendingQuestions() 会重新从服务端拉到它。
+    if (!isViewingActiveTurn) return;
     final sameId = _pendingQuestion?['questionId']?.toString() == questionId;
     _pendingQuestion = question;
     notifyListeners();
@@ -1762,6 +1801,17 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   void selectSession(ChatSession session) {
     final leaving = _currentSession;
+    final switchingAway = leaving != null && leaving.id != session.id;
+    // 旧会话还有一轮在跑：**不取消流**（取消了这一轮永远收不到 done，消息会一直
+    // 停在 streaming），但当前界面不能继续显示它的过程、引用和拍板卡片。
+    // 那一轮仍在后台跑完并写回它自己的会话，切回去能看到结果。
+    if (switchingAway &&
+        _activeTurnSessionId != null &&
+        _activeTurnSessionId != session.id) {
+      _resetTurnTrace();
+      _quotedMessage = null;
+      _pendingQuestion = null;
+    }
     // 切走时顺手清掉**空壳会话**：一条消息都没有的会话留着只会让列表越来越脏
     // （2026-10-24 用户报：新建会话后不发消息返回其他会话，空会话仍然存在）。
     //
@@ -1777,6 +1827,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     _messages = _storage.getMessagesForSession(session.id);
     notifyListeners();
     _silentSyncFromServer();
+    // 切回一个还有轮次在跑的会话时，把服务端挂着的选择框/授权重新拉回来
+    // （切走时本地清过，不主动拉它不会自己回来，任务会一直卡着等回答）。
+    if (_activeTurnSessionId == session.id) {
+      unawaited(refreshPendingQuestions());
+    }
   }
 
   /// 丢掉一个空壳会话（本地立刻消失，服务端在后台删）。

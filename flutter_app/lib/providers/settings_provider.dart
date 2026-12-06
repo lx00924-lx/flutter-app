@@ -1055,20 +1055,42 @@ class SettingsProvider extends ChangeNotifier {
   /// 电脑端真实可用的模型（每条含 id / name / provider / reasoningEfforts）。
   List<Map<String, dynamic>> get agentModels => List.unmodifiable(_agentModels);
 
-  /// 某个模型支持的思考档位（取不到时给出宿主通用的四档）。
+  /// 某个模型支持的思考档位。
+  ///
+  /// 三种情况必须分开，混在一起的后果是切模型必失败（2026-12-06 的 502）：
+  /// - 模型在目录里、`reasoningEfforts` 非空 → 用宿主声明的档位；
+  /// - 模型在目录里、字段为空或缺失 → **返回空列表**，表示"这个模型不支持调档"。
+  ///   调用方据此**不发 `reasoningEffort` 字段**（不是塞四档让宿主回
+  ///   `does not support reasoning effort "max"` 再被转成 502）；
+  /// - 模型不在目录里（目录还没拉回来）→ 才退回宿主通用四档。
   List<String> reasoningEffortsFor(String modelId) {
     final id = modelId.trim();
+    if (id.isEmpty) return const ['off', 'low', 'high', 'max'];
     for (final m in _agentModels) {
       if (m['id']?.toString() == id) {
         final efforts = m['reasoningEfforts'];
         if (efforts is List && efforts.isNotEmpty) {
           return efforts.map((e) => e.toString()).toList();
         }
+        // 在目录里但没声明支持任何档位 = 不支持调档，不是"全支持"
+        return const [];
       }
     }
-    // 宿主当前部署的模型都是这四档（见 /v1/models 的 reasoningEfforts）
+    // 目录还没拉到：沿用宿主当前部署的通用四档（见 /v1/models）
     return const ['off', 'low', 'high', 'max'];
   }
+
+  /// 思考档位的中文标签（一处定义，聊天输入区与智能体快捷栏共用）。
+  static const Map<String, String> reasoningEffortLabels = {
+    'off': '关闭思考',
+    'low': '思考·低',
+    'medium': '思考·中',
+    'high': '思考·高',
+    'max': '思考·最高',
+  };
+
+  static String reasoningEffortLabel(String effort) =>
+      reasoningEffortLabels[effort] ?? effort;
 
   /// 模型显示名。
   static String agentModelLabel(Map<String, dynamic> model) {

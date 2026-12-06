@@ -51,13 +51,9 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
     });
   }
 
-  static const Map<String, String> _reasoningLabels = {
-    'off': '关闭思考',
-    'low': '思考·低',
-    'medium': '思考·中',
-    'high': '思考·高',
-    'max': '思考·最高',
-  };
+  // 档位标签统一放在 SettingsProvider（聊天输入区的 /effort 也用同一份，别再两处各写）。
+  static const Map<String, String> _reasoningLabels =
+      SettingsProvider.reasoningEffortLabels;
 
   static const Map<String, String> _permissionLabels = {
     // 本机宿主真实存在的三个权限预设（由插件 /v1/permission-presets 确认）
@@ -307,13 +303,17 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
       _toast('$label已保存，下一条消息生效', isError: false);
       return;
     }
+    // 当前模型没声明档位时，不能把设置里存着的 reasoningEffort 原样发出去：
+    // 宿主会回 `does not support reasoning effort "max"`，中继再转成 502。
+    // 空串 = 请求体里不带这个字段。
+    final supportsEffort = sp.reasoningEffortsFor(s.agentModel).isNotEmpty;
     final res = await SyncService.instance.applyAgentSessionOption(
       token: s.harnessToken,
       userId: sp.syncUserId,
       kind: kind,
       sessionId: sessionId,
       permission: s.agentPermission,
-      reasoningEffort: s.agentReasoningEffort,
+      reasoningEffort: supportsEffort ? s.agentReasoningEffort : '',
       model: s.agentModel,
       harnessUrl: s.harnessServiceUrl,
     );
@@ -444,21 +444,32 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
                     entries: _modelMenuEntries(sp, s.agentModel),
                   ),
                   const SizedBox(width: 6),
-                  _chip(
-                    icon: Icons.psychology_outlined,
-                    label: _reasoningLabels[s.agentReasoningEffort] ?? s.agentReasoningEffort,
-                    tooltip: '思考链预算 / Reasoning Effort（档位随模型而定）',
-                    isDark: isDark,
-                    onSelected: (v) {
-                      s.agentReasoningEffort = v;
-                      sp.updateSettings(s);
-                      unawaited(_applyOption('model', what: '思考深度'));
-                    },
-                    items: {
-                      for (final e in sp.reasoningEffortsFor(s.agentModel))
-                        e: _reasoningLabels[e] ?? e,
-                    },
-                  ),
+                  // 模型没声明任何档位时不显示可点的下拉：
+                  // ① 空 items 会让 PopupMenu 断言失败；
+                  // ② 真发出去会被宿主拒绝（502 的来源）。用灰态说明它现在不能调。
+                  if (sp.reasoningEffortsFor(s.agentModel).isNotEmpty)
+                    _chip(
+                      icon: Icons.psychology_outlined,
+                      label: _reasoningLabels[s.agentReasoningEffort] ?? s.agentReasoningEffort,
+                      tooltip: '思考链预算 / Reasoning Effort（档位随模型而定）',
+                      isDark: isDark,
+                      onSelected: (v) {
+                        s.agentReasoningEffort = v;
+                        sp.updateSettings(s);
+                        unawaited(_applyOption('model', what: '思考深度'));
+                      },
+                      items: {
+                        for (final e in sp.reasoningEffortsFor(s.agentModel))
+                          e: _reasoningLabels[e] ?? e,
+                      },
+                    )
+                  else
+                    _staticChip(
+                      icon: Icons.psychology_outlined,
+                      label: '不支持调档',
+                      tooltip: '当前模型没有声明思考深度档位，这一项不会写进请求',
+                      isDark: isDark,
+                    ),
                   const SizedBox(width: 6),
                   _chip(
                     icon: Icons.shield_outlined,
@@ -591,6 +602,39 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
               const Icon(Icons.arrow_drop_down, size: 16),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  /// 不可点的 chip：用于「当前模型不支持调档」这类说明，替代会断言的空下拉。
+  Widget _staticChip({
+    required IconData icon,
+    required String label,
+    required String tooltip,
+    required bool isDark,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+        decoration: BoxDecoration(
+          color: isDark ? const Color(0xFF1E293B) : Colors.white,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: isDark ? const Color(0xFF334155) : const Color(0xFFCBD5E1),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 14, color: const Color(0xFF94A3B8)),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xFF94A3B8)),
+            ),
+          ],
         ),
       ),
     );

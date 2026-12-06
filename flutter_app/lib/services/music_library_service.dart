@@ -273,7 +273,9 @@ class MusicLibraryService {
   ///
   /// 扫盘策略（都是为了不把 App 卡住）：
   /// - 深度上限 [_maxScanDepth]，防止误选根目录时把整机扫一遍；
-  /// - 单次上限 [_maxScanFiles]，几百首以外的不再收（用户真要更多可以分次导）；
+  /// - 单次**新增**上限 [_maxScanFiles]（去重之后计数），几百首以外的不再收
+  ///   （用户真要更多可以分次导）；
+  /// - 遍历工作量硬上限 [_maxVisitedFiles]，防止一个几万文件的目录把界面卡住。
   /// - 遇到无权限/坏链接的目录直接跳过，不中断整次导入。
   Future<List<MusicTrack>> importFolder(String dirPath) async {
     await init();
@@ -283,10 +285,13 @@ class MusicLibraryService {
     final existing = loadLocalTracks();
     final knownPaths = existing.map((t) => _normalize(t.path)).toSet();
     final added = <MusicTrack>[];
-    var scanned = 0;
+    // 两个计数分开：`visited` 是遍历过的工作量（防止选到根目录把整机扫一遍），
+    // `added.length` 才是「这次收了几首」。以前只有一个 `scanned`，且在去重
+    // 之前就自增 —— 文件夹里已有 2000 首时，新歌永远轮不到（被旧文件先把名额吃满）。
+    var visited = 0;
 
     Future<void> walk(Directory dir, int depth) async {
-      if (depth > _maxScanDepth || scanned >= _maxScanFiles) return;
+      if (depth > _maxScanDepth || visited >= _maxVisitedFiles) return;
       List<FileSystemEntity> entries;
       try {
         entries = dir.listSync(followLinks: false);
@@ -294,7 +299,7 @@ class MusicLibraryService {
         return; // 没权限的目录跳过，不影响其它
       }
       for (final e in entries) {
-        if (scanned >= _maxScanFiles) return;
+        if (visited >= _maxVisitedFiles || added.length >= _maxScanFiles) return;
         if (e is Directory) {
           // 跳过 Android 上那些明显的系统噪音目录
           final name = e.path.split(Platform.pathSeparator).last;
@@ -305,8 +310,9 @@ class MusicLibraryService {
         if (e is! File) continue;
         final ext = e.path.split('.').last.toLowerCase();
         if (!_audioExtensions.contains(ext)) continue;
-        scanned++;
+        visited++;
         final path = e.path;
+        // 先去重再计数：已知文件不占「新增名额」。
         if (!knownPaths.add(_normalize(path))) continue;
         added.add(MusicTrack(
           id: const Uuid().v4(),
@@ -327,8 +333,11 @@ class MusicLibraryService {
   /// 递归深度上限。3 层足够覆盖「根 / 歌手 / 专辑 / 碟」这种结构。
   static const int _maxScanDepth = 3;
 
-  /// 单次导入的文件数上限。
+  /// 单次导入**新增**的曲目上限（去重之后计数，不是「扫到第几个文件」）。
   static const int _maxScanFiles = 2000;
+
+  /// 遍历工作量硬上限：防止误选根目录时把整机扫一遍、界面卡死。
+  static const int _maxVisitedFiles = 20000;
 
   /// 从曲库里删掉一条（只动清单，不动服务器、也不动磁盘）。
   Future<void> removeTrack(MusicTrack track) async {
@@ -347,6 +356,13 @@ class MusicLibraryService {
 
   /// 从服务器列表里删掉一条（服务端那边由调用方先发 DELETE）。
   Future<void> removeServerTrack(MusicTrack track) async {
+    // 空 serverId 必须挡住：`removeWhere(item.serverId == '')` 会把
+    // **所有** serverId 为空的条目一次删光 —— 点一次「移除」清空整个服务器曲库。
+    // 读的时候 `loadServerTracks` 已经过滤了空 id，写这边以前没对齐。
+    if (track.serverId.isEmpty) {
+      debugPrint('[Music] removeServerTrack 收到空 serverId，已忽略');
+      return;
+    }
     final tracks = loadServerTracks()
       ..removeWhere((item) => item.serverId == track.serverId);
     await saveServerTracks(tracks);

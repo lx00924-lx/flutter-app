@@ -464,16 +464,21 @@ A 的数据在 box 里，B 登录后读的还是同一批 box，所以 B 看到�
 
 ## 13. Agent 模式切换模型：剩下的尾巴（2026-12-06）
 
-**已做**（`a2f4008`，已打包装机）：
+**已做**（`a2f4008`，**只有 Windows 版装了**：构建 12-06 13:24、安装 13:26，`data/app.so` SHA256 与构建产物一致；手机 APK 仍是 12-05 21:43 的 `ea96f01`，**不含这批**）：
 - 桥接 `apply_dsh_session_model` 不再吞掉宿主返回的 HTTP 错误，会把 `error.code: message` 原样带回 App。`model` 为空时直接拒绝（宿主要求必须带 model，否则回 `400 model-required`）。超时从 6 秒改成 3 秒，只有连接失败才去试 3081。日志里会写 `[session/model]`。
 - 桥接 `query_dsh_models` 用宿主 `/v1/models` 返回的 `providers` 数组给每个模型补上 `providerName`。
 - App：手动选模型后 60 秒内不会被 `_adoptAgentStateFromSession` 用会话里的旧值覆盖（`markAgentModelPicked`）。快捷栏和 `/model` 面板的分组标题优先显示 `providerName`。
 
 **还没解决**：
 1. 会话选“自动”（`targetSessionId` 为空）时，App 只提示“下一条消息生效”，**不会发切换请求**。这是 12-06 桥接日志一直没有切换记录的原因。
-2. 中继切换失败时回 HTTP 502，Cloudflare 会把正文换成 `error code: 502`，中文原因看不到。要改成回 200 加 `success:false`。
+2. ~~中继切换失败时回 HTTP 502~~ —— **2026-12-06 已改**：`server.ts:7112` 改成 `200 + {success:false,error}`（5xx 会被 Cloudflare 换页）。App 侧本来就先判 `success`，能显示中文原因。⚠️ **只在源码里，中继未部署**。
 3. 分组“混在一起”**不是代码问题**：`cordis.patch.yml` 的 `llm-pi-ai` 里只配了一个 provider `a`，15 个模型都挂在它下面，显示名也是 `a`。想按多个 API 分组，得在那里给每个 API 单独加 provider。
 4. 还没实测：先选一个具体会话，再切到 `claude-opus-5.5`，看 App 的提示和桥接日志里的 `[session/model]`。
+
+**2026-12-06 21:10 又改了三处（未提交、未打包）**：
+- `settings_provider.dart` `reasoningEffortsFor`：模型在目录里但没声明档位 → 返回空列表（不再兜底四档）；只有目录没拉到才用四档。
+- `chat_input_bar.dart` / `agent_quick_bar.dart`：不支持调档的模型不发 `reasoningEffort`，UI 上档位 chip 变灰「不支持调档」；`/effort` 候选动态生成。
+- 另外修了 `test/` 之外的四条定时任务发现（缓存排序 try、扫描计数、空 serverId 守卫、切歌失败清音源、切会话隔离），详见 `记忆/交接.md` 21:10 那节。
 
 ## 记录格式（沿用即可）
 

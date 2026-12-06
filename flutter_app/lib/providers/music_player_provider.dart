@@ -1204,6 +1204,13 @@ class MusicPlayerProvider extends ChangeNotifier {
         unawaited(_refreshCacheFlagsLater());
       }
     } catch (e) {
+      // 切歌失败：界面已经把新歌画出来了（`_currentIndex` 在上面就改了），
+      // 播放器里却可能还挂着上一首的音源。只报错不收尾的话，按播放键放出来
+      // 的是**旧歌** —— 「界面是新歌、响的是旧歌」，正是最难查的那种错误。
+      //
+      // 这里清掉音源：`stop()` 之后 `_player.audioSource` 会变 null，下次按播放
+      // 走 `play()` 里「没有音源 → 重新加载当前曲目」那条分支，和界面对得上。
+      await _stopInternal();
       _setPlaybackError(e);
     } finally {
       _busy = false;

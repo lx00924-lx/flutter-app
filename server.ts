@@ -7109,7 +7109,12 @@ if %errorlevel% neq 0 (
         `[Agent Hub] 即时切换 ${kind}（会话 ${sid}）→ ${result.success ? "成功" : "失败"}：${result.message ?? ""}`,
       );
       if (!result.success) {
-        return res.status(502).json({ success: false, error: result.message || "本地 Agent 宿主未接受该设置" });
+        // 用 200 + success:false 而不是 502：生产走 Cloudflare 隧道，5xx 会被它
+        // 换成自己的错误页，App 只能看到 `error code: 502`，宿主给的中文原因
+        // （例如 provider 不支持某个 reasoning effort）全丢。200 的正文不会被替换。
+        // App 侧 SyncService.applyAgentSessionOption 本来就先判 success，
+        // 所以 200 + false 仍按失败处理，并把 error 文案原样显示给用户。
+        return res.json({ success: false, error: result.message || "本地 Agent 宿主未接受该设置" });
       }
       return res.json({ success: true, kind, sessionId: sid, message: result.message ?? "" });
     } catch (err: any) {
