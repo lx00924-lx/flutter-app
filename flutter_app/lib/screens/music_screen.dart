@@ -2677,7 +2677,8 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
             onPressed: () {
               final collapse = widget.onCollapse;
               if (collapse != null) {
-                collapse();
+                // 点箭头收起：没有拖拽位移，传 0（从当前位置整层往下收）。
+                collapse(0);
               } else {
                 Navigator.pop(context);
               }
