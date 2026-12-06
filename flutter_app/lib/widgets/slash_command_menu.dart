@@ -50,7 +50,10 @@ class SlashCommand {
 class SlashCommandOption {
   final String value;
   final String label;
-  const SlashCommandOption(this.value, this.label);
+  /// 分组标签（如模型的 provider / API 分组）。为空表示不分组；
+  /// 非空时换组会在列表里插一条分组标题行，和 Agent 快捷栏的模型下拉保持一致。
+  final String? group;
+  const SlashCommandOption(this.value, this.label, {this.group});
 }
 
 /// App 侧支持的斜杠命令表（**静态部分**）。
@@ -164,7 +167,24 @@ class SlashCommandMenu extends StatelessWidget {
           ),
         ));
       }
+      String? lastGroup;
+      var sawAnyGroup = false;
       for (final opt in opts) {
+        if (opt.group != null && opt.group!.isNotEmpty) sawAnyGroup = true;
+      }
+      for (final opt in opts) {
+        // 换组时插一条不可点的分组标题行（如模型按 provider / API 分组）；
+        // 选项本身没带分组信息时完全不插，行为和以前一样。
+        if (sawAnyGroup && opt.group != lastGroup) {
+          lastGroup = opt.group;
+          children.add(Padding(
+            padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
+            child: Text(
+              (lastGroup == null || lastGroup.isEmpty) ? '其他' : lastGroup,
+              style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: Color(0xFF64748B)),
+            ),
+          ));
+        }
         children.add(_row(
           context,
           left: opt.value,

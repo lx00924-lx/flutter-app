@@ -1980,9 +1980,28 @@ class SyncService {
       }
       return (ok: false, message: resp.data is Map ? (resp.data['error']?.toString() ?? '切换失败') : '切换失败');
     } on DioException catch (e) {
+      // 以前只在 data 已经是 Map 时才去取 error 字段，取不到就直接退回 Dio 的
+      // 默认模板文案（“This exception was thrown because...”），那段话对用户
+      // 毫无信息量，还会把服务器真实返回的 error 原因盖掉。
+      // 这里补一步：data 若是字符串，先尝试当 JSON 解一次，解不出来才认输。
       final data = e.response?.data;
-      final msg = (data is Map ? data['error']?.toString() : null) ?? e.message ?? '网络异常';
-      debugPrint('[SyncService] applyAgentSessionOption($kind) 失败: $msg');
+      String? parsedError;
+      if (data is Map) {
+        parsedError = data['error']?.toString();
+      } else if (data is String && data.trim().isNotEmpty) {
+        try {
+          final decoded = jsonDecode(data);
+          if (decoded is Map) parsedError = decoded['error']?.toString();
+        } catch (_) {
+          // 不是 JSON：大概率是反代/网关层直接吐的 502 页面，Express 根本没接到这次请求
+        }
+      }
+      final statusCode = e.response?.statusCode;
+      final msg = parsedError ??
+          (statusCode != null
+              ? 'HTTP $statusCode（服务器没有返回可读的错误信息，可能是中继重启或反代网关拦截，不是本地插件的业务报错）'
+              : (e.message ?? '网络异常'));
+      debugPrint('[SyncService] applyAgentSessionOption($kind) 失败: $msg (status=$statusCode, raw=$data)');
       return (ok: false, message: msg);
     } catch (e) {
       debugPrint('[SyncService] applyAgentSessionOption($kind) 异常: $e');

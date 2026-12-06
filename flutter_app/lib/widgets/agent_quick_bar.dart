@@ -69,21 +69,68 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
   /// 工作区下拉里的哨兵项：点了打开「手输路径」对话框（不可能是真实目录名）
   static const String _customWorkspaceKey = '__custom_workspace__';
 
-  /// 模型下拉项：id → 展示名（只列电脑端宿主真实目录里的模型）。
-  Map<String, String> _modelChoices(SettingsProvider sp, String current) {
-    final items = <String, String>{};
-    for (final m in sp.agentModels) {
+  /// 模型下拉项：按 provider（电脑端的 API 分组）分组展示，组间插入不可点的
+  /// 分组标题行。以前是 Map<id, label> 拍平成一条列表，不同 API 分组的模型
+  /// 全部混在一起、肉眼分不出谁是谁——数据里其实一直带着 provider 字段，
+  /// 只是建下拉项这一步把它丢了。
+  List<PopupMenuEntry<String>> _modelMenuEntries(SettingsProvider sp, String current) {
+    final models = sp.agentModels;
+    if (models.isEmpty) {
+      return const [
+        PopupMenuItem<String>(
+          value: '',
+          height: 38,
+          child: Text('暂无模型（点右侧刷新）', style: TextStyle(fontSize: 13)),
+        ),
+      ];
+    }
+    // 按 provider 分组，组的先后顺序＝模型在目录里出现的先后顺序（即电脑端的分组顺序）。
+    final order = <String>[];
+    final byProvider = <String, List<Map<String, dynamic>>>{};
+    for (final m in models) {
       final id = m['id']?.toString().trim() ?? '';
       if (id.isEmpty) continue;
-      items[id] = SettingsProvider.agentModelLabel(m);
+      final providerRaw = m['provider']?.toString().trim() ?? '';
+      final provider = providerRaw.isNotEmpty ? providerRaw : '默认';
+      if (!byProvider.containsKey(provider)) {
+        byProvider[provider] = [];
+        order.add(provider);
+      }
+      byProvider[provider]!.add(m);
+    }
+    final entries = <PopupMenuEntry<String>>[];
+    final seenIds = <String>{};
+    for (final provider in order) {
+      entries.add(PopupMenuItem<String>(
+        enabled: false,
+        height: 28,
+        child: Text(
+          provider,
+          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF64748B)),
+        ),
+      ));
+      for (final m in byProvider[provider]!) {
+        final id = m['id']?.toString().trim() ?? '';
+        if (id.isEmpty) continue;
+        seenIds.add(id);
+        entries.add(PopupMenuItem<String>(
+          value: id,
+          height: 36,
+          child: Text(SettingsProvider.agentModelLabel(m), style: const TextStyle(fontSize: 13)),
+        ));
+      }
     }
     final cur = current.trim();
     // 当前值不在目录里（还没刷新过 / 电脑端换了模型）也要显示，否则下拉空白像丢了设置
-    if (cur.isNotEmpty && !items.containsKey(cur)) {
-      items[cur] = '$cur（不在电脑端目录中）';
+    if (cur.isNotEmpty && !seenIds.contains(cur)) {
+      entries.add(const PopupMenuDivider());
+      entries.add(PopupMenuItem<String>(
+        value: cur,
+        height: 36,
+        child: Text('$cur（不在电脑端目录中）', style: const TextStyle(fontSize: 13)),
+      ));
     }
-    if (items.isEmpty) items[''] = '暂无模型（点右侧刷新）';
-    return items;
+    return entries;
   }
 
   /// 快捷栏上显示的模型名（尽量短，取不到就原样显示 id）。
@@ -392,7 +439,7 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
                       setState(() {});
                       unawaited(_applyOption('model', what: '模型'));
                     },
-                    items: _modelChoices(sp, s.agentModel),
+                    entries: _modelMenuEntries(sp, s.agentModel),
                   ),
                   const SizedBox(width: 6),
                   _chip(
@@ -489,9 +536,11 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
     required String label,
     required String tooltip,
     required bool isDark,
-    required Map<String, String> items,
+    Map<String, String>? items,
+    List<PopupMenuEntry<String>>? entries,
     required void Function(String) onSelected,
   }) {
+    assert(items != null || entries != null, '_chip 需要 items 或 entries 其中之一');
     // Listener 只旁听指针按下（不消费事件），在菜单弹出、焦点被改掉之前先记下
     // 输入法状态；菜单关闭后再按原状态恢复。
     return Listener(
@@ -504,15 +553,16 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
           onSelected(value);
         },
         onCanceled: _restoreImeState,
-        itemBuilder: (ctx) => items.entries
-            .map(
-              (e) => PopupMenuItem<String>(
-                value: e.key,
-                height: 38,
-                child: Text(e.value, style: const TextStyle(fontSize: 13)),
-              ),
-            )
-            .toList(),
+        itemBuilder: (ctx) => entries ??
+            items!.entries
+                .map(
+                  (e) => PopupMenuItem<String>(
+                    value: e.key,
+                    height: 38,
+                    child: Text(e.value, style: const TextStyle(fontSize: 13)),
+                  ),
+                )
+                .toList(),
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
           decoration: BoxDecoration(

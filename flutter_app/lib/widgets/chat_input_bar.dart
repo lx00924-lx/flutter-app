@@ -271,7 +271,12 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
     for (final m in sp.agentModels) {
       final id = m['id']?.toString().trim() ?? '';
       if (id.isEmpty) continue;
-      models.add(SlashCommandOption(id, SettingsProvider.agentModelLabel(m)));
+      final providerRaw = m['provider']?.toString().trim() ?? '';
+      models.add(SlashCommandOption(
+        id,
+        SettingsProvider.agentModelLabel(m),
+        group: providerRaw.isNotEmpty ? providerRaw : '默认',
+      ));
     }
     final workspaces = sp.agentWorkspaces
         .map((w) => SlashCommandOption(w, w))
