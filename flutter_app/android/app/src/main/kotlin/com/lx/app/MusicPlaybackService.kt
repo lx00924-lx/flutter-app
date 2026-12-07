@@ -399,6 +399,12 @@ class MusicPlaybackService : Service() {
  */
 class MusicControlReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        // ⚠️ 阶段 0 探针日志，验证完删除。
+        Log.i(
+            "LxProbe",
+            "RECV action=${intent.action} cmd=${intent.getStringExtra(MusicPlaybackService.EXTRA_COMMAND)} " +
+                "channel=${MusicNotificationBridge.channel != null} pid=${android.os.Process.myPid()}"
+        )
         when (intent.action) {
             MusicPlaybackService.ACTION_CONTROL -> {
                 val cmd = intent.getStringExtra(MusicPlaybackService.EXTRA_COMMAND) ?: return
@@ -422,7 +428,17 @@ class MusicControlReceiver : BroadcastReceiver() {
                 if (cmd == MusicNotificationBridge.CMD_TOGGLE &&
                     MusicNotificationBridge.channel == null
                 ) {
-                    launchAppForPlay(context)
+                    // ⚠️ 阶段 0 探针：先试原生前台服务出声，失败再回退拉起 App。验证完恢复原样。
+                    try {
+                        androidx.core.content.ContextCompat.startForegroundService(
+                            context,
+                            Intent(context, ProbePlaybackService::class.java)
+                        )
+                        Log.i("LxProbe", "FGS_REQUESTED")
+                    } catch (e: Exception) {
+                        Log.e("LxProbe", "FGS_REQUEST_FAILED class=${e.javaClass.name} msg=${e.message}")
+                        launchAppForPlay(context)
+                    }
                 } else {
                     MusicNotificationBridge.sendCommand(cmd)
                 }

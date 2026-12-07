@@ -193,5 +193,10 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+        <!-- ⚠️ 阶段 0 探针，验证完删除（连同 ProbePlaybackService.kt 与 media3 依赖） -->
+        <service
+            android:name=".ProbePlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
     </application>
 </manifest>
