@@ -171,9 +171,8 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
         val playing = widgetData.getBoolean(KEY_PLAYING, false)
         val lyric = widgetData.getString(KEY_LYRIC, null) ?: ""
         val shuffle = widgetData.getBoolean(KEY_SHUFFLE, false)
-        // 「循环」在这个 App 里是三态（全部循环 / 单曲循环 / 不循环），
-        // 小组件只区分「有没有循环」—— 有循环就点亮。
-        val repeatOn = (widgetData.getString(KEY_REPEAT, null) ?: "all") != "off"
+        // 「循环」三态：all / one / off，各用一张图（2026-12-07：原来 all 和 one 同图，点了像没反应）。
+        val repeatMode = widgetData.getString(KEY_REPEAT, null) ?: "all"
         val lyricsOn = widgetData.getBoolean(KEY_LYRICS_ON, false)
 
         views.setTextViewText(R.id.music_widget_title, title)
@@ -215,7 +214,19 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
             if (hasTrack) {
                 views.setImageViewResource(
                     R.id.music_widget_repeat,
-                    if (repeatOn) R.drawable.ic_music_repeat_on else R.drawable.ic_music_repeat
+                    when (repeatMode) {
+                        "one" -> R.drawable.ic_music_repeat_one_on
+                        "off" -> R.drawable.ic_music_repeat
+                        else -> R.drawable.ic_music_repeat_on
+                    }
+                )
+                views.setContentDescription(
+                    R.id.music_widget_repeat,
+                    when (repeatMode) {
+                        "one" -> "单曲循环"
+                        "off" -> "不循环"
+                        else -> "全部循环"
+                    }
                 )
                 views.setImageViewResource(
                     R.id.music_widget_shuffle,

@@ -3,7 +3,7 @@
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24"
-    android:tint="#94A3B8">
+    android:tint="#475569">
     <!--
       通知栏「词」按钮 —— **关**的状态（桌面歌词浮窗没开）。
 
@@ -16,11 +16,11 @@
     <path
         android:fillColor="#00000000"
         android:strokeColor="#94A3B8"
-        android:strokeWidth="1.6"
+        android:strokeWidth="2"
         android:pathData="M5,5.5h14v13H5z" />
     <path
         android:fillColor="#00000000"
         android:strokeColor="#94A3B8"
-        android:strokeWidth="1.6"
+        android:strokeWidth="2"
         android:pathData="M9,9h6M12,9v7M9,16h6" />
 </vector>

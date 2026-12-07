@@ -51,3 +51,6 @@ installer/output/
 
 # 服务端加密主密钥（2026-11-17 审计 #42 ⑲ 补）
 .secrets/
+
+# Kotlin 编译器缓存（构建产物）
+flutter_app/android/.kotlin/

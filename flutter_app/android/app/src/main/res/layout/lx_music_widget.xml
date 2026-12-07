@@ -139,7 +139,6 @@
             android:background="@android:color/transparent"
             android:padding="7dp"
             android:src="@drawable/ic_music_repeat"
-            android:tint="#94A3B8"
             android:contentDescription="单曲循环" />
 
         <ImageButton
@@ -150,7 +149,6 @@
             android:background="@android:color/transparent"
             android:padding="7dp"
             android:src="@drawable/ic_music_shuffle"
-            android:tint="#94A3B8"
             android:contentDescription="随机播放" />
 
         <ImageButton
@@ -159,9 +157,8 @@
             android:layout_height="34dp"
             android:layout_weight="1"
             android:background="@android:color/transparent"
-            android:padding="7dp"
+            android:padding="5dp"
             android:src="@drawable/ic_music_lyrics_off"
-            android:tint="#94A3B8"
             android:contentDescription="显示歌词" />
     </LinearLayout>
 </LinearLayout>
