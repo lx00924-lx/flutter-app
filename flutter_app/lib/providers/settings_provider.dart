@@ -571,6 +571,10 @@ class SettingsProvider extends ChangeNotifier {
   /// 供 ChatProvider 订阅的"消息 / 审批"类推送事件
   void Function(String event, Map<String, dynamic> data)? chatPushHandler;
 
+  /// 供 MusicPlayerProvider 订阅：另一台设备改了歌单 / 推送通道重连。
+  /// 与 [chatPushHandler] 分开，免得互相覆盖。
+  VoidCallback? musicPlaylistsChangedHandler;
+
   /// 分发推送通道收到的事件：设置 / 在线状态 / 强制下线在这里处理，
   /// 消息与审批转给 ChatProvider（它管着消息列表和审批卡片）。
   void _handlePushEvent(String event, Map<String, dynamic> data) {
@@ -579,6 +583,13 @@ class SettingsProvider extends ChangeNotifier {
         SyncService.instance.refreshPollingInterval();
         // 顺带让 ChatProvider 补拉"断线期间挂起的选择框"
         chatPushHandler?.call(event, data);
+        // 断线期间别的设备可能改过歌单（红心），重连时补拉一次
+        musicPlaylistsChangedHandler?.call();
+        return;
+      case 'music_playlists_changed':
+        final from = data['from']?.toString() ?? '';
+        if (from.isNotEmpty && from == _settings.clientSessionId) return;
+        musicPlaylistsChangedHandler?.call();
         return;
       case 'push_disconnected':
         SyncService.instance.refreshPollingInterval();

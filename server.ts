@@ -6056,6 +6056,15 @@ async function startServer() {
            ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
         )
         .run(userId, data, now);
+      // 通知同账号的其它设备重新拉歌单（红心跨设备同步）；from 让发起端忽略自己。
+      try {
+        pushToUser(userId, "music_playlists_changed", {
+          updatedAt: now,
+          from: String(req.headers["x-client-session-id"] ?? ""),
+        });
+      } catch (pushErr: any) {
+        console.warn("[Music] 歌单变更推送失败:", pushErr?.message ?? pushErr);
+      }
       res.json({ ok: true, updatedAt: now });
     } catch (err: any) {
       console.error("[Music] 歌单保存失败:", err?.message ?? err);
