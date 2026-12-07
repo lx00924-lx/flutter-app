@@ -181,6 +181,7 @@ class _MusicScreenState extends State<MusicScreen>
         ],
       ),
       body: Stack(
+        key: _stackKey,
         children: [
           Column(
             children: [
@@ -223,6 +224,9 @@ class _MusicScreenState extends State<MusicScreen>
             track: track,
             isDark: isDark,
             onOpenFavorites: () => _jumpToFavorites(context),
+            coverKey: _miniCoverKey,
+            flyKeys: _miniFly,
+            flyHidden: _flyHidden,
             onSheetProgressDelta: _nudgeSheet,
             coverHidden: _sheetProgress > 0.01 && _sheetProgress < 0.99,
             onSheetSettle: _settleSheet,
@@ -241,20 +245,26 @@ class _MusicScreenState extends State<MusicScreen>
               child: Transform.translate(
                 offset: Offset(0, (1 - _sheetProgress) * MediaQuery.of(context).size.height),
                 child: _ImmersivePlayerScreen(
+                  key: _sheetKey,
+                  sheetProgress: _sheetProgress,
+                  coverKey: _bigCoverKey,
+                  flyKeys: _bigFly,
+                  flyHidden: _flyHidden,
                   coverHidden: _sheetProgress > 0.01 && _sheetProgress < 0.99,
                   onOpenLyrics: () => _openLyricsScreen(context, () {
                     _sheetCtrl.stop();
                     _sheetCtrl.value = _sheetProgress;
                     _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
                   }),
-                  onCollapse: (draggedPx) {
+                  // 下拉和迷你条上滑走同一条进度（2026-12-07）：
+                  // 以前下拉先用沉浸页自己的 `_drag` 平移/缩放，松手才交给进度，
+                  // 于是「先上下动画、松手再飞封面」两段。现在手一动进度就减，
+                  // 飞行封面全程跟手。
+                  onDragDelta: _nudgeSheet,
+                  onDragSettle: _settleSheetDown,
+                  onCollapseTap: () {
                     _sheetCtrl.stop();
-                    // 内容已经被拖下去 draggedPx；把这个位移折算成整层的起始进度。
-                    // 松手瞬间整层的可见位置和刚才那一帧完全一致，所以只有
-                    // 「整层往下收」一套动画，不会先弹回原位再滑下去。
-                    final screenH = MediaQuery.of(context).size.height;
-                    final from = (1 - draggedPx / screenH).clamp(0.0, 1.0);
-                    _sheetCtrl.value = from;
+                    _sheetCtrl.value = _sheetProgress;
                     _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
                   },
                 ),
@@ -289,14 +299,16 @@ class _MusicScreenState extends State<MusicScreen>
               _sheetProgress > 0.01 &&
               _sheetProgress < 0.99)
             Positioned.fromRect(
+              // 起点、终点都**实测**（2026-12-07）；量不到（首帧）才退回手算。
               rect: Rect.lerp(
-                _miniCoverRect(context),
-                _bigCoverRect(context),
+                _measure(_miniCoverKey, _stackKey) ?? _miniCoverRect(context),
+                _measure(_bigCoverKey, _sheetKey) ?? _bigCoverRect(context),
                 _sheetProgress,
               )!,
               child: ClipRRect(
+                // 10 = 迷你条圆角，14 = `_CoverArt` 圆角。
                 borderRadius: BorderRadius.circular(
-                  10 + 2 * _sheetProgress,
+                  10 + 4 * _sheetProgress,
                 ),
                 child: player.artwork != null
                     ? Image.memory(
@@ -311,6 +323,9 @@ class _MusicScreenState extends State<MusicScreen>
                       ),
               ),
             ),
+          // 迷你条其余元素的飞行副本（2026-12-07），规则同上。
+          if (track != null && _flyMid)
+            ..._flyingElements(player, track, isDark),
         ],
       ),
       ),
@@ -330,6 +345,126 @@ class _MusicScreenState extends State<MusicScreen>
   /// 改成音乐页 Stack 里的一层浮层，由这个 0→1 的进度驱动：
   /// 拖多少它就升起多少，松手再按手势决定补满还是退回。
   double _sheetProgress = 0;
+
+  /// 飞行封面所在的 Stack（起点换算用）。
+  final GlobalKey _stackKey = GlobalKey();
+
+  /// 迷你条那张 44x44 封面。
+  final GlobalKey _miniCoverKey = GlobalKey();
+
+  /// 沉浸页整层（在 `Transform.translate` 里面）。
+  final GlobalKey _sheetKey = GlobalKey();
+
+  /// 沉浸页当前歌那一页的大封面。
+  final GlobalKey _bigCoverKey = GlobalKey();
+
+  /// 歌名 / 歌手 / 红心 / 上一首 / 播放 / 下一首：迷你条一份、沉浸页一份。
+  final _FlyKeys _miniFly = _FlyKeys();
+  final _FlyKeys _bigFly = _FlyKeys();
+
+  bool get _flyMid => _sheetProgress > 0.01 && _sheetProgress < 0.99;
+
+  /// 拖动中间且 12 个位置都量到了，才把两头真元素藏起来交给飞行层。
+  bool get _flyHidden => _flyMid && _flyRects() != null;
+
+  /// 按 [_FlyKeys.all] 顺序返回 [起点0, 终点0, 起点1, 终点1, ...]；
+  /// 任何一个量不到就返回 null（整组不飞，真元素照常显示）。
+  List<Rect>? _flyRects() {
+    final a = _miniFly.all, b = _bigFly.all;
+    final out = <Rect>[];
+    for (var i = 0; i < a.length; i++) {
+      final ra = _measure(a[i], _stackKey);
+      final rb = _measure(b[i], _sheetKey);
+      if (ra == null || rb == null) return null;
+      out
+        ..add(ra)
+        ..add(rb);
+    }
+    return out;
+  }
+
+  /// 迷你条元素的飞行副本，插值规则同飞行封面（线性跟手）。
+  List<Widget> _flyingElements(
+      MusicPlayerProvider player, MusicTrack track, bool isDark) {
+    final r = _flyRects();
+    if (r == null) return const [];
+    final t = _sheetProgress;
+    final accent = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
+    final fav = player.isCurrentFavorite;
+    final favColor = fav
+        ? const Color(0xFFE11D48)
+        : (isDark ? Colors.white54 : Colors.black45);
+    Rect at(int i) => Rect.lerp(r[i * 2], r[i * 2 + 1], t)!;
+    Widget text(int i, String s, TextStyle from, TextStyle to) =>
+        Positioned.fromRect(
+          rect: at(i),
+          child: Align(
+            alignment:
+                Alignment.lerp(Alignment.centerLeft, Alignment.center, t)!,
+            child: Text(s,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle.lerp(from, to, t)),
+          ),
+        );
+    Widget icon(int i, IconData d, double from, double to, Color? c,
+            {Color? bg}) =>
+        Positioned.fromRect(
+          rect: at(i),
+          child: Container(
+            alignment: Alignment.center,
+            decoration: bg == null
+                ? null
+                : BoxDecoration(color: bg, shape: BoxShape.circle),
+            child: Icon(d, size: from + (to - from) * t, color: c),
+          ),
+        );
+    return [
+      text(0, track.title,
+          const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+          const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+      text(
+          1,
+          track.artist.isNotEmpty ? track.artist : '未知歌手',
+          TextStyle(
+              fontSize: 11, color: isDark ? Colors.white60 : Colors.black54),
+          TextStyle(
+              fontSize: 13, color: isDark ? Colors.white70 : Colors.black54)),
+      icon(2, fav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+          22, 24, favColor),
+      icon(3, Icons.skip_previous, 26, 34, null),
+      icon(
+          4,
+          player.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+          28,
+          40,
+          accent,
+          bg: accent.withValues(alpha: 0.14 * t)),
+      icon(5, Icons.skip_next, 26, 34, null),
+    ];
+  }
+
+  /// 量 [key] 相对 [ancestorKey] 的矩形。
+  ///
+  /// 大封面相对的是**沉浸页自身**而不是 Stack：沉浸页 `Positioned.fill`
+  /// 原点就是 Stack 的 (0,0)，所以相对它量出来的正好是进度 = 1 时的终点，
+  /// 和它此刻被 `Transform.translate` 推到哪里无关（build 里拿到的是上一帧的
+  /// 布局，若用屏幕坐标再减当前位移，会差一帧，快动画时终点会抖）。
+  Rect? _measure(GlobalKey key, GlobalKey ancestorKey) {
+    final box = key.currentContext?.findRenderObject();
+    final anc = ancestorKey.currentContext?.findRenderObject();
+    if (box is! RenderBox || anc is! RenderBox) return null;
+    if (!box.attached || !anc.attached || !box.hasSize) return null;
+    return box.localToGlobal(Offset.zero, ancestor: anc) & box.size;
+  }
+
+  /// 沉浸页下拉松手：拖过 1/4 屏高（进度 < 0.75）或向下甩速 > 900 就收起，
+  /// 否则弹回 —— 阈值沿用原来 `_drag` 那套。
+  void _settleSheetDown(double velocity) {
+    final collapse = _sheetProgress < 0.75 || velocity > 900;
+    _sheetCtrl.value = _sheetProgress;
+    _sheetCtrl.animateTo(collapse ? 0 : 1, curve: Curves.easeOutCubic);
+  }
 
   /// 点迷你条（不是拖）时，把进度平滑推到 1 / 拉回 0。
   late final AnimationController _sheetCtrl = AnimationController(
@@ -400,7 +535,9 @@ class _MusicScreenState extends State<MusicScreen>
     // 封面是**正方形**（`AspectRatio(1)` 套 `Center`），边长只有一个数：
     // 宽度上限（屏宽 - 20，PageView 每页左右各 10）和高度上限
     // （封面区高 - 16，每页上下各 8）取小。
-    final side = (areaH - 16).clamp(0.0, mq.size.width - 20);
+    // ⚠️ PageView 是 `viewportFraction: 0.8`，每页宽 = 屏宽 × 0.8（2026-12-07 补上，
+    // 之前漏了，兜底终点偏大约 11%）。
+    final side = (areaH - 16).clamp(0.0, mq.size.width * 0.8 - 20);
     return Rect.fromLTWH(
       (mq.size.width - side) / 2,
       mq.padding.top + topBarH + (areaH - side) / 2,
@@ -498,7 +635,7 @@ class _MusicScreenState extends State<MusicScreen>
                     onPlayAll: () {
                       // ⚠️ 带上队列：点了这个文件夹的歌，下一首接这个文件夹的。
                       if (items.isNotEmpty) {
-                        player.playTrack(items.first, queue: items);
+                        player.playTrack(items.first, queue: items, label: '文件夹：$folder');
                       }
                     },
                   ),
@@ -565,7 +702,7 @@ class _MusicScreenState extends State<MusicScreen>
             playing: item.id == current?.id && player.isPlaying,
             cached: player.isCached(item),
             // ⚠️ 点云端歌 = 队列是云端列表（用户：「点击云端的歌就放云端的」）。
-            onTap: () => player.playTrack(item, queue: items),
+            onTap: () => player.playTrack(item, queue: items, label: '云端'),
             onDelete: () => player.removeTrack(item),
             onDownload: () async {
               final saved = await player.downloadToMusicFolder(item);
@@ -847,7 +984,7 @@ class _QueueSheet extends StatelessWidget {
                     // 先关面板再播：播放会 notifyListeners 触发整棵树重建，
                     // 面板还开着会看到它闪一下。
                     Navigator.of(context).maybePop();
-                    player.playTrack(t, queue: order);
+                    player.playTrack(t, queue: order, label: player.queueLabel);
                   },
                 );
               },
@@ -1036,7 +1173,7 @@ class _TrackTile extends StatelessWidget {
             const SizedBox(width: 4),
             Expanded(
               child: Text(
-                track.artist.isEmpty ? track.fileName : track.artist,
+                track.artist.isEmpty ? '未知歌手' : track.artist,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
@@ -1261,6 +1398,19 @@ class _FolderRow extends StatelessWidget {
 ///
 /// 播放/暂停、下一首是可点的，外面那圈才是"进详情"。整条都可点会让人
 /// 想暂停却跳进了详情页 —— 这类误触在小按钮上特别容易发生。
+/// 迷你条 ↔ 沉浸页一起飞的 6 个元素的 key（封面另有 `coverKey`）。
+class _FlyKeys {
+  final GlobalKey title = GlobalKey();
+  final GlobalKey artist = GlobalKey();
+  final GlobalKey fav = GlobalKey();
+  final GlobalKey prev = GlobalKey();
+  final GlobalKey play = GlobalKey();
+  final GlobalKey next = GlobalKey();
+
+  /// 顺序和 `_flyingElements` 里的下标一一对应，别调换。
+  List<GlobalKey> get all => [title, artist, fav, prev, play, next];
+}
+
 class _MiniPlayer extends StatelessWidget {
   const _MiniPlayer({
     required this.player,
@@ -1271,7 +1421,24 @@ class _MiniPlayer extends StatelessWidget {
     required this.onSheetSettle,
     this.onOpenFavorites,
     this.coverHidden = false,
+    this.coverKey,
+    this.flyKeys,
+    this.flyHidden = false,
   });
+
+  /// 挂在 44x44 封面上，给外层实测飞行封面的起点。
+  final GlobalKey? coverKey;
+
+  /// 歌名、歌手、四个按钮的 key，给外层量飞行起点。
+  final _FlyKeys? flyKeys;
+
+  /// 拖动中间藏起这 6 个元素（外层在画飞行副本），布局保留。
+  final bool flyHidden;
+
+  Widget _fly(GlobalKey? k, Widget child) => Opacity(
+        opacity: flyHidden ? 0 : 1,
+        child: KeyedSubtree(key: k, child: child),
+      );
 
   final MusicPlayerProvider player;
   final MusicTrack? track;
@@ -1344,6 +1511,7 @@ class _MiniPlayer extends StatelessWidget {
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(10),
                       child: SizedBox(
+                        key: coverKey,
                         width: 44,
                         height: 44,
                         child: player.artwork != null
@@ -1364,27 +1532,33 @@ class _MiniPlayer extends StatelessWidget {
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        _MarqueeText(
-                          text: track?.title ?? '还没有正在播放的音乐',
-                          style: const TextStyle(
-                              fontSize: 14, fontWeight: FontWeight.w600),
+                        _fly(
+                          flyKeys?.title,
+                          _MarqueeText(
+                            text: track?.title ?? '还没有正在播放的音乐',
+                            style: const TextStyle(
+                                fontSize: 14, fontWeight: FontWeight.w600),
+                          ),
                         ),
                         const SizedBox(height: 1),
-                        _MarqueeText(
-                          text: hasTrack
-                              ? (track!.artist.isNotEmpty
-                                  ? track!.artist
-                                  : track!.fileName)
-                              : '导入音乐后点这里',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: isDark ? Colors.white60 : Colors.black54,
+                        _fly(
+                          flyKeys?.artist,
+                          _MarqueeText(
+                            text: hasTrack
+                                ? (track!.artist.isNotEmpty
+                                    ? track!.artist
+                                    : '未知歌手')
+                                : '导入音乐后点这里',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: isDark ? Colors.white60 : Colors.black54,
+                            ),
                           ),
                         ),
                       ],
                     ),
                   ),
-                  IconButton(
+                  _fly(flyKeys?.fav, IconButton(
                     // 用户 2026-12-02：「音乐页的 mini 播放器加上一首、加红心，
                     // 点了红心之后进入我喜欢的音乐」。
                     tooltip: player.isCurrentFavorite ? '取消喜欢' : '喜欢',
@@ -1425,13 +1599,13 @@ class _MiniPlayer extends StatelessWidget {
                           ? const Color(0xFFE11D48)
                           : (isDark ? Colors.white54 : Colors.black45),
                     ),
-                  ),
-                  IconButton(
+                  )),
+                  _fly(flyKeys?.prev, IconButton(
                     tooltip: '上一首',
                     onPressed: hasTrack ? player.previous : null,
                     icon: const Icon(Icons.skip_previous_rounded, size: 26),
-                  ),
-                  IconButton(
+                  )),
+                  _fly(flyKeys?.play, IconButton(
                     tooltip: player.isPlaying ? '暂停' : '播放',
                     onPressed: hasTrack ? player.togglePlayPause : null,
                     icon: Icon(
@@ -1441,12 +1615,12 @@ class _MiniPlayer extends StatelessWidget {
                       size: 28,
                       color: accent,
                     ),
-                  ),
-                  IconButton(
+                  )),
+                  _fly(flyKeys?.next, IconButton(
                     tooltip: '下一首',
                     onPressed: hasTrack ? player.next : null,
                     icon: const Icon(Icons.skip_next_rounded, size: 26),
-                  ),
+                  )),
                 ],
               ),
             ),
@@ -1486,7 +1660,10 @@ class _FolderSongsScreen extends StatelessWidget {
           IconButton(
             tooltip: '播放这个文件夹',
             icon: const Icon(Icons.play_circle_outline),
-            onPressed: items.isEmpty ? null : () => player.playTrack(items.first, queue: items),
+            onPressed: items.isEmpty
+                ? null
+                : () => player.playTrack(items.first,
+                    queue: items, label: '文件夹：$folder'),
           ),
         ],
       ),
@@ -1519,7 +1696,8 @@ class _FolderSongsScreen extends StatelessWidget {
                     // ⚠️ 带上这个文件夹的队列：点了文件夹里的歌，
                     // 「下一首」该接这个文件夹的，不是整个曲库的。
                     // （用户 2026-12-01：「点击本地的就选择本地那个文件夹的」）
-                    onTap: () => player.playTrack(item, queue: items),
+                    onTap: () => player.playTrack(item,
+                        queue: items, label: '文件夹：$folder'),
                     onDelete: () => player.removeTrack(item),
                     onDownload: () async {
                       final saved = await player.downloadToMusicFolder(item);
@@ -2108,7 +2286,8 @@ class _PlaylistDetailScreen extends StatelessWidget {
                     playing: item.id == current?.id && player.isPlaying,
                     cached: player.isCached(item),
                     // 点歌单里的某首 → 队列是整个歌单（和「播放全部」一致）。
-                    onTap: () => player.playTrack(item, queue: items),
+                    onTap: () => player.playTrack(item,
+                        queue: items, label: '歌单：${playlist.name}'),
                     onDelete: () =>
                         player.removeTrackFromPlaylist(playlist.id, item.id),
                     onDownload: () async {
@@ -2297,21 +2476,43 @@ class _PlaylistDetailScreen extends StatelessWidget {
 /// 往下拖动时背后是黑的，「收起预览」根本看不见 —— 那不叫预览。
 class _ImmersivePlayerScreen extends StatefulWidget {
   const _ImmersivePlayerScreen({
-    this.onCollapse,
+    super.key,
+    this.onCollapseTap,
+    this.sheetProgress = 1.0,
     this.coverHidden = false,
     this.onOpenLyrics,
+    this.onDragDelta,
+    this.onDragSettle,
+    this.coverKey,
+    this.flyKeys,
+    this.flyHidden = false,
   });
+
+  /// 歌名、歌手、红心、上一首、播放、下一首的 key，给外层量飞行终点。
+  final _FlyKeys? flyKeys;
+
+  /// 拖动中间藏起这 6 个元素（外层在画飞行副本），布局保留。
+  final bool flyHidden;
+
+  /// 浮层模式：下拉增量交给外层进度（正数向上，1.0 = 一整屏高）。
+  /// 非空时不再用 `_drag` 自己平移，也不走 `Navigator.pop`。
+  final ValueChanged<double>? onDragDelta;
+
+  /// 浮层模式：松手甩速（px/s，正数向下）。
+  final ValueChanged<double>? onDragSettle;
+
+  /// 挂在当前歌那页大封面上，给外层实测飞行封面的终点。
+  final GlobalKey? coverKey;
+
+  /// 顶栏 `⌄` 收起：浮层模式由外层把进度收到 0；为空（路由版）时才 pop。
+  final VoidCallback? onCollapseTap;
+
+  /// 浮层模式：外层的展开进度（0~1）。下拉不再改 `_drag`，
+  /// UI 渐隐改按它折算出的等效下拉距离算。
+  final double sheetProgress;
 
   /// 单击（不是拖）时回调 —— 用户 2026-12-02 要的是「沉浸页单击进入第二屏歌词页」。
   final VoidCallback? onOpenLyrics;
-
-  /// 用户在里面把它往下拖过阈值时回调，参数是**已经拖下去多少像素**。
-  ///
-  /// 为什么要带像素：慢拖松手时，内容已经用 `_drag` 往下移了；如果把 `_drag`
-  /// 归零再从头收整层，用户会看到「内容先弹回去、整层再滑下去」= 两套动画
-  /// （2026-12-06 反馈）。带上来之后，外层可以从「当前实际位置」继续收，
-  /// 视觉上只有一套。
-  final ValueChanged<double>? onCollapse;
 
   /// 拖动中隐藏整块封面区 —— 那一刻音乐页在画「飞行封面」。
   final bool coverHidden;
@@ -2322,6 +2523,11 @@ class _ImmersivePlayerScreen extends StatefulWidget {
 
 class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
   PageController? _pageCtrl;
+
+  Widget _fly(GlobalKey? k, Widget child) => Opacity(
+        opacity: widget.flyHidden ? 0 : 1,
+        child: KeyedSubtree(key: k, child: child),
+      );
 
   /// 当前往下拖了多少像素（跟手，不松手就一直在变）。
   double _drag = 0;
@@ -2411,7 +2617,11 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
     //
     // 用 0.18 屏高做满隐距离：比"收起判定"的 0.25 略短，
     // 于是"UI 已经全没了"永远早于"松手会收起"，视觉上不会卡在中间态。
-    final uiOpacity = (1.0 - _drag / (screenH * 0.15)).clamp(0.0, 1.0);
+    // 浮层模式下 `_drag` 恒为 0，渐隐改用进度折算的等效下拉距离（2026-12-07）。
+    final dragPx = widget.onDragDelta != null
+        ? (1 - widget.sheetProgress) * screenH
+        : _drag;
+    final uiOpacity = (1.0 - dragPx / (screenH * 0.15)).clamp(0.0, 1.0);
 
     if (order.isEmpty || track == null) {
       return const Scaffold(
@@ -2458,6 +2668,11 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
         // PageView 自己要横向拖动，`onPan` 会跟它抢手势导致左右滑卡住。
         // 纵向和横向在手势竞技场里按首次移动方向分配，能共存。
         onVerticalDragUpdate: (d) {
+          final delta = widget.onDragDelta;
+          if (delta != null) {
+            delta(-d.delta.dy / screenH);
+            return;
+          }
           // 只允许往下拖（往上拖没有内容可露，直接忽略）。
           //
           // ⚠️ 要 clamp 上限：不封顶的话用户一路往下拖能把内容拖出屏幕很远，
@@ -2468,19 +2683,16 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
           });
         },
         onVerticalDragEnd: (d) {
+          final settle = widget.onDragSettle;
+          if (widget.onDragDelta != null) {
+            settle?.call(d.velocity.pixelsPerSecond.dy);
+            return;
+          }
           final thresh = screenH * 0.25;
           final flung = d.velocity.pixelsPerSecond.dy > 900;
           if (_drag > thresh || flung) {
-            // 浮层模式下没有路由可 pop，只能往上报告「我要收起」；
-            // 二级页那种还走路由的场景才用 Navigator。
-            final collapse = widget.onCollapse;
-            if (collapse != null) {
-              final dragged = _drag;
-              setState(() => _drag = 0);
-              collapse(dragged);
-            } else {
-              Navigator.pop(context);
-            }
+            // 浮层模式在上面 onDragDelta 分支就返回了，走到这里的只有路由版。
+            Navigator.pop(context);
           } else {
             setState(() => _drag = 0);
           }
@@ -2562,6 +2774,10 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                             itemBuilder: (_, i) {
                               final t = order[i];
                               final cover = _CoverArt(
+                                // 只有当前歌那页挂 key（GlobalKey 不能重复）。
+                                coverKey: t.id == track.id
+                                    ? widget.coverKey
+                                    : null,
                                 // 每页自己读自己的封面（读不到就退回
                                 // 当前播放的封面）—— 见 [_CoverArt] 的注释。
                                 path: t.isServer ? '' : t.path,
@@ -2672,13 +2888,12 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
             icon: const Icon(Icons.keyboard_arrow_down, size: 28),
             // ⚠️ 2026-12-02：这里原来写的是 `Navigator.pop(context)` ——
             // 浮层模式下它根本没有中间路由可 pop，按下去会把**整个音乐页**弹掉。
-            // 和下滑收起走同一条路：有 onCollapse 就交给它，没有（二级页那种
+            // 和下滑收起走同一条路：有 onCollapseTap 就交给它，没有（二级页那种
             // 还走路由的场景）才真的 pop。
             onPressed: () {
-              final collapse = widget.onCollapse;
+              final collapse = widget.onCollapseTap;
               if (collapse != null) {
-                // 点箭头收起：没有拖拽位移，传 0（从当前位置整层往下收）。
-                collapse(0);
+                collapse();
               } else {
                 Navigator.pop(context);
               }
@@ -2718,7 +2933,7 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 1),
       child: Column(
         children: [
-          Text(
+          _fly(widget.flyKeys?.title, Text(
             track.title,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
@@ -2727,10 +2942,10 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
               fontSize: 20,
               fontWeight: FontWeight.w700,
             ),
-          ),
+          )),
           const SizedBox(height: 4),
-          Text(
-            track.artist.isNotEmpty ? track.artist : track.folderName,
+          _fly(widget.flyKeys?.artist, Text(
+            track.artist.isNotEmpty ? track.artist : '未知歌手',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             textAlign: TextAlign.center,
@@ -2738,7 +2953,7 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
               fontSize: 13,
               color: isDark ? Colors.white70 : Colors.black54,
             ),
-          ),
+          )),
         ],
       ),
     );
@@ -2829,14 +3044,14 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
             ),
             onPressed: player.toggleShuffle,
           ),
-          IconButton(
+          _fly(widget.flyKeys?.prev, IconButton(
             tooltip: '上一首',
             iconSize: 34,
             icon: const Icon(Icons.skip_previous),
             onPressed: player.previous,
-          ),
+          )),
           // 主播放键：大一号、圆形底
-          Container(
+          _fly(widget.flyKeys?.play, Container(
             decoration: BoxDecoration(
               color: accent.withOpacity(0.14),
               shape: BoxShape.circle,
@@ -2852,13 +3067,13 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
               ),
               onPressed: player.togglePlayPause,
             ),
-          ),
-          IconButton(
+          )),
+          _fly(widget.flyKeys?.next, IconButton(
             tooltip: '下一首',
             iconSize: 34,
             icon: const Icon(Icons.skip_next),
             onPressed: player.next,
-          ),
+          )),
           IconButton(
             tooltip: '循环',
             icon: Icon(
@@ -2902,13 +3117,13 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
         children: [
           IconButton(
             tooltip: player.isCurrentFavorite ? '取消喜欢' : '喜欢',
-            icon: Icon(
+            icon: _fly(widget.flyKeys?.fav, Icon(
               player.isCurrentFavorite
                   ? Icons.favorite_rounded
                   : Icons.favorite_border_rounded,
               color: favColor,
               size: 24,
-            ),
+            )),
             onPressed: player.currentTrack == null
                 ? null
                 : () async {
@@ -2974,7 +3189,11 @@ class _CoverArt extends StatefulWidget {
     required this.path,
     required this.fallback,
     required this.accent,
+    this.coverKey,
   });
+
+  /// 挂在方形封面（`AspectRatio`）上，给音乐页实测飞行终点。
+  final GlobalKey? coverKey;
 
   /// 本地文件路径。云端歌传空串（没有本地文件可解析）。
   final String path;
@@ -3035,6 +3254,7 @@ class _CoverArtState extends State<_CoverArt> {
     // 真的按 1:1 算，并在高度不够时缩小宽度。
     return Center(
       child: AspectRatio(
+        key: widget.coverKey,
         aspectRatio: 1,
         child: ClipRRect(
           borderRadius: BorderRadius.circular(14),
@@ -3422,7 +3642,7 @@ class _LyricsScreen extends StatelessWidget {
                           track == null
                               ? ''
                               : (track.artist.isEmpty
-                                  ? track.fileName
+                                  ? '未知歌手'
                                   : track.artist),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,

@@ -9,6 +9,7 @@ import 'package:uuid/uuid.dart';
 
 import '../models/music_playlist.dart';
 import '../models/music_track.dart';
+import 'artwork_reader.dart';
 
 /// 曲库：管理曲目清单与文件选择，**不参与播放**。
 ///
@@ -38,6 +39,31 @@ class MusicLibraryService {
 
   Box? get _box => Hive.isBoxOpen(_boxName) ? Hive.box(_boxName) : null;
 
+  /// 当前账号（2026-12-07 账号隔离）。云端曲目 / 歌单 / dirty 按它分键，
+  /// 本地文件 `tracks` 是设备级的，不分。
+  String _account = '';
+  String _k(String base) => '$base@$_account';
+  static const _legacyMigratedKey = 'legacyAccountMigrated';
+
+  /// 切账号。旧的无后缀数据只迁给第一个登录的账号一次；dirty 不迁 ——
+  /// 否则上一个账号没推完的歌单会被推进新账号的云端。
+  Future<void> setAccount(String userId) async {
+    await init();
+    _account = userId.trim();
+    final box = _box;
+    if (box == null || _account.isEmpty) return;
+    if (box.get(_legacyMigratedKey) == true) return;
+    for (final base in [_serverTracksKey, _playlistsKey]) {
+      final old = box.get(base);
+      if (old != null && box.get(_k(base)) == null) {
+        await box.put(_k(base), old);
+      }
+      await box.delete(base);
+    }
+    await box.delete(_playlistDirtyKey);
+    await box.put(_legacyMigratedKey, true);
+  }
+
   Future<void> init() async {
     if (!Hive.isBoxOpen(_boxName)) {
       await Hive.openBox(_boxName);
@@ -60,7 +86,7 @@ class MusicLibraryService {
   /// 为什么缓存这一份：离线时要能看见曲库、要能播已缓存的那些歌。
   /// 票据会过期，播放前由 provider 负责刷新（[MusicTrack.ticketUsable]）。
   List<MusicTrack> loadServerTracks() {
-    final value = _box?.get(_serverTracksKey);
+    final value = _box?.get(_k(_serverTracksKey));
     if (value is! List) return [];
     return value
         .whereType<Map>()
@@ -83,7 +109,7 @@ class MusicLibraryService {
   Future<void> saveServerTracks(List<MusicTrack> tracks) async {
     await init();
     await _box?.put(
-      _serverTracksKey,
+      _k(_serverTracksKey),
       tracks.map((track) => track.toMap()).toList(),
     );
   }
@@ -124,7 +150,7 @@ class MusicLibraryService {
 
   /// 读全部歌单（按创建时间倒序 —— 新建的排最前，和网易云一致）。
   List<MusicPlaylist> loadPlaylists() {
-    final value = _box?.get(_playlistsKey);
+    final value = _box?.get(_k(_playlistsKey));
     if (value is! List) return [];
     final out = <MusicPlaylist>[];
     for (final item in value) {
@@ -140,7 +166,7 @@ class MusicLibraryService {
   Future<void> savePlaylists(List<MusicPlaylist> playlists) async {
     await init();
     await _box?.put(
-      _playlistsKey,
+      _k(_playlistsKey),
       playlists.map((p) => p.toMap()).toList(),
     );
   }
@@ -151,11 +177,11 @@ class MusicLibraryService {
   ///
   /// 必须**落盘**：只在内存里的话，App 被杀掉再开，启动时会以为本地是干净的、
   /// 直接拿云端旧数据把刚改的歌单盖掉。
-  bool get playlistDirty => (_box?.get(_playlistDirtyKey) as bool?) ?? false;
+  bool get playlistDirty => (_box?.get(_k(_playlistDirtyKey)) as bool?) ?? false;
 
   Future<void> setPlaylistDirty(bool dirty) async {
     await init();
-    await _box?.put(_playlistDirtyKey, dirty);
+    await _box?.put(_k(_playlistDirtyKey), dirty);
   }
 
   Future<List<MusicTrack>> pickAudioFiles() async {
@@ -184,6 +210,7 @@ class MusicLibraryService {
         id: const Uuid().v4(),
         path: path,
         title: title,
+        artist: ArtworkReader.instance.readArtist(path),
         addedAt: DateTime.now(),
       ));
     }
@@ -357,6 +384,7 @@ class MusicLibraryService {
           id: const Uuid().v4(),
           path: path,
           title: _titleFromPath(path),
+          artist: ArtworkReader.instance.readArtist(path),
           addedAt: DateTime.now(),
         ));
       }
@@ -377,6 +405,28 @@ class MusicLibraryService {
 
   /// 遍历工作量硬上限：防止误选根目录时把整机扫一遍、界面卡死。
   static const int _maxVisitedFiles = 20000;
+
+  /// 老曲库补歌手：给 `artist` 为空的本地歌补读一次标签。有改动才落盘。
+  /// 返回补上的条数。读不到的保持空串，由显示层显示「未知歌手」。
+  Future<int> backfillMissingArtists() async {
+    await init();
+    final tracks = loadLocalTracks();
+    var changed = 0;
+    final updated = <MusicTrack>[];
+    for (final t in tracks) {
+      if (t.artist.isEmpty && t.path.isNotEmpty) {
+        final a = ArtworkReader.instance.readArtist(t.path);
+        if (a.isNotEmpty) {
+          updated.add(t.copyWith(artist: a));
+          changed++;
+          continue;
+        }
+      }
+      updated.add(t);
+    }
+    if (changed > 0) await saveLocalTracks(updated);
+    return changed;
+  }
 
   /// 从曲库里删掉一条（只动清单，不动服务器、也不动磁盘）。
   Future<void> removeTrack(MusicTrack track) async {

@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -142,6 +141,176 @@ class ArtworkReader {
     // 缓存上限：几十首歌的封面加起来也就几 MB，超过就整批清掉重来。
     if (_cache.length > 60) _cache.clear();
     return bytes;
+  }
+
+  /// 读 [path] 的歌手：MP3 走 ID3v2 `TPE1`，FLAC 走 `VORBIS_COMMENT` 的 `ARTIST`。
+  /// 没有 / 读失败都返回空串（**不抛**），由显示层兜底成「未知歌手」。
+  ///
+  /// 多位歌手：字段里自带的 `/`、`;` 原样保留；ID3v2.4 / FLAC 的多值用 `/` 拼接。
+  /// 同步 IO，调用方应放在导入流程里（非 build）。
+  String readArtist(String path) {
+    if (path.trim().isEmpty) return '';
+    final file = File(path);
+    if (!file.existsSync()) return '';
+    try {
+      final raf = file.openSync();
+      final Uint8List head;
+      try {
+        head = raf.readSync(4);
+      } finally {
+        raf.closeSync();
+      }
+      if (head.length < 4) return '';
+      if (head[0] == 0x49 && head[1] == 0x44 && head[2] == 0x33) {
+        return _readId3Artist(file);
+      }
+      if (head[0] == 0x66 && head[1] == 0x4C &&
+          head[2] == 0x61 && head[3] == 0x43) {
+        return _readFlacArtist(file);
+      }
+    } catch (e) {
+      debugPrint('[Artwork] 读歌手失败 $path: $e');
+    }
+    return '';
+  }
+
+  String _readId3Artist(File file) {
+    final raf = file.openSync();
+    try {
+      final header = raf.readSync(10);
+      if (header.length < 10) return '';
+      final version = header[3];
+      final tagSize = ((header[6] & 0x7F) << 21) |
+          ((header[7] & 0x7F) << 14) |
+          ((header[8] & 0x7F) << 7) |
+          (header[9] & 0x7F);
+      if (tagSize <= 0 || tagSize > 20 * 1024 * 1024) return '';
+      final body = raf.readSync(tagSize);
+      var offset = 0;
+      while (offset + 10 <= body.length) {
+        final fid = String.fromCharCodes(body.sublist(offset, offset + 4));
+        if (!_isFrameId(fid)) break;
+        final frameSize = version >= 4
+            ? ((body[offset + 4] & 0x7F) << 21) |
+                ((body[offset + 5] & 0x7F) << 14) |
+                ((body[offset + 6] & 0x7F) << 7) |
+                (body[offset + 7] & 0x7F)
+            : (body[offset + 4] << 24) |
+                (body[offset + 5] << 16) |
+                (body[offset + 6] << 8) |
+                body[offset + 7];
+        if (frameSize <= 0 || offset + 10 + frameSize > body.length) break;
+        if (fid == 'TPE1') {
+          return _decodeId3Text(Uint8List.sublistView(
+              body, offset + 10, offset + 10 + frameSize));
+        }
+        offset += 10 + frameSize;
+      }
+      return '';
+    } finally {
+      raf.closeSync();
+    }
+  }
+
+  /// ID3 文本帧：encoding(1) + 文本。0=Latin-1，1=UTF-16(BOM)，2=UTF-16BE，3=UTF-8。
+  /// v2.4 多值用 `\0` 分隔，这里拼成 `/`。
+  String _decodeId3Text(Uint8List p) {
+    if (p.isEmpty) return '';
+    final enc = p[0];
+    final d = Uint8List.sublistView(p, 1);
+    final String s;
+    switch (enc) {
+      case 0:
+        s = latin1.decode(d, allowInvalid: true);
+        break;
+      case 1:
+      case 2:
+        s = _decodeUtf16(d, bigEndian: enc == 2);
+        break;
+      default:
+        s = utf8.decode(d, allowMalformed: true);
+    }
+    return s
+        .split('\u0000')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .join('/');
+  }
+
+  /// 遇到 BOM 就切字节序（多值时每段可能各带一个 BOM）。
+  String _decodeUtf16(Uint8List d, {required bool bigEndian}) {
+    var be = bigEndian;
+    final units = <int>[];
+    for (var i = 0; i + 1 < d.length; i += 2) {
+      final a = d[i], b = d[i + 1];
+      if (a == 0xFE && b == 0xFF) {
+        be = true;
+        continue;
+      }
+      if (a == 0xFF && b == 0xFE) {
+        be = false;
+        continue;
+      }
+      units.add(be ? (a << 8) | b : (b << 8) | a);
+    }
+    return String.fromCharCodes(units);
+  }
+
+  /// FLAC：找 type 4（`VORBIS_COMMENT`），结构见 [_parseVorbisArtist]。
+  String _readFlacArtist(File file) {
+    final raf = file.openSync();
+    try {
+      raf.setPositionSync(4);
+      for (var guard = 0; guard < 64; guard++) {
+        final h = raf.readSync(4);
+        if (h.length < 4) return '';
+        final isLast = (h[0] & 0x80) != 0;
+        final type = h[0] & 0x7F;
+        final size = (h[1] << 16) | (h[2] << 8) | h[3];
+        if (type == 4) return _parseVorbisArtist(raf.readSync(size));
+        if (isLast) return '';
+        raf.setPositionSync(raf.positionSync() + size);
+      }
+      return '';
+    } finally {
+      raf.closeSync();
+    }
+  }
+
+  /// Vorbis comment（**小端**）：
+  /// ```
+  /// vendorLen(4) vendor count(4) { len(4) "KEY=value"(UTF-8) } * count
+  /// ```
+  String _parseVorbisArtist(Uint8List b) {
+    var o = 0;
+    final vendorLen = _le32(b, o);
+    if (vendorLen < 0) return '';
+    o += 4 + vendorLen;
+    final count = _le32(b, o);
+    if (count < 0) return '';
+    o += 4;
+    final out = <String>[];
+    for (var k = 0; k < count && k < 1024; k++) {
+      final len = _le32(b, o);
+      if (len < 0 || o + 4 + len > b.length) break;
+      o += 4;
+      final s = utf8.decode(Uint8List.sublistView(b, o, o + len),
+          allowMalformed: true);
+      o += len;
+      final eq = s.indexOf('=');
+      if (eq <= 0) continue;
+      if (s.substring(0, eq).toUpperCase() == 'ARTIST') {
+        final v = s.substring(eq + 1).trim();
+        if (v.isNotEmpty) out.add(v);
+      }
+    }
+    return out.join('/');
+  }
+
+  /// 小端 32 位。越界返回 -1。
+  int _le32(Uint8List b, int o) {
+    if (o < 0 || o + 4 > b.length) return -1;
+    return b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
   }
 
   /// 按**文件头魔数**分派到对应的解析器。

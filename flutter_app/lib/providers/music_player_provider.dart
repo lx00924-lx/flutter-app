@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data';
 
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
@@ -38,6 +37,7 @@ class MusicPlayerProvider extends ChangeNotifier {
   MusicPlayerProvider({required SettingsProvider settings})
       : _settings = settings {
     _settings.addListener(_onSettingsChanged);
+    _settings.musicPlaylistsChangedHandler = _onRemotePlaylistsChanged;
     _player.playerStateStream.listen(_onPlayerState);
     _player.positionStream.listen(_onPosition);
     _player.durationStream.listen(_onDuration);
@@ -141,11 +141,42 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 「上次播到哪首」的持久化键。存 **track.id** 而不是下标 ——
   /// 下标会随「删掉一首歌 / 导入新文件夹」整体错位，那会让点播放键
   /// 放出一首完全不相干的歌。
-  static const String _kLastTrackId = 'music_last_track_id';
+  static const String _kLastTrackIdBase = 'music_last_track_id';
+
+  /// 当前账号（2026-12-07）。续播 / 队列的键都带 `@账号` 后缀。
+  String _account = '';
+  int _accountGen = 0;
+  String get _kLastTrackId => '$_kLastTrackIdBase@$_account';
+  String get _kLastPositionMs => '$_kLastPositionMsBase@$_account';
+  String get _kLastWasPlaying => '$_kLastWasPlayingBase@$_account';
+  String get _kQueueIds => 'music_queue_ids@$_account';
+  String get _kQueueLabel => 'music_queue_label@$_account';
+
+  /// 旧的无后缀续播键迁给第一个登录的账号一次。
+  Future<void> _migrateResumeKeys() async {
+    if (_account.isEmpty) return;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      if (sp.containsKey(_kLastTrackIdBase) &&
+          !sp.containsKey(_kLastTrackId)) {
+        final id = sp.getString(_kLastTrackIdBase);
+        if (id != null) await sp.setString(_kLastTrackId, id);
+        final ms = sp.getInt(_kLastPositionMsBase);
+        if (ms != null) await sp.setInt(_kLastPositionMs, ms);
+        final wp = sp.getBool(_kLastWasPlayingBase);
+        if (wp != null) await sp.setBool(_kLastWasPlaying, wp);
+      }
+      await sp.remove(_kLastTrackIdBase);
+      await sp.remove(_kLastPositionMsBase);
+      await sp.remove(_kLastWasPlayingBase);
+    } catch (e) {
+      debugPrint('[Music] 迁移续播键失败: $e');
+    }
+  }
 
   /// 上次播到第几秒（毫秒）。独立成键而不是塞进曲目本身 ——
   /// 曲目是「这首歌是什么」，进度是「这次听到哪」，两者生命周期不同。
-  static const String _kLastPositionMs = 'music_last_position_ms';
+  static const String _kLastPositionMsBase = 'music_last_position_ms';
 
   /// 上次是不是正在播。
   ///
@@ -153,7 +184,7 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 也不能把『从没播过』演成『上次放到第 1 首』」。所以这里只恢复**显示**，
   /// 恢复之后一律是停着的 —— 这一个键目前不参与"自动开播"的判断，
   /// 留着是为了以后想让「滑掉通知栏 = 停播」时不恢复声音时有依据。
-  static const String _kLastWasPlaying = 'music_last_was_playing';
+  static const String _kLastWasPlayingBase = 'music_last_was_playing';
 
   /// 位置落盘的节流：position 每秒回一次，不能每次都写盘。
   ///
@@ -177,6 +208,8 @@ class MusicPlayerProvider extends ChangeNotifier {
         await sp.remove(_kLastTrackId);
         await sp.remove(_kLastPositionMs);
         await sp.remove(_kLastWasPlaying);
+        await sp.remove(_kQueueIds);
+        await sp.remove(_kQueueLabel);
         return;
       }
       final changed = sp.getString(_kLastTrackId) != t.id;
@@ -232,6 +265,7 @@ class MusicPlayerProvider extends ChangeNotifier {
     if (idx < 0) return;
 
     _currentIndex = idx;
+    await _restoreQueue(_tracks[idx]);
     // 时长用曲目自带的（本地导入时读过的），这样进度条能显示总长。
     // ⚠️ 2026-12-02：上一版把进度写死成 0，用户报「滑掉通知栏 / 停止后
     // 没有进度保存，上次只把时长修出来了」—— 所以现在把上次的秒数也恢复。
@@ -260,7 +294,6 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// - 时长已知（> 0）→ 正常夹到 `[0, duration]`（拖过尾巴要贴住末尾）；
   /// - 时长未知 → **原样返回**，绝不夹成 0，也不夹成 1 毫秒。
   ///   后者会把「还没读到时长」演成「这首歌就 1 毫秒」。
-  @visibleForTesting
   static Duration displayPosition(Duration position, Duration duration) {
     if (duration <= Duration.zero) return position;
     if (position < Duration.zero) return Duration.zero;
@@ -353,6 +386,11 @@ class MusicPlayerProvider extends ChangeNotifier {
     _initialized = true;
     try {
       await _library.init();
+      // 先定账号再读：云端曲目 / 歌单 / 续播都按账号分键。
+      _account = _settings.settings.loginAccount.trim();
+      await _library.setAccount(_account);
+      await _migrateResumeKeys();
+      await _restoreModes();
       _tracks = _library.loadTracks();
       await _library.clearMissingFiles();
       _tracks = _library.loadTracks();
@@ -373,6 +411,20 @@ class MusicPlayerProvider extends ChangeNotifier {
 
     // 歌单跨端对齐：放到启动流程里但**不阻塞**（网络慢时界面先进）。
     unawaited(_syncPlaylistsFromServer());
+
+    // 老曲库补歌手（2026-12-07）：以前导入时没读标签，artist 全空。
+    // 每首只补一次（补上后不再为空）；读不到的保持空串，显示层兜底「未知歌手」。
+    unawaited(() async {
+      try {
+        final n = await _library.backfillMissingArtists();
+        if (n > 0) {
+          _tracks = _library.loadTracks();
+          notifyListeners();
+        }
+      } catch (e) {
+        debugPrint('[Music] 补歌手失败: $e');
+      }
+    }());
 
     // 音频焦点：不加这一步，来电/别的 App 响的时候我们不会让路，
     // 表现成"打电话时音乐还在放、挂断后两边都哑"。
@@ -727,6 +779,7 @@ class MusicPlayerProvider extends ChangeNotifier {
   void setQueue(List<MusicTrack> queue, {String label = ''}) {
     _queue = List<MusicTrack>.unmodifiable(queue);
     _queueLabel = label;
+    unawaited(_persistQueue());
     notifyListeners();
   }
 
@@ -735,7 +788,70 @@ class MusicPlayerProvider extends ChangeNotifier {
     if (_queue.isEmpty) return;
     _queue = const [];
     _queueLabel = '';
+    unawaited(_persistQueue());
     notifyListeners();
+  }
+
+  /// 队列落盘（2026-12-07）：以前只在内存里，强杀后 `_queue` 为空，
+  /// 下一首会退回「本地 + 云端」整个曲库 —— 这就是串队列的来源。
+  Future<void> _persistQueue() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      if (_queue.isEmpty) {
+        await sp.remove(_kQueueIds);
+        await sp.remove(_kQueueLabel);
+        return;
+      }
+      await sp.setString(
+          _kQueueIds, jsonEncode(_queue.map((t) => t.id).toList()));
+      await sp.setString(_kQueueLabel, _queueLabel);
+    } catch (e) {
+      debugPrint('[Music] 记住队列失败: $e');
+    }
+  }
+
+  /// 冷启动恢复队列。存的队列里没有当前这首（老版本没存过 / 歌全删了）时，
+  /// 按当前歌所在范围兜底：云端歌 → 云端列表；本地歌 → 它所在的文件夹。
+  Future<void> _restoreQueue(MusicTrack current) async {
+    var q = <MusicTrack>[];
+    var label = '';
+    try {
+      final sp = await SharedPreferences.getInstance();
+      final raw = sp.getString(_kQueueIds);
+      label = sp.getString(_kQueueLabel) ?? '';
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          final byId = {for (final t in _tracks) t.id: t};
+          for (final id in decoded) {
+            final t = byId[id.toString()];
+            if (t != null) q.add(t);
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('[Music] 读取队列失败: $e');
+    }
+    // 存过队列就原样恢复（用户 2026-12-07：要保留队列，而不是按文件位置重排）。
+    // 只有从没存过 / 存的歌全被删了，才按当前歌所在范围兜底。
+    if (q.isEmpty) {
+      if (current.isServer) {
+        q = serverTracks;
+        label = '云端';
+      } else {
+        q = localTracks;
+        label = '';
+        for (final e in localTracksByFolder.entries) {
+          if (e.value.any((t) => t.id == current.id)) {
+            q = e.value;
+            label = '文件夹：${e.key}';
+            break;
+          }
+        }
+      }
+    }
+    _queue = List<MusicTrack>.unmodifiable(q);
+    _queueLabel = label;
   }
 
   /// 在 [order] 里从 [fromPos] 往前走 [step] 步，找**在 [live] 里真实存在**的那首。
@@ -770,8 +886,9 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 从这里点一首歌开始播，同时（可选）设一条播放顺序。
   ///
   /// [queue] 传了就先设队列 —— 「点了这个文件夹的歌，下一首接这个文件夹的」。
-  Future<void> playTrack(MusicTrack track, {List<MusicTrack>? queue}) async {
-    if (queue != null) setQueue(queue);
+  Future<void> playTrack(MusicTrack track,
+      {List<MusicTrack>? queue, String label = ''}) async {
+    if (queue != null) setQueue(queue, label: label);
     final index = _tracks.indexWhere((item) => item.id == track.id);
     if (index < 0) {
       // 队列里有、曲库里没有（歌被删了）—— 别静默。
@@ -782,10 +899,8 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   Future<void> togglePlayPause() async {
-    if (currentTrack == null) {
-      if (_tracks.isNotEmpty) await _playIndex(0);
-      return;
-    }
+    // 没有当前歌（首次使用 / 刚切账号）：保持空状态，不再随手播曲库第一首。
+    if (currentTrack == null) return;
     if (_playing) {
       await pause();
     } else if (_processing == ProcessingState.completed) {
@@ -948,12 +1063,43 @@ class MusicPlayerProvider extends ChangeNotifier {
       MusicRepeatMode.one => MusicRepeatMode.off,
       MusicRepeatMode.off => MusicRepeatMode.all,
     };
+    unawaited(_persistModes());
     notifyListeners();
+    _syncWidget();
   }
 
   void toggleShuffle() {
     _shuffle = !_shuffle;
+    unawaited(_persistModes());
     notifyListeners();
+    _syncWidget();
+  }
+
+  /// 随机 / 循环落盘（2026-12-07：强杀后丢失）。设备级偏好，不分账号。
+  static const String _kShuffle = 'music_shuffle';
+  static const String _kRepeatMode = 'music_repeat_mode';
+
+  Future<void> _persistModes() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setBool(_kShuffle, _shuffle);
+      await sp.setString(_kRepeatMode, _repeatMode.name);
+    } catch (e) {
+      debugPrint('[Music] 记住随机/循环失败: $e');
+    }
+  }
+
+  Future<void> _restoreModes() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      _shuffle = sp.getBool(_kShuffle) ?? _shuffle;
+      final name = sp.getString(_kRepeatMode);
+      for (final m in MusicRepeatMode.values) {
+        if (m.name == name) _repeatMode = m;
+      }
+    } catch (e) {
+      debugPrint('[Music] 读取随机/循环失败: $e');
+    }
   }
 
   /// 停止播放并收起通知（通知被划掉时走这里）。
@@ -1751,6 +1897,8 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   Future<void> _applySettings() async {
+    final acc = _settings.settings.loginAccount.trim();
+    if (_initialized && acc != _account) await _switchAccount(acc);
     await MusicNotificationService.instance
         .setLockScreenVisible(_settings.settings.musicShowOnLockScreen);
     await _enforceCacheCap();
@@ -1767,6 +1915,52 @@ class MusicPlayerProvider extends ChangeNotifier {
       ));
     } else {
       await DesktopLyricsService.instance.hide();
+    }
+  }
+
+  /// 换账号（含退出登录 = 空账号）。
+  ///
+  /// ⚠️ 先把 `_currentIndex` 清成 -1 再停播、最后才改 `_account`：
+  /// 停播会回调 `_saveProgress`，顺序反了就会把旧账号的进度写进新账号的键。
+  Future<void> _switchAccount(String acc) async {
+    final gen = ++_accountGen;
+    _playlistPushTimer?.cancel();
+    _currentIndex = -1;
+    try {
+      await _player.stop();
+    } catch (_) {}
+    _account = acc;
+    _queue = const [];
+    _queueLabel = '';
+    _position = Duration.zero;
+    _duration = Duration.zero;
+    _lyrics = Lyrics.empty;
+    _lyricsTrackId = null;
+    _artworkCache = null;
+    _artworkFor = null;
+    try {
+      await _library.setAccount(acc);
+      await _migrateResumeKeys();
+      if (gen != _accountGen) return; // 切换途中又换了账号，以最后一次为准
+      _tracks = _library.loadTracks();
+      _playlists = _library.loadPlaylists();
+      await ensureFavoritesPlaylist();
+      await _restoreLastTrack();
+    } catch (e) {
+      debugPrint('[Music] 切换账号失败: $e');
+    }
+    if (gen != _accountGen) return;
+    notifyListeners();
+    _syncNotification(force: true);
+    _syncWidget();
+    debugPrint('[Music] 已切换到账号 ${acc.isEmpty ? "(未登录)" : acc}');
+    if (acc.isNotEmpty) {
+      // 先刷新这个账号的云端曲目，再对齐歌单（歌单里的云端歌要能解析到曲目）。
+      unawaited(() async {
+        await refreshServerLibrary(silent: true);
+        if (gen != _accountGen) return;
+        await _syncPlaylistsFromServer();
+      }());
     }
   }
 
@@ -1831,6 +2025,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     _playlistPushTimer?.cancel();
     _playlistPushTimer = null;
     _settings.removeListener(_onSettingsChanged);
+    if (_settings.musicPlaylistsChangedHandler == _onRemotePlaylistsChanged) {
+      _settings.musicPlaylistsChangedHandler = null;
+    }
     MusicNotificationService.instance.onCommand = null;
     // 浮窗是原生 View，**不属于这个 widget 树**，provider 销毁不会连带收掉它。
     // 不收的话：热重载 / 退出登录换账号之后，桌面上会永久挂着一行停住不动的歌词，
@@ -1908,11 +2105,27 @@ class MusicPlayerProvider extends ChangeNotifier {
   ///
   /// 规则只有一条：**本地有未推送改动就以本地为准推上去，否则用云端覆盖本地**。
   /// 这样「上次推失败」不会被云端旧数据盖掉，正常情况又能拿到另一台设备的改动。
+  /// 另一台设备改了歌单（推送）或推送通道重连。
+  void _onRemotePlaylistsChanged() {
+    if (!_initialized) return;
+    unawaited(_syncPlaylistsFromServer());
+  }
+
+  bool _syncingPlaylists = false;
+  bool _playlistsSyncAgain = false;
+
   Future<void> _syncPlaylistsFromServer() async {
+    // 防重入：同步中又来推送，记一笔，结束后补跑一次。
+    if (_syncingPlaylists) {
+      _playlistsSyncAgain = true;
+      return;
+    }
     final s = _settings.settings;
     final userId = s.loginAccount.trim();
     final sid = s.clientSessionId.trim();
     if (userId.isEmpty || sid.isEmpty) return;
+    final gen = _accountGen;
+    _syncingPlaylists = true;
     try {
       if (_library.playlistDirty) {
         await _pushPlaylists();
@@ -1928,6 +2141,8 @@ class MusicPlayerProvider extends ChangeNotifier {
         await _pushPlaylists();
         return;
       }
+      // 拉取途中切了账号：这份不是当前账号的，丢掉。
+      if (gen != _accountGen) return;
       final decoded = jsonDecode(raw);
       if (decoded is! List) return;
       final parsed = <MusicPlaylist>[];
@@ -1945,6 +2160,12 @@ class MusicPlayerProvider extends ChangeNotifier {
       debugPrint('[Music] 歌单已从云端对齐（${_playlists.length} 个）');
     } catch (e) {
       debugPrint('[Music] 歌单拉取失败: $e');
+    } finally {
+      _syncingPlaylists = false;
+      if (_playlistsSyncAgain) {
+        _playlistsSyncAgain = false;
+        unawaited(_syncPlaylistsFromServer());
+      }
     }
   }
 
