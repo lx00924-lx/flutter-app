@@ -9632,6 +9632,71 @@ if %errorlevel% neq 0 (
     return true;
   };
 
+  // --------------------------------------------------------------------------
+  // 二期 ①：运维审计（2026-12-09）
+  //
+  // 硬前提：**没有审计就不开放任何写操作**。规则：
+  //   · 追加写 JSONL（一行一条），绝不覆盖；
+  //   · 单文件超 1 MB 轮转为 .1/.2/.3，最多保留 3 份旧文件（总量约 4 MB 封顶）；
+  //   · 所有写入串成一条 Promise 链，避免并发 append 交错、轮转时撞写；
+  //   · 写失败**向调用方抛错**（不吞）—— 危险操作据此 fail-closed：
+  //     「准备执行」那条审计写不进去，就不执行。
+  // 刻意不进 lxai.db：审计要能在库坏掉时照样留痕，也不想给 kv 表加一行无限增长的整份 JSON。
+  // ⚠️ detail 里只放脱敏后的值（token 走 maskToken），不要塞原始凭证。
+  // --------------------------------------------------------------------------
+  const ADMIN_AUDIT_FILE = path.join(DATA_DIR, "admin_audit.jsonl");
+  const ADMIN_AUDIT_MAX_BYTES = 1024 * 1024;
+  const ADMIN_AUDIT_KEEP = 3;
+  let adminAuditChain: Promise<void> = Promise.resolve();
+  const adminAudit = (
+    req: any,
+    action: string,
+    target: string,
+    result: "attempt" | "ok" | "fail" | "denied",
+    detail?: any,
+  ): Promise<void> => {
+    const entry: any = {
+      at: new Date().toISOString(),
+      actor: adminIsLocal(req) ? "local" : "remote+totp",
+      ip: adminClientIp(req),
+      action,
+      target,
+      result,
+    };
+    if (detail !== undefined) entry.detail = detail;
+    const line = JSON.stringify(entry) + "\n";
+    const p = adminAuditChain.then(async () => {
+      await fs.mkdir(DATA_DIR, { recursive: true }).catch(() => {});
+      let size = 0;
+      try { size = (await fs.stat(ADMIN_AUDIT_FILE)).size; } catch { size = 0; }
+      if (size > 0 && size + Buffer.byteLength(line) > ADMIN_AUDIT_MAX_BYTES) {
+        // 从最旧往新挪：.2→.3、.1→.2，再把当前文件改名为 .1（Windows 上 rename 会覆盖目标）
+        for (let i = ADMIN_AUDIT_KEEP - 1; i >= 1; i--) {
+          await fs.rename(`${ADMIN_AUDIT_FILE}.${i}`, `${ADMIN_AUDIT_FILE}.${i + 1}`).catch(() => {});
+        }
+        await fs.rename(ADMIN_AUDIT_FILE, `${ADMIN_AUDIT_FILE}.1`);
+      }
+      await fs.appendFile(ADMIN_AUDIT_FILE, line, "utf-8");
+    });
+    // 链本身吞掉错误继续往下走（一次失败不能卡死后续审计），但返回给调用方的 p 保留错误
+    adminAuditChain = p.catch((err) => {
+      console.error("[Admin Audit] 写入失败:", err?.message ?? err);
+    });
+    return p;
+  };
+
+  /** 读最近 N 条审计（只读当前文件；1 MB 上限，整读可接受）。 */
+  const readAdminAudit = async (limit: number): Promise<any[]> => {
+    let raw = "";
+    try { raw = await fs.readFile(ADMIN_AUDIT_FILE, "utf-8"); } catch { return []; }
+    const out: any[] = [];
+    const lines = raw.split(/\r?\n/).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0 && out.length < limit; i--) {
+      try { out.push(JSON.parse(lines[i])); } catch { /* 半行/坏行跳过 */ }
+    }
+    return out; // 新的在前
+  };
+
   /** 面板单页。纯静态 + 前端 fetch，样式手写（不依赖 Tailwind 构建产物）。 */
   const ADMIN_PANEL_HTML = [
     "<!doctype html><html lang=\"zh-CN\"><head>",
@@ -9668,6 +9733,10 @@ if %errorlevel% neq 0 (
     ".bar h2{font-size:13px;margin:0;color:var(--dim);font-weight:500;flex:1}",
     ".tag{background:#1b2942;border:1px solid var(--line);border-radius:999px;padding:2px 9px;",
     "font-size:11px;color:var(--dim)}",
+    // 二期：用户 / 槽位 / 桥接表格与危险按钮
+    "table{width:100%;border-collapse:collapse;font-size:12px;background:var(--card);border:1px solid var(--line);border-radius:10px}",
+    "th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left}th{color:var(--dim);font-weight:500}",
+    ".danger{background:var(--err);color:#fff;padding:4px 10px;font-size:12px}",
     "</style></head><body>",
     "<div id=\"login\" class=\"login\"><div class=\"card\">",
     "<h1>LxAI 运维面板</h1><div class=\"sub\">输入管理口令进入</div>",
@@ -9682,7 +9751,12 @@ if %errorlevel% neq 0 (
     "<div class=\"bar\"><h2>最近日志</h2><span class=\"tag\" id=\"logTag\"></span>",
     "<button id=\"refresh\" style=\"padding:5px 12px;font-size:12px\">刷新</button>",
     "<button id=\"logout\" style=\"padding:5px 12px;font-size:12px;background:#243149;color:#8fa3c0\">退出</button></div>",
-    "<pre id=\"logs\">加载中…</pre></div>",
+    "<pre id=\"logs\">加载中…</pre>",
+    // 二期：用户、槽位、桥接、审计
+    "<div class=\"bar\"><h2>用户</h2></div><div id=\"users\">加载中…</div>",
+    "<div class=\"bar\"><h2>登录槽位</h2></div><div id=\"slots\">加载中…</div>",
+    "<div class=\"bar\"><h2>桥接连接</h2></div><div id=\"bridges\">加载中…</div>",
+    "<div class=\"bar\"><h2>运维审计（最近 50 条）</h2></div><pre id=\"audit\">加载中…</pre></div>",
     "<script>",
     "var $=function(id){return document.getElementById(id)};",
     "function fmtDur(s){var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);",
@@ -9717,7 +9791,25 @@ if %errorlevel% neq 0 (
     "  }).then(function(d){$('logs').textContent=d.text||'(空)';$('logTag').textContent=d.returned+' 行 / 文件 '+d.fileSizeMb+' MB'",
     "  }).catch(function(e){$('logs').textContent='日志读取失败：'+e.message})",
     "}",
-    "function enter(){hide('login');show('panel');loadStatus();loadLogs()}",
+    // 二期：所有插入 innerHTML 的值都过 esc，用户名等来自库里的字符串不可信
+    "function esc(s){return String(s==null?'':s).replace(/[&<>\"']/g,function(c){return '&#'+c.charCodeAt(0)+';'})}",
+    "function ft(t){return t?new Date(t).toLocaleString():'-'}",
+    "function tbl(head,rows){return rows.length?'<table><tr>'+head.map(function(x){return '<th>'+x+'</th>'}).join('')+'</tr>'+rows.join('')+'</table>':'<div class=\"sub\">（无）</div>'}",
+    "function renderUsers(d){",
+    "  $('users').innerHTML=tbl(['账号','注册时间','消息','会话','最后活跃'],d.users.map(function(u){return '<tr><td>'+esc(u.username)+(u.inUsersTable?'':' <span class=\"warn\">(账号表无此人)</span>')+'</td><td>'+esc(ft(u.createdAt))+'</td><td>'+u.messages+'</td><td>'+u.sessions+'</td><td>'+esc(ft(u.lastActiveAt))+'</td></tr>'}));",
+    "  $('slots').innerHTML=tbl(['账号','设备','会话','登录于','最后活跃','状态',''],d.slots.map(function(s){return '<tr><td>'+esc(s.username)+'</td><td>'+(s.deviceType==='mobile'?'手机':'电脑')+'</td><td>'+esc(s.session)+'</td><td>'+esc(ft(s.loginTime))+'</td><td>'+esc(ft(s.lastActive))+'</td><td>'+(s.stale?'<span class=\"warn\">过期</span>':'<span class=\"ok\">活跃</span>')+(s.pushConnected?' · 推送在线':'')+'</td><td><button class=\"danger\" data-act=\"slot\" data-u=\"'+esc(s.username)+'\" data-d=\"'+s.deviceType+'\" data-v=\"'+s.version+'\">踢下线</button></td></tr>'}));",
+    "  $('bridges').innerHTML=tbl(['Token','归属','模式','客户端','连接于','最后心跳',''],d.bridges.map(function(b){return '<tr><td>'+esc(b.token)+'</td><td>'+esc(b.owner||'-')+'</td><td>'+esc(b.mode)+'</td><td>'+esc(b.clientName)+'</td><td>'+esc(ft(b.connectedAt))+'</td><td>'+esc(ft(b.lastPing))+'</td><td>'+(b.canDisconnect?'<button class=\"danger\" data-act=\"bridge\" data-t=\"'+esc(b.token)+'\" data-c=\"'+b.connectedAt+'\">断开</button>':'<span class=\"sub\">不可断</span>')+'</td></tr>'}));",
+    "}",
+    "function loadUsers(){fetch('/api/admin/users',{credentials:'same-origin'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(renderUsers).catch(function(e){$('users').textContent='读取失败：'+e.message})}",
+    "function loadAudit(){fetch('/api/admin/audit?limit=50',{credentials:'same-origin'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(d){$('audit').textContent=d.entries.length?d.entries.map(function(x){return x.at+'  '+x.actor+'@'+x.ip+'  '+x.action+'  '+x.target+'  '+x.result+(x.detail?'  '+JSON.stringify(x.detail):'')}).join('\\n'):'(暂无)'}).catch(function(e){$('audit').textContent='读取失败：'+e.message})}",
+    "function post(u,b){fetch(u,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(function(r){return r.json()}).then(function(j){alert(j.message||j.error||'完成');loadUsers();loadAudit()}).catch(function(e){alert('网络错误：'+e.message)})}",
+    // 前端 prompt 只是 UX；真正的二次确认在服务端比对 confirm（见 /api/admin/slots/release）
+    "function act(e){var b=e.target.closest('button[data-act]');if(!b)return;var t,c;",
+    "  if(b.dataset.act==='slot'){t=b.dataset.u+'/'+b.dataset.d;c=prompt('将释放登录槽位 '+t+'，该设备会被强制下线。\\n请输入 '+t+' 确认：');if(c===null)return;post('/api/admin/slots/release',{username:b.dataset.u,deviceType:b.dataset.d,version:Number(b.dataset.v),confirm:c})}",
+    "  else if(b.dataset.act==='bridge'){t=b.dataset.t;c=prompt('将断开桥接 '+t+'（进行中的任务会失败，桥接可能自动重连）。\\n请输入 '+t+' 确认：');if(c===null)return;post('/api/admin/bridges/disconnect',{token:t,connectedAt:Number(b.dataset.c),confirm:c})}}",
+    "$('slots').onclick=act;$('bridges').onclick=act;",
+    // 二期：进入面板时一并加载用户 / 审计（原来只加载状态与日志）
+    "function enter(){hide('login');show('panel');loadStatus();loadLogs();loadUsers();loadAudit()}",
     "$('loginBtn').onclick=function(){",
     "  var p=$('pwd').value;if(!p){$('loginErr').textContent='请输入口令';return}",
     "  $('loginBtn').disabled=true;$('loginErr').textContent='';",
@@ -9730,7 +9822,7 @@ if %errorlevel% neq 0 (
     "  .catch(function(e){$('loginBtn').disabled=false;$('loginErr').textContent='网络错误：'+e.message})",
     "};",
     "$('pwd').onkeydown=function(e){if(e.key==='Enter')$('loginBtn').click()};",
-    "$('refresh').onclick=function(){loadStatus();loadLogs()};",
+    "$('refresh').onclick=function(){loadStatus();loadLogs();loadUsers();loadAudit()};",
     "$('logout').onclick=function(){",
     "  fetch('/api/admin/logout',{method:'POST',credentials:'same-origin'}).then(function(){hide('panel');show('login')})",
     "};",
@@ -9984,6 +10076,231 @@ if %errorlevel% neq 0 (
     } catch (err: any) {
       res.status(500).json({ error: "日志读取失败：" + String(err?.message ?? err) });
     }
+  });
+
+  // --------------------------------------------------------------------------
+  // 二期 ②：只读查询（用户 / 槽位 / 桥接 / 审计）
+  //
+  // 全部只读 kv 表与内存 Map，不写任何东西。
+  // ⚠️ clientSessionId 本身就是登录凭证（verifyUserIdentity 只比它），所以面板上只给脱敏值；
+  //    危险操作用槽位的 version 做 CAS，而不是让前端回传完整 id。
+  // --------------------------------------------------------------------------
+  app.get("/api/admin/users", async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    try {
+      const usersArr = await readStore<any[]>(USERS_FILE, []).catch(() => [] as any[]);
+      const slotsAll = await readStore<Record<string, any>>(ACTIVE_SESSIONS_FILE, {}).catch(() => ({}) as Record<string, any>);
+      const msgs: any = await loadMessages().catch(() => ({}) as any);
+      const sessAll: any = await loadSessions().catch(() => ({}) as any);
+
+      const names: string[] = [];
+      const seen = new Set<string>();
+      const inUsers = new Set<string>();
+      for (const u of Array.isArray(usersArr) ? usersArr : []) {
+        const n = String(u?.username || "");
+        if (n && !seen.has(n)) { seen.add(n); names.push(n); inUsers.add(n); }
+      }
+      // 槽位里有、账号表里没有的（脏数据 / 注销残留）也列出来，标红，方便排查
+      for (const n of Object.keys(slotsAll || {})) if (!seen.has(n)) { seen.add(n); names.push(n); }
+
+      const users = names.map((name) => {
+        const u = (usersArr || []).find((x: any) => x?.username === name) || {};
+        const list: any[] = Array.isArray(msgs?.[name]) ? msgs[name] : [];
+        let lastMsgAt = 0;
+        for (const m of list) {
+          const t = Date.parse(String(m?.createdAt || m?.timestamp || ""));
+          if (Number.isFinite(t) && t > lastMsgAt) lastMsgAt = t;
+        }
+        const slots = slotsAll?.[name] || {};
+        let lastSlotAt = 0;
+        for (const d of ["mobile", "desktop"]) {
+          const t = Number(slots?.[d]?.lastActive || slots?.[d]?.loginTime || 0);
+          if (t > lastSlotAt) lastSlotAt = t;
+        }
+        return {
+          username: name,
+          inUsersTable: inUsers.has(name),
+          createdAt: u.createdAt || (u.id && /^\d{13}$/.test(String(u.id)) ? new Date(Number(u.id)).toISOString() : null),
+          messages: list.length,
+          sessions: Array.isArray(sessAll?.[name]) ? sessAll[name].length : 0,
+          lastMessageAt: lastMsgAt || null,
+          // 最后活跃 = 最后一条消息 与 槽位 lastActive 取较新者
+          lastActiveAt: Math.max(lastMsgAt, lastSlotAt) || null,
+        };
+      });
+
+      const slots: any[] = [];
+      for (const [name, s] of Object.entries(slotsAll || {})) {
+        for (const d of ["mobile", "desktop"] as const) {
+          const slot = (s as any)?.[d];
+          if (!slot) continue;
+          const sid = String(slot.clientSessionId || "");
+          slots.push({
+            username: name,
+            deviceType: d,
+            session: maskToken(sid),
+            loginTime: Number(slot.loginTime || 0) || null,
+            lastActive: Number(slot.lastActive || 0) || null,
+            version: Number(slot.version ?? 0),
+            stale: isSlotStale(slot),
+            pushConnected: !!(sid && appSockets.get(sid)?.ws.readyState === WSWebSocket.OPEN),
+          });
+        }
+      }
+
+      const bridges: any[] = [];
+      for (const [tk, ag] of connectedAgents.entries()) {
+        bridges.push({
+          token: maskToken(tk),
+          owner: ag.ownerUserId || "",
+          mode: ag.mode,
+          clientName: ag.clientName || "",
+          connectedAt: ag.connectedAt || 0,
+          lastPing: ag.lastPing || 0,
+          // 只有 ws 模式服务端才真正持有连接、能断；长轮询没有可断的东西
+          canDisconnect: ag.mode === "ws" && !!ag.ws,
+        });
+      }
+
+      res.json({ now: Date.now(), users, slots, bridges });
+    } catch (err: any) {
+      console.error("[Admin] 用户读取失败:", err?.message ?? err);
+      res.status(500).json({ error: "用户读取失败：" + String(err?.message ?? err) });
+    }
+  });
+
+  app.get("/api/admin/audit", async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 500);
+    res.json({ entries: await readAdminAudit(limit) });
+  });
+
+  // --------------------------------------------------------------------------
+  // 二期 ③：危险操作（只有两个：释放槽位、断开桥接）
+  //
+  // 共同规矩：
+  //   · 走 requireAdmin（会话来自一期登录，远程登录已强制 TOTP）+ 同源校验；
+  //   · **二次确认在服务端校验**：body.confirm 必须逐字等于目标标识，前端弹窗只是 UX；
+  //   · 先写「attempt」审计，写不进去就 503 不执行（fail-closed），执行后再写 ok/fail；
+  //   · 用 CAS（槽位 version / 桥接 connectedAt）防「看到的是旧状态却踢了新设备」。
+  // ⚠️ 明确不做：删用户（走 /api/account/delete）、改密码/邮箱/资料。
+  // --------------------------------------------------------------------------
+  const adminSameOrigin = (req: any): boolean => {
+    const origin = String(req.headers?.origin || "");
+    if (!origin) return true; // 与登录接口同口径：curl 等不带 Origin 的放行（仍需会话 cookie）
+    try { return new URL(origin).host === String(req.headers?.host || ""); } catch { return false; }
+  };
+
+  app.post("/api/admin/slots/release", async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    if (!adminSameOrigin(req)) return res.status(403).json({ error: "来源不允许" });
+    const username = String(req.body?.username || "").trim();
+    const dt = String(req.body?.deviceType || "");
+    const deviceType = dt === "mobile" || dt === "desktop" ? dt : "";
+    const version = Number(req.body?.version);
+    const confirm = String(req.body?.confirm ?? "");
+    const target = `${username}/${deviceType}`;
+    if (!username || !deviceType || !Number.isFinite(version)) {
+      await adminAudit(req, "slot.release", target, "denied", { reason: "参数不完整" }).catch(() => {});
+      return res.status(400).json({ error: "参数不完整：需要 username / deviceType / version" });
+    }
+    if (confirm !== target) {
+      await adminAudit(req, "slot.release", target, "denied", { reason: "二次确认不匹配" }).catch(() => {});
+      return res.status(400).json({ error: `二次确认不匹配：请输入 ${target}`, code: "CONFIRM_MISMATCH" });
+    }
+    try {
+      await adminAudit(req, "slot.release", target, "attempt", { version });
+    } catch {
+      return res.status(503).json({ error: "审计记录写入失败，操作未执行", code: "AUDIT_UNAVAILABLE" });
+    }
+
+    let outcome: { ok: boolean; reason?: string; current?: number } = { ok: false, reason: "未执行" };
+    let kickedId = "";
+    try {
+      // 与注销流程 2d 同一把锁、同一种写法；锁内重读，避免覆盖期间发生的登录
+      await withFileLock(ACTIVE_SESSIONS_FILE, async () => {
+        const all = await readStore<Record<string, any>>(ACTIVE_SESSIONS_FILE, {});
+        const slot = all?.[username]?.[deviceType];
+        if (!slot) { outcome = { ok: false, reason: "槽位不存在（可能已下线）" }; return; }
+        const cur = Number(slot.version ?? 0);
+        if (cur !== version) { outcome = { ok: false, reason: "槽位已变化（期间有新登录），请刷新后重试", current: cur }; return; }
+        kickedId = String(slot.clientSessionId || "");
+        delete all[username][deviceType];
+        if (Object.keys(all[username]).length === 0) delete all[username];
+        await writeStore(ACTIVE_SESSIONS_FILE, all);
+        outcome = { ok: true };
+      });
+    } catch (err: any) {
+      outcome = { ok: false, reason: "写槽位失败：" + String(err?.message ?? err) };
+    }
+
+    if (outcome.ok && kickedId) {
+      // 通知被释放的那一台：载荷形状与顶号一致，canTakeover:false → 客户端走「回登录页」，
+      // 不会静默重登把槽位写回来。只发给 session_<id>，不广播到该用户其他设备。
+      try {
+        io.to(`session_${kickedId}`).emit("force_logout", {
+          reason: "该设备已被管理员下线，请重新登录。",
+          deviceType,
+          kickedSessionId: kickedId,
+          canTakeover: false,
+        });
+      } catch {}
+      const c = appSockets.get(kickedId);
+      if (c) { try { c.ws.close(4002, "admin-release"); } catch {} }
+    }
+    await adminAudit(req, "slot.release", target, outcome.ok ? "ok" : "fail", {
+      session: kickedId ? maskToken(kickedId) : undefined,
+      reason: outcome.reason,
+    }).catch(() => {});
+    if (!outcome.ok) return res.status(409).json({ error: outcome.reason, current: outcome.current });
+    console.log(`\x1b[33m[Admin] 已释放登录槽位 ${target}（session=${maskToken(kickedId)}）\x1b[0m`);
+    res.json({ success: true, message: `已释放 ${target}` });
+  });
+
+  app.post("/api/admin/bridges/disconnect", async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    if (!adminSameOrigin(req)) return res.status(403).json({ error: "来源不允许" });
+    const tokenMasked = String(req.body?.token || "").trim();
+    const connectedAt = Number(req.body?.connectedAt);
+    const confirm = String(req.body?.confirm ?? "");
+    if (!tokenMasked || !Number.isFinite(connectedAt)) {
+      await adminAudit(req, "bridge.disconnect", tokenMasked, "denied", { reason: "参数不完整" }).catch(() => {});
+      return res.status(400).json({ error: "参数不完整：需要 token / connectedAt" });
+    }
+    if (confirm !== tokenMasked) {
+      await adminAudit(req, "bridge.disconnect", tokenMasked, "denied", { reason: "二次确认不匹配" }).catch(() => {});
+      return res.status(400).json({ error: `二次确认不匹配：请输入 ${tokenMasked}`, code: "CONFIRM_MISMATCH" });
+    }
+    // 按「脱敏值 + connectedAt」定位：前端拿不到完整 token；connectedAt 兼当 CAS（重连过就对不上）
+    const hits = Array.from(connectedAgents.entries()).filter(
+      ([tk, ag]) => maskToken(tk) === tokenMasked && Number(ag.connectedAt || 0) === connectedAt,
+    );
+    if (hits.length !== 1) {
+      await adminAudit(req, "bridge.disconnect", tokenMasked, "fail", { reason: hits.length ? "匹配到多条" : "连接已不存在或已重连" }).catch(() => {});
+      return res.status(409).json({ error: hits.length ? "匹配到多条连接，拒绝执行" : "连接已不存在或已重连，请刷新后重试" });
+    }
+    const [, agent] = hits[0];
+    if (agent.mode !== "ws" || !agent.ws) {
+      await adminAudit(req, "bridge.disconnect", tokenMasked, "fail", { reason: "长轮询模式，服务端不持有连接" }).catch(() => {});
+      return res.status(409).json({ error: "该桥接是长轮询模式，服务端不持有可断开的连接" });
+    }
+    try {
+      await adminAudit(req, "bridge.disconnect", tokenMasked, "attempt", { owner: agent.ownerUserId || "", connectedAt });
+    } catch {
+      return res.status(503).json({ error: "审计记录写入失败，操作未执行", code: "AUDIT_UNAVAILABLE" });
+    }
+    // 只 close，清理交给 agentWss 现有的 close 回调（删 connectedAgents、广播下线、让挂起任务 fail-fast），
+    // 不在这里重复一套，避免和核心逻辑分叉。
+    // ⚠️ 不发 token_revoked：那会让桥接脚本退出；这里只是断一次，桥接会按自身逻辑重连。
+    try {
+      agent.ws.close(4010, "admin-disconnect");
+    } catch (err: any) {
+      await adminAudit(req, "bridge.disconnect", tokenMasked, "fail", { reason: String(err?.message ?? err) }).catch(() => {});
+      return res.status(500).json({ error: "断开失败：" + String(err?.message ?? err) });
+    }
+    await adminAudit(req, "bridge.disconnect", tokenMasked, "ok", { owner: agent.ownerUserId || "" }).catch(() => {});
+    console.log(`\x1b[33m[Admin] 已断开桥接 ${tokenMasked}\x1b[0m`);
+    res.json({ success: true, message: `已断开 ${tokenMasked}（桥接可能会自动重连）` });
   });
 
   // Vite integration
