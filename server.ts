@@ -9475,7 +9475,10 @@ if %errorlevel% neq 0 (
   //      避免一上来就有一堆能点坏东西的按钮。
   // ==========================================================================
   const ADMIN_COOKIE = "lxai_admin";
-  const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 小时
+  // 2026-12-09 由 12 小时缩为 30 分钟（无操作即失效，requireAdmin 每次有效访问会顺延）：
+  // 面板是运维用的不需要长驻，且该会话等于「口令 + TOTP 都验过」的凭证，活得越久越危险。
+  // cookie 本身也不再带 Max-Age（session cookie，关浏览器即失效），见登录路由。
+  const ADMIN_SESSION_TTL_MS = 30 * 60 * 1000; // 30 分钟（滑动过期）
   const adminSessions = new Map<string, { expiresAt: number }>();
   const adminLoginFails = new Map<string, { count: number; lockedUntil: number }>();
 
@@ -9629,6 +9632,8 @@ if %errorlevel% neq 0 (
       res.status(401).json({ error: "登录已过期，请重新登录" });
       return false;
     }
+    // 滑动过期：有效访问就顺延 TTL，「30 分钟」指的是无操作时长而不是登录后的绝对时长
+    sess.expiresAt = Date.now() + ADMIN_SESSION_TTL_MS;
     return true;
   };
 
@@ -9725,6 +9730,13 @@ if %errorlevel% neq 0 (
     "font-size:14px;font-weight:600;cursor:pointer}button:disabled{opacity:.5;cursor:default}",
     "input{background:#0a0f1a;border:1px solid var(--line);border-radius:8px;color:var(--fg);",
     "padding:10px 12px;font-size:14px;width:100%}",
+    // 2026-12-09 移动端修正：Android Chrome 对 autocomplete=current-password 的框套 :-webkit-autofill
+    // 浅色背景，普通 background 盖不住，只能用 inset box-shadow 铺满；文字色也得用
+    // -webkit-text-fill-color 覆盖，否则填入的字是黑的。不用 autocomplete=off（现代 Chrome 会忽略）。
+    // 桌面端未触发 autofill 时这些规则不生效，表现不变。
+    "input:-webkit-autofill,input:-webkit-autofill:hover,input:-webkit-autofill:focus{",
+    "-webkit-box-shadow:0 0 0 1000px #0a0f1a inset;box-shadow:0 0 0 1000px #0a0f1a inset;",
+    "-webkit-text-fill-color:var(--fg);caret-color:var(--fg);transition:background-color 9999s ease-out 0s}",
     ".login{max-width:340px;margin:14vh auto}.login .card{padding:22px}",
     ".login h1{text-align:center;margin-bottom:6px}",
     ".login .sub{text-align:center;margin-bottom:18px}",
@@ -9746,11 +9758,13 @@ if %errorlevel% neq 0 (
     "<button id=\"loginBtn\" style=\"width:100%\">进入</button>",
     "<div id=\"loginErr\" class=\"err-msg\"></div></div></div>",
     "<div id=\"panel\" class=\"wrap hidden\">",
-    "<h1>LxAI 运维面板</h1><div class=\"sub\" id=\"meta\">加载中…</div>",
+    // 2026-12-09：「退出登录」挪到右上角（原来藏在日志栏「刷新」旁边，不显眼）
+    "<div style=\"display:flex;align-items:center;gap:10px\"><h1 style=\"flex:1\">LxAI 运维面板</h1>",
+    "<button id=\"logout\" style=\"padding:5px 12px;font-size:12px;background:#243149;color:#8fa3c0\">退出登录</button></div>",
+    "<div class=\"sub\" id=\"meta\">加载中…</div>",
     "<div class=\"grid\" id=\"cards\"></div>",
     "<div class=\"bar\"><h2>最近日志</h2><span class=\"tag\" id=\"logTag\"></span>",
-    "<button id=\"refresh\" style=\"padding:5px 12px;font-size:12px\">刷新</button>",
-    "<button id=\"logout\" style=\"padding:5px 12px;font-size:12px;background:#243149;color:#8fa3c0\">退出</button></div>",
+    "<button id=\"refresh\" style=\"padding:5px 12px;font-size:12px\">刷新</button></div>",
     "<pre id=\"logs\">加载中…</pre>",
     // 二期：用户、槽位、桥接、审计
     "<div class=\"bar\"><h2>用户</h2></div><div id=\"users\">加载中…</div>",
@@ -9824,9 +9838,13 @@ if %errorlevel% neq 0 (
     "$('pwd').onkeydown=function(e){if(e.key==='Enter')$('loginBtn').click()};",
     "$('refresh').onclick=function(){loadStatus();loadLogs();loadUsers();loadAudit()};",
     "$('logout').onclick=function(){",
-    "  fetch('/api/admin/logout',{method:'POST',credentials:'same-origin'}).then(function(){hide('panel');show('login')})",
+    // 失败也回登录页并清空输入框：服务端会话照样会在 30 分钟后自然过期
+    "  var back=function(){$('pwd').value='';$('totp').value='';hide('panel');show('login')};",
+    "  fetch('/api/admin/logout',{method:'POST',credentials:'same-origin'}).then(back,back)",
     "};",
-    "fetch('/api/admin/status',{credentials:'same-origin'}).then(function(r){if(r.ok)enter()}).catch(function(){});",
+    // 2026-12-09 去掉了「页面加载时探测 /api/admin/status，有 cookie 就静默进面板」的自动登录：
+    // 用户要求不保存登录态，每次打开都先显示登录表单，提交口令（+TOTP）后才进。
+    // 别再加回来。",
     "</script></body></html>",
   ].join("\n");
 
@@ -9913,9 +9931,11 @@ if %errorlevel% neq 0 (
     adminSessions.set(token, { expiresAt: Date.now() + ADMIN_SESSION_TTL_MS });
     // Secure：生产走 https（Cloudflare）；开发是 http，带 Secure 浏览器会直接丢弃 cookie。
     const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+    // 2026-12-09：刻意不写 Max-Age / Expires → session cookie，关浏览器即失效（不保存登录态）。
+    // 服务端过期仍由 adminSessions 的 expiresAt 控制。
     res.setHeader(
       "Set-Cookie",
-      `${ADMIN_COOKIE}=${token}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${Math.floor(ADMIN_SESSION_TTL_MS / 1000)}${secure}`
+      `${ADMIN_COOKIE}=${token}; HttpOnly; Path=/; SameSite=Strict${secure}`
     );
     console.log(`\x1b[32m[Admin] 运维面板登录成功 ip=${ip}\x1b[0m`);
     res.json({ success: true });
