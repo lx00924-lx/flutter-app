@@ -8,9 +8,11 @@ import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import org.json.JSONArray
 import java.io.File
 
 /**
@@ -32,6 +34,9 @@ enum class PlaybackOwner { NONE, DART, NATIVE }
  *   path 只留给 Uri.fromFile 与 lastPath，不当身份用。
  *   强停后原生只剩这些，标题必须有，否则通知一片空白；封面不存。
  * - lastPositionMs：原生停下 / 交棒时写，交棒给 Dart 时读。
+ * - queue_*（③-A，2026-12-08）：服务持有的队列。只存 track id + 下标 + 随机/循环 + 版本号；
+ *   路径不存（队列本体只活在 ExoPlayer 里，进程被杀后只能退回 lastPath 单曲，见 ③-A 待办）。
+ *   queue_version 每次 [saveQueue] 自增，Dart 拿它判断「队列换过了，要重拉」，不能靠比较 ids。
  *
  * 用 commit() 而非 apply()：交棒与进程被杀可能前后脚，异步写会丢。
  */
@@ -44,6 +49,11 @@ object NativePlaybackStore {
     private const val K_POS = "last_position_ms"
     private const val K_ENGINE = "engine_mode"
     private const val K_TRACK_ID = "last_track_id"
+    private const val K_Q_IDS = "queue_track_ids"
+    private const val K_Q_INDEX = "queue_index"
+    private const val K_Q_SHUFFLE = "queue_shuffle"
+    private const val K_Q_REPEAT = "queue_repeat"
+    private const val K_Q_VERSION = "queue_version"
 
     const val ENGINE_DART = "dart"
     const val ENGINE_NATIVE = "native"
@@ -93,6 +103,39 @@ object NativePlaybackStore {
         if (async) e.apply() else e.commit()
     }
 
+    /** 队列整体换了才调：version +1。只换下标 / 模式走 [saveQueueIndex] / [saveQueueModes]，不自增。 */
+    fun saveQueue(ctx: Context, ids: List<String>, index: Int, shuffle: Boolean, repeat: String) {
+        val s = sp(ctx)
+        s.edit()
+            .putString(K_Q_IDS, JSONArray(ids).toString())
+            .putInt(K_Q_INDEX, index)
+            .putBoolean(K_Q_SHUFFLE, shuffle)
+            .putString(K_Q_REPEAT, repeat)
+            .putInt(K_Q_VERSION, s.getInt(K_Q_VERSION, 0) + 1)
+            .commit()
+    }
+
+    fun saveQueueIndex(ctx: Context, index: Int) {
+        sp(ctx).edit().putInt(K_Q_INDEX, index).commit()
+    }
+
+    fun saveQueueModes(ctx: Context, shuffle: Boolean, repeat: String) {
+        sp(ctx).edit().putBoolean(K_Q_SHUFFLE, shuffle).putString(K_Q_REPEAT, repeat).commit()
+    }
+
+    fun queueTrackIds(ctx: Context): List<String> = runCatching {
+        val a = JSONArray(sp(ctx).getString(K_Q_IDS, "[]") ?: "[]")
+        List(a.length()) { a.optString(it) }
+    }.getOrDefault(emptyList())
+
+    /** 队列为空时 -1（与 ③ 之前的占位语义一致，Dart 不用改判断）。 */
+    fun queueIndex(ctx: Context): Int =
+        if (queueTrackIds(ctx).isEmpty()) -1 else sp(ctx).getInt(K_Q_INDEX, -1)
+
+    fun queueShuffle(ctx: Context): Boolean = sp(ctx).getBoolean(K_Q_SHUFFLE, false)
+    fun queueRepeat(ctx: Context): String = sp(ctx).getString(K_Q_REPEAT, "off") ?: "off"
+    fun queueVersion(ctx: Context): Int = sp(ctx).getInt(K_Q_VERSION, 0)
+
     fun lastPath(ctx: Context): String = sp(ctx).getString(K_PATH, "") ?: ""
     fun lastTrackId(ctx: Context): String = sp(ctx).getString(K_TRACK_ID, "") ?: ""
     fun lastArtist(ctx: Context): String = sp(ctx).getString(K_ARTIST, "") ?: ""
@@ -114,15 +157,54 @@ object NativePlaybackStore {
  * （5 秒内没进前台会被 ForegroundServiceDidNotStartInTimeException 杀进程）。
  *
  * 阶段 1 没有队列：只能放「上一首本地曲目」。next/prev 由调用方兜底进 App。
+ * （③-A 起改写：服务持有队列，[setQueue] / [next] / [previous] 真切歌；只有本地文件，不含云端歌。
+ *   Dart 仍传单曲时队列长度为 1。）
  */
 class LxNativePlayer(
     context: Context,
     private val onStateChanged: () -> Unit,
 ) {
+    /** [parseQueue] 的结果：items 与 ids 一一对应，startIndex 已按过滤后的下标算好。 */
+    class ParsedQueue(val items: List<MediaItem>, val startIndex: Int)
+
     companion object {
         private const val TAG = "LxNativePlayer"
         private const val RESUME_REWIND_MS = 1500L
         private const val SAVE_INTERVAL_MS = 1000L
+
+        /**
+         * tracksJson = `[{"id","path","title","artist"}, ...]`。
+         * 文件不存在的条目直接丢掉：ExoPlayer 碰到坏条目会报错停播，不如开头就剔除；
+         * 所以 startIndex 必须按过滤**后**的列表找 currentId，不能用 Dart 传来的原下标。
+         * 解析失败 / 过滤后为空返回 null，调用方退回单曲路径。
+         */
+        fun parseQueue(tracksJson: String, currentId: String): ParsedQueue? = try {
+            val arr = JSONArray(tracksJson)
+            val items = ArrayList<MediaItem>()
+            var start = 0
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val path = o.optString("path")
+                if (path.isBlank() || !File(path).exists()) continue
+                val id = o.optString("id")
+                if (id == currentId) start = items.size
+                items.add(buildItem(id, path, o.optString("title"), o.optString("artist")))
+            }
+            if (items.isEmpty()) null else ParsedQueue(items, start)
+        } catch (e: Exception) {
+            Log.w(TAG, "tracksJson 解析失败: $e")
+            null
+        }
+
+        /** mediaId = Dart 的 track.id：换歌时靠它写回 lastTrackId（快照 trackKey 的来源）。 */
+        fun buildItem(id: String, path: String, title: String, artist: String): MediaItem =
+            MediaItem.Builder()
+                .setMediaId(id)
+                .setUri(Uri.fromFile(File(path)))
+                .setMediaMetadata(
+                    MediaMetadata.Builder().setTitle(title).setArtist(artist).build()
+                )
+                .build()
     }
 
     private val app = context.applicationContext
@@ -164,12 +246,27 @@ class LxNativePlayer(
             }
             // ① 反向通道（2026-12-08）：换歌 / 随机 / 循环变化都立即推（换歌本来也该重画通知）。
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                // ③-A：换歌先把「当前曲目」写回 SP，再推快照 —— trackKey / index 读的是 SP，
+                // 顺序反了 Dart 会收到「新位置 + 旧曲目」的一帧。强停后续播也靠这里写的 lastPath。
+                if (mediaItem != null) {
+                    val md = mediaItem.mediaMetadata
+                    NativePlaybackStore.saveTrack(
+                        app,
+                        mediaItem.localConfiguration?.uri?.path ?: NativePlaybackStore.lastPath(app),
+                        md.title?.toString() ?: "",
+                        md.artist?.toString() ?: "",
+                        mediaItem.mediaId,
+                    )
+                    NativePlaybackStore.saveQueueIndex(app, player.currentMediaItemIndex)
+                }
                 publish()
             }
             override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                NativePlaybackStore.saveQueueModes(app, shuffleModeEnabled, repeatName())
                 publish()
             }
             override fun onRepeatModeChanged(repeatMode: Int) {
+                NativePlaybackStore.saveQueueModes(app, player.shuffleModeEnabled, repeatName())
                 publish()
             }
             override fun onPlayerError(error: PlaybackException) {
@@ -194,20 +291,87 @@ class LxNativePlayer(
             Log.w(TAG, "文件不存在: $path")
             return false
         }
+        // ③-A：单曲 = 长度 1 的队列，现有调用点（小组件 / 线控拉起）不变。
+        // 标题 / 歌手从 SP 取回塞进 metadata：否则 onMediaItemTransition 会用空标题覆盖 lastTitle。
+        val item = buildItem(
+            NativePlaybackStore.lastTrackId(app),
+            file.path,
+            NativePlaybackStore.lastTitle(app),
+            NativePlaybackStore.lastArtist(app),
+        )
+        // 回退 1.5 秒：强停前最后一次写入本来就可能早约 1 秒，往回退一点听起来是"接上了"而不是漏了一句。
+        val ok = setQueue(listOf(item), 0, (startMs - RESUME_REWIND_MS).coerceAtLeast(0L))
+        if (ok) Log.i(TAG, "原生开始播放: $path @${startMs}ms")
+        return ok
+    }
+
+    /**
+     * 换整个队列。返回 false = 空队列 / 异常，调用方必须兜底（同 [playFile]）。
+     * ⚠️ 不在这里做 1.5 秒回退：从 Dart 切过来时位置是实时的，回退会听到重复一句；回退只属于强停续播（playFile）。
+     */
+    fun setQueue(
+        items: List<MediaItem>,
+        startIndex: Int,
+        startPositionMs: Long,
+        autoplay: Boolean = true,
+    ): Boolean {
+        if (items.isEmpty()) {
+            Log.w(TAG, "空队列，不播")
+            return false
+        }
+        val idx = startIndex.coerceIn(0, items.size - 1)
         return try {
-            // 回退 1.5 秒：强停前最后一次写入本来就可能早约 1 秒，往回退一点听起来是"接上了"而不是漏了一句。
-            player.setMediaItem(
-                MediaItem.fromUri(Uri.fromFile(file)),
-                (startMs - RESUME_REWIND_MS).coerceAtLeast(0L),
+            // 先落盘再 setMediaItems：后者会同步触发 onMediaItemTransition → pushSnapshot，
+            // 那一帧就该带上新的 queueVersion。
+            NativePlaybackStore.saveQueue(
+                app, items.map { it.mediaId }, idx, player.shuffleModeEnabled, repeatName(),
             )
+            player.setMediaItems(items, idx, startPositionMs.coerceAtLeast(0L))
             player.prepare()
-            player.play()
-            Log.i(TAG, "原生开始播放: $path @${startMs}ms")
+            if (autoplay) player.play()
+            Log.i(TAG, "原生队列 ${items.size} 首，从第 $idx 首 @${startPositionMs}ms")
             true
         } catch (e: Exception) {
             Log.w(TAG, "原生播放失败: $e")
             false
         }
+    }
+
+    /**
+     * ⚠️ 到队尾（repeat=OFF）时**不停播、不跳队首**，只记一行：
+     * 用户按「下一首」听到戛然而止比悄悄回到第一首更难解释；最终语义下一笔再定。
+     */
+    fun next() {
+        if (player.hasNextMediaItem()) player.seekToNextMediaItem()
+        else Log.i(TAG, "已是队尾（repeat=off），next 忽略")
+    }
+
+    /** 同 [next]：队首不绕回。 */
+    fun previous() {
+        if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem()
+        else Log.i(TAG, "已是队首，previous 忽略")
+    }
+
+    /** 值与 Dart 的 MusicRepeatMode.name 一致；未知值按 off。 */
+    fun setRepeatMode(mode: String) {
+        player.repeatMode = when (mode) {
+            "one" -> Player.REPEAT_MODE_ONE
+            "all" -> Player.REPEAT_MODE_ALL
+            else -> Player.REPEAT_MODE_OFF
+        }
+    }
+
+    /**
+     * ⚠️ 洗牌顺序不持久化（决定接受）：重启后 ExoPlayer 重新洗牌，只保证「随机开着」，不保证同一顺序。
+     */
+    fun setShuffle(on: Boolean) {
+        player.shuffleModeEnabled = on
+    }
+
+    private fun repeatName(): String = when (player.repeatMode) {
+        Player.REPEAT_MODE_ONE -> "one"
+        Player.REPEAT_MODE_ALL -> "all"
+        else -> "off"
     }
 
     fun play() = player.play()
@@ -267,6 +431,7 @@ class LxNativePlayer(
      * ① 反向通道：把服务持有的状态推给 Dart（引擎不在时 bridge 内部静默跳过）。
      *
      * ⚠️ index = -1、queueVersion = 0 是占位：③ 队列落地前服务里没有队列，**不是无效包**。
+     *   （③-A 起改为 SP 真值：index 取 queueIndex，队列为空时仍是 -1；queueVersion 取 queueVersion。）
      * ⚠️ stop() 会经 publish() 推出最后一帧 owner=NATIVE + isPlaying=false（交棒前那一帧），
      * Dart 侧不许抄它，否则会打乱 Dart 自己的播放状态 —— 由 ② UI 那一笔按引擎模式挡掉。
      */
@@ -275,7 +440,7 @@ class LxNativePlayer(
         MusicNotificationBridge.pushSnapshot(
             mapOf(
                 "owner" to NativePlaybackStore.owner(app).name,
-                "index" to -1,
+                "index" to NativePlaybackStore.queueIndex(app),
                 "isPlaying" to player.isPlaying,
                 "positionMs" to pos,
                 "durationMs" to (if (d == C.TIME_UNSET) 0L else d),
@@ -287,7 +452,7 @@ class LxNativePlayer(
                     Player.REPEAT_MODE_ALL -> "all"
                     else -> "off"
                 },
-                "queueVersion" to 0,
+                "queueVersion" to NativePlaybackStore.queueVersion(app),
             )
         )
     }

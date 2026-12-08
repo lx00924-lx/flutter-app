@@ -65,6 +65,9 @@ class MusicPlaybackService : Service() {
         /** engineStart 用：Dart 在场主动切引擎。失败时推 NONE 快照给 Dart 回滚，而不是 launchAppForPlay。 */
         const val EXTRA_FROM_DART = "from_dart"
 
+        /** engineStart 用（③-A）：队列 JSON。缺省 = 单曲路径，Dart 未改时就是这条。 */
+        const val EXTRA_TRACKS_JSON = "tracks_json"
+
         /** 当前活着的实例（未运行时为 null）。刷新通知走这里。 */
         @Volatile
         private var instance: MusicPlaybackService? = null
@@ -134,6 +137,8 @@ class MusicPlaybackService : Service() {
             artist: String,
             positionMs: Long,
             autoplay: Boolean,
+            // ③-A：可选队列。默认 null 是为了兼容 —— MainActivity / Dart 这一笔都不改，仍走单曲。
+            tracksJson: String? = null,
         ) {
             NativePlaybackStore.saveTrack(context, path, title, artist, trackId)
             NativePlaybackStore.savePosition(context, positionMs)
@@ -141,6 +146,7 @@ class MusicPlaybackService : Service() {
                 action = ACTION_NATIVE_PLAY
                 putExtra(EXTRA_AUTOPLAY, autoplay)
                 putExtra(EXTRA_FROM_DART, true)
+                if (!tracksJson.isNullOrBlank()) putExtra(EXTRA_TRACKS_JSON, tracksJson)
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -250,6 +256,7 @@ class MusicPlaybackService : Service() {
             startNativePlayback(
                 autoplay = intent.getBooleanExtra(EXTRA_AUTOPLAY, true),
                 fromDart = intent.getBooleanExtra(EXTRA_FROM_DART, false),
+                tracksJson = intent.getStringExtra(EXTRA_TRACKS_JSON),
             )
             return START_NOT_STICKY
         }
@@ -277,7 +284,11 @@ class MusicPlaybackService : Service() {
     // ==================== 原生播放 ====================
 
     /** ⚠️ 顺序不能动：先填标题 → startForeground → 再建 ExoPlayer。 */
-    private fun startNativePlayback(autoplay: Boolean = true, fromDart: Boolean = false) {
+    private fun startNativePlayback(
+        autoplay: Boolean = true,
+        fromDart: Boolean = false,
+        tracksJson: String? = null,
+    ) {
         val ctx = applicationContext
         MusicNotificationBridge.applyState(
             hasTrack = true,
@@ -297,10 +308,22 @@ class MusicPlaybackService : Service() {
                 null
             }
         }
-        val ok = player?.playFile(
-            NativePlaybackStore.lastPath(ctx),
-            NativePlaybackStore.lastPositionMs(ctx),
-        ) ?: false
+        // ③-A：有队列走 setQueue；解析失败 / 全部文件不在则退回单曲，不因队列坏掉整个切换失败。
+        val parsed = tracksJson?.let {
+            LxNativePlayer.parseQueue(it, NativePlaybackStore.lastTrackId(ctx))
+        }
+        val ok = if (parsed != null) {
+            player?.setQueue(
+                parsed.items,
+                parsed.startIndex,
+                NativePlaybackStore.lastPositionMs(ctx),
+            ) ?: false
+        } else {
+            player?.playFile(
+                NativePlaybackStore.lastPath(ctx),
+                NativePlaybackStore.lastPositionMs(ctx),
+            ) ?: false
+        }
 
         if (ok) {
             // engineStart 且切之前是暂停：接手后停在暂停态（必须在设 owner 之前，后续 READY 帧才是 NATIVE + 暂停）。
@@ -331,8 +354,13 @@ class MusicPlaybackService : Service() {
                 NativePlaybackStore.setOwner(applicationContext, PlaybackOwner.NONE)
                 stopNativeService()
             }
+            // ③-A：服务持有队列，next / prev 真切歌；到队尾只记日志不停播（见 LxNativePlayer.next）。
+            MusicNotificationBridge.CMD_NEXT -> p.next()
+            MusicNotificationBridge.CMD_PREV -> p.previous()
             else -> {
                 // next / previous / lyrics / repeat / shuffle：原生没有队列，进 App 处理。
+                // （③-A 起 next / previous 已由上面两支接走；这里只剩 lyrics / repeat / shuffle，
+                //   repeat / shuffle 的命令转发留给放开开关那一笔。）
                 Log.i(TAG, "原生不支持 $cmd，停下并进 App")
                 NativePlaybackStore.setOwner(applicationContext, PlaybackOwner.NONE)
                 stopNativeService()
