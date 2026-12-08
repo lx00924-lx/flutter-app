@@ -9486,13 +9486,114 @@ if %errorlevel% neq 0 (
     return m ? decodeURIComponent(m[1]) : "";
   };
 
-  /** 取真实客户端 IP：生产经 Cloudflare，`socket.remoteAddress` 恒为 127.0.0.1。 */
+  /**
+   * 取真实客户端 IP：生产经 Cloudflare，`socket.remoteAddress` 恒为 127.0.0.1。
+   *
+   * 2026-12-09 一期访问门修正：原来依次信 `cf-connecting-ip` → `x-forwarded-for`，
+   * 这两个头都能被直连者伪造，每次换一个值就能绕过「5 次锁 15 分钟」。现在：
+   *   · `ADMIN_TRUST_PROXY=cf`（默认）：只信 `cf-connecting-ip`，**不再信 x-forwarded-for**；
+   *   · `ADMIN_TRUST_PROXY=none`：完全忽略代理头，只用 remoteAddress。
+   * ⚠️ 光靠这一条仍挡不住「伪造 cf-connecting-ip 轮换」，真正兜底的是下面的
+   * **全局失败计数**（adminGlobalFails）—— 不管 IP 怎么换，总次数到顶就整体锁。
+   */
+  const ADMIN_TRUST_PROXY = String(process.env.ADMIN_TRUST_PROXY || "cf").trim().toLowerCase();
   const adminClientIp = (req: any): string => {
-    const cf = String(req.headers?.["cf-connecting-ip"] || "").trim();
-    if (cf) return cf;
-    const xff = String(req.headers?.["x-forwarded-for"] || "").split(",")[0].trim();
-    if (xff) return xff;
+    if (ADMIN_TRUST_PROXY === "cf") {
+      const cf = String(req.headers?.["cf-connecting-ip"] || "").trim();
+      if (cf) return cf.slice(0, 64); // 截断：防止超长伪造值撑大 Map 键
+    }
     return String(req.socket?.remoteAddress || "unknown");
+  };
+
+  /**
+   * 访问门：本机 / 远程判定（设计文档 §3.2）。
+   *
+   * ⚠️ 不能用 remoteAddress 判本机 —— 经 cloudflared 隧道时它恒为 127.0.0.1，
+   * 那样所有公网请求都会被当成本机。规则是：**带任何代理头就算远程**，
+   * 不带代理头且 remoteAddress 是回环，才算本机。宁可误拒，不可误放。
+   */
+  const ADMIN_PROXY_HEADERS = ["cf-connecting-ip", "cf-ray", "cf-ipcountry", "cdn-loop", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded"];
+  const adminIsLocal = (req: any): boolean => {
+    if (ADMIN_PROXY_HEADERS.some((h) => req.headers?.[h] !== undefined)) return false;
+    const a = String(req.socket?.remoteAddress || "");
+    return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
+  };
+  // ADMIN_REMOTE=1 才允许远程；且远程必须同时配 ADMIN_TOTP_SECRET，否则一律 503（不静默放行）
+  const ADMIN_REMOTE = String(process.env.ADMIN_REMOTE || "0").trim() === "1";
+
+  /**
+   * 全局失败计数：所有来源合计，15 分钟窗口内失败 20 次 → 整体锁 15 分钟。
+   * 这是堵「伪造 IP 头轮换绕过单 IP 锁」的那一刀。代价是被爆破时管理员自己也要等，
+   * 但本机 SSH 转发这条路仍可用（本机请求不计入、也不受全局锁，见登录路由）。
+   */
+  const ADMIN_GLOBAL_FAIL_LIMIT = 20;
+  const ADMIN_FAIL_WINDOW_MS = 15 * 60 * 1000;
+  const adminGlobalFails = { count: 0, windowStart: 0, lockedUntil: 0 };
+  const ADMIN_FAIL_MAP_MAX = 10000; // adminLoginFails 上限，防伪造 IP 把内存撑大
+
+  // 定时清理：过期会话 + 过期失败记录（原来只在被访问时才删，只增不减）
+  setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of adminSessions) if (v.expiresAt < now) adminSessions.delete(k);
+    for (const [k, v] of adminLoginFails) if (v.lockedUntil < now && v.count < 5) adminLoginFails.delete(k);
+    for (const [k, v] of adminLoginFails) if (v.lockedUntil && v.lockedUntil < now) adminLoginFails.delete(k);
+  }, 10 * 60 * 1000).unref();
+
+  /**
+   * TOTP（RFC 6238，SHA1 / 30 秒 / 6 位）手写实现，零新依赖。
+   * 自检用 RFC 6238 附录 B 的测试向量（见 verifyAdminTotpSelfTest）。
+   */
+  const base32Decode = (s: string): Buffer => {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    const clean = s.toUpperCase().replace(/[\s=-]/g, "");
+    let bits = 0, value = 0;
+    const out: number[] = [];
+    for (const ch of clean) {
+      const idx = alphabet.indexOf(ch);
+      if (idx < 0) throw new Error("ADMIN_TOTP_SECRET 不是合法 base32");
+      value = (value << 5) | idx;
+      bits += 5;
+      if (bits >= 8) { out.push((value >>> (bits - 8)) & 0xff); bits -= 8; }
+    }
+    return Buffer.from(out);
+  };
+  const hotp = (key: Buffer, counter: number, digits = 6): string => {
+    const buf = Buffer.alloc(8);
+    buf.writeBigUInt64BE(BigInt(counter));
+    const h = createHmac("sha1", key).update(buf).digest();
+    const off = h[h.length - 1] & 0x0f;
+    const code = ((h[off] & 0x7f) << 24) | (h[off + 1] << 16) | (h[off + 2] << 8) | h[off + 3];
+    return String(code % 10 ** digits).padStart(digits, "0");
+  };
+  let adminTotpKey: Buffer | null = null;
+  try {
+    const raw = String(process.env.ADMIN_TOTP_SECRET || "").trim();
+    if (raw) adminTotpKey = base32Decode(raw);
+    if (adminTotpKey && adminTotpKey.length < 10) {
+      console.warn("\x1b[33m[Admin] ADMIN_TOTP_SECRET 太短（<80 bit），已视为未配置\x1b[0m");
+      adminTotpKey = null;
+    }
+  } catch (e: any) {
+    console.warn(`\x1b[33m[Admin] ${e?.message ?? e}，已视为未配置\x1b[0m`);
+    adminTotpKey = null;
+  }
+  if (ADMIN_REMOTE && !adminTotpKey) {
+    console.warn("\x1b[33m[Admin] ADMIN_REMOTE=1 但没有可用的 ADMIN_TOTP_SECRET：远程访问一律 503\x1b[0m");
+  }
+  // 防重放：同一个时间步只认一次（验证码被截获后 30~90 秒内不能再用）
+  let adminTotpLastStep = -1;
+  const verifyAdminTotp = (code: string): boolean => {
+    if (!adminTotpKey || !/^\d{6}$/.test(code)) return false;
+    const step = Math.floor(Date.now() / 1000 / 30);
+    for (const d of [-1, 0, 1]) {
+      const s = step + d;
+      if (s <= adminTotpLastStep) continue;
+      if (timingSafeEqual(Buffer.from(hotp(adminTotpKey, s)), Buffer.from(code))) {
+        adminTotpLastStep = s;
+        return true;
+      }
+    }
+    return false;
   };
 
   /** 口令比较：定长 + 常量时间，避免长度差异和逐字节比较泄露信息。 */
@@ -9571,6 +9672,8 @@ if %errorlevel% neq 0 (
     "<div id=\"login\" class=\"login\"><div class=\"card\">",
     "<h1>LxAI 运维面板</h1><div class=\"sub\">输入管理口令进入</div>",
     "<div class=\"field\"><input id=\"pwd\" type=\"password\" placeholder=\"管理口令\" autocomplete=\"current-password\"></div>",
+    // 远程访问时必填；本机访问服务端不校验，留空即可
+    "<div class=\"field\"><input id=\"totp\" inputmode=\"numeric\" maxlength=\"6\" placeholder=\"动态验证码（远程访问必填）\" autocomplete=\"one-time-code\"></div>",
     "<button id=\"loginBtn\" style=\"width:100%\">进入</button>",
     "<div id=\"loginErr\" class=\"err-msg\"></div></div></div>",
     "<div id=\"panel\" class=\"wrap hidden\">",
@@ -9588,16 +9691,16 @@ if %errorlevel% neq 0 (
     "function card(title,body){return '<div class=\"card\"><h2>'+title+'</h2>'+body+'</div>'}",
     "function show(id){$(id).classList.remove('hidden')}function hide(id){$(id).classList.add('hidden')}",
     "function render(st){",
-    "  $('meta').textContent='版本 '+st.relay.bootId+' · 已运行 '+fmtDur(st.relay.uptimeSec)+' · 生成于 '+new Date(st.now).toLocaleString();",
+    "  $('meta').textContent='版本 '+st.relay.bootId+' · 已运行 '+fmtDur(st.relay.uptimeSec)+' · 访问 '+st.relay.access+' ('+st.relay.clientIp+') · 生成于 '+new Date(st.now).toLocaleString();",
     "  var h='';",
     "  h+=card('中继',row('状态',(st.relay.alive?'<span class=\"dot\" style=\"background:var(--ok)\"></span>在线':'<span class=\"dot\" style=\"background:var(--err)\"></span>异常'))",
     "    +row('监听',st.relay.listen)+row('Node',st.relay.node)+row('内存',st.relay.rssMb+' MB')+row('PID',st.relay.pid));",
     "  var b=st.bridge;",
     "  h+=card('桥接',b.online.length",
-    "    ? b.online.map(function(x){return row(x.token,x.sessions+' 会话 / '+x.models+' 模型','ok')}).join('')",
+    "    ? b.online.map(function(x){return row((x.clientName?x.clientName+' ':'')+x.token,x.sessions+' 会话 / '+x.models+' 模型'+(x.connectedAt?' · 已连 '+fmtDur(Math.floor((Date.now()-x.connectedAt)/1000)):''),'ok')}).join('')",
     "    : row('状态','<span class=\"warn\">没有桥接在线</span>'));",
     "  h+=card('推送通道',row('连接总数',st.push.total)+row('手机端',st.push.mobile)+row('电脑端',st.push.desktop)+row('个体会话',st.push.sessions));",
-    "  h+=card('账号与槽位',row('注册用户',st.account.users)+row('在线槽位',st.account.slots)+row('今日消息',st.account.messagesToday));",
+    "  h+=card('账号与槽位',row('注册用户',st.account.users)+row('同步过设置',st.account.settingsUsers)+row('在线槽位',st.account.slots)+row('今日消息',st.account.messagesToday));",
     "  h+=card('数据',row('消息总数',st.data.messages)+row('会话数',st.data.sessions)+row('磁盘占用',st.data.dirSizeMb+' MB'));",
     "  $('cards').innerHTML=h;",
     "}",
@@ -9611,7 +9714,7 @@ if %errorlevel% neq 0 (
     "function loadLogs(){",
     "  fetch('/api/admin/logs?lines=120',{credentials:'same-origin'}).then(function(r){",
     "    if(!r.ok)throw new Error('HTTP '+r.status);return r.json()",
-    "  }).then(function(d){$('logs').textContent=d.text||'(空)';$('logTag').textContent=d.returned+' 行 / 共 '+d.fileLines+' 行'",
+    "  }).then(function(d){$('logs').textContent=d.text||'(空)';$('logTag').textContent=d.returned+' 行 / 文件 '+d.fileSizeMb+' MB'",
     "  }).catch(function(e){$('logs').textContent='日志读取失败：'+e.message})",
     "}",
     "function enter(){hide('login');show('panel');loadStatus();loadLogs()}",
@@ -9619,7 +9722,7 @@ if %errorlevel% neq 0 (
     "  var p=$('pwd').value;if(!p){$('loginErr').textContent='请输入口令';return}",
     "  $('loginBtn').disabled=true;$('loginErr').textContent='';",
     "  fetch('/api/admin/login',{method:'POST',credentials:'same-origin',",
-    "    headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p})})",
+    "    headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p,totp:$('totp').value})})",
     "  .then(function(r){return r.json().then(function(j){return {s:r.status,j:j}})})",
     "  .then(function(x){$('loginBtn').disabled=false;",
     "    if(x.s===200){$('pwd').value='';enter()}",
@@ -9635,6 +9738,26 @@ if %errorlevel% neq 0 (
     "</script></body></html>",
   ].join("\n");
 
+  /**
+   * 访问门中间件（设计文档 §3.2，一期）：统一挂在 /admin 与 /api/admin/* 上，先于会话校验。
+   *   · 本机（无代理头 + 回环）→ 放行到口令登录；
+   *   · 远程 + ADMIN_REMOTE!=1 → 404（不暴露面板存在）；
+   *   · 远程 + ADMIN_REMOTE=1 但没有可用 TOTP → 503（不静默放行）。
+   * ⚠️ 必须挂在路由之前、且仍在 `app.get("*")` 兜底之前（见本段顶部取舍 ②）。
+   */
+  const adminGate = (req: any, res: any, next: any) => {
+    if (adminIsLocal(req)) return next();
+    if (!ADMIN_REMOTE) return res.status(404).type("text").send("Not Found");
+    if (!adminTotpKey) {
+      return res.status(503).json({
+        error: "已开启远程访问（ADMIN_REMOTE=1），但未配置可用的 ADMIN_TOTP_SECRET，远程访问已拒绝",
+        code: "ADMIN_TOTP_NOT_CONFIGURED",
+      });
+    }
+    return next();
+  };
+  app.use(["/admin", "/api/admin"], adminGate);
+
   app.get("/admin", (_req, res) => {
     res.type("html").send(ADMIN_PANEL_HTML);
   });
@@ -9647,22 +9770,51 @@ if %errorlevel% neq 0 (
         code: "ADMIN_PASSWORD_NOT_CONFIGURED",
       });
     }
+    const local = adminIsLocal(req);
+    // 同源校验（设计 §2.2 第 4 条）：SameSite=Strict 已挡大部分 CSRF，这里补一行。
+    // 没带 Origin 的（curl 等）放行，带了就必须与 Host 同源。
+    const origin = String(req.headers?.origin || "");
+    if (origin) {
+      let ok = false;
+      try { ok = new URL(origin).host === String(req.headers?.host || ""); } catch { ok = false; }
+      if (!ok) return res.status(403).json({ error: "来源不允许" });
+    }
     const ip = adminClientIp(req);
+    const now = Date.now();
+    // 全局锁只作用于远程请求：本机 SSH 转发这条路永远可用，不会被爆破者连带锁死
+    if (!local && adminGlobalFails.lockedUntil > now) {
+      const mins = Math.ceil((adminGlobalFails.lockedUntil - now) / 60000);
+      return res.status(429).json({ error: `远程登录失败次数过多，已整体锁定，请 ${mins} 分钟后重试` });
+    }
     const rec = adminLoginFails.get(ip);
-    if (rec && rec.lockedUntil > Date.now()) {
-      const mins = Math.ceil((rec.lockedUntil - Date.now()) / 60000);
+    if (rec && rec.lockedUntil > now) {
+      const mins = Math.ceil((rec.lockedUntil - now) / 60000);
       return res.status(429).json({ error: `密码错误次数过多，请 ${mins} 分钟后重试` });
     }
     const given = String(req.body?.password ?? "");
-    if (!safeEqual(given, configured)) {
+    // 远程必须口令 + TOTP 同时正确；两者都算完再判，避免用响应差异区分哪个错
+    const pwdOk = safeEqual(given, configured);
+    const totpOk = local ? true : verifyAdminTotp(String(req.body?.totp ?? "").trim());
+    if (!pwdOk || !totpOk) {
       const cur = adminLoginFails.get(ip) || { count: 0, lockedUntil: 0 };
       cur.count += 1;
       // 5 次失败锁 15 分钟。按 IP 计数落内存即可：重启中继清零的代价远小于
       // 把"管理口令被暴力尝试"无限放行的代价。
-      if (cur.count >= 5) cur.lockedUntil = Date.now() + 15 * 60 * 1000;
-      adminLoginFails.set(ip, cur);
-      console.warn(`\x1b[33m[Admin] 登录失败 ip=${ip}（累计 ${cur.count} 次）\x1b[0m`);
-      return res.status(401).json({ error: "口令不正确" });
+      if (cur.count >= 5) cur.lockedUntil = now + 15 * 60 * 1000;
+      if (adminLoginFails.has(ip) || adminLoginFails.size < ADMIN_FAIL_MAP_MAX) adminLoginFails.set(ip, cur);
+      if (!local) {
+        if (now - adminGlobalFails.windowStart > ADMIN_FAIL_WINDOW_MS) {
+          adminGlobalFails.windowStart = now;
+          adminGlobalFails.count = 0;
+        }
+        adminGlobalFails.count += 1;
+        if (adminGlobalFails.count >= ADMIN_GLOBAL_FAIL_LIMIT) {
+          adminGlobalFails.lockedUntil = now + ADMIN_FAIL_WINDOW_MS;
+          console.warn(`\x1b[31m[Security] 运维面板远程登录全局锁定 15 分钟（窗口内失败 ${adminGlobalFails.count} 次）\x1b[0m`);
+        }
+      }
+      console.warn(`\x1b[33m[Admin] 登录失败 ip=${ip} local=${local}（累计 ${cur.count} 次）\x1b[0m`);
+      return res.status(401).json({ error: local ? "口令不正确" : "口令或动态验证码不正确" });
     }
     adminLoginFails.delete(ip);
     const token = randomBytes(32).toString("hex");
@@ -9684,6 +9836,28 @@ if %errorlevel% neq 0 (
     res.json({ success: true });
   });
 
+  /**
+   * 数据目录大小：递归（原来只算顶层文件，漏了 messages_media/ 等最占盘的子目录），
+   * 异步 readdir 不阻塞事件循环，60 秒缓存。不跟随符号链接（Dirent.isDirectory 对链接为 false）。
+   */
+  let adminDirSizeCache = { at: 0, mb: 0 };
+  const adminDirSizeMb = async (dir: string): Promise<number> => {
+    if (Date.now() - adminDirSizeCache.at < 60_000) return adminDirSizeCache.mb;
+    let total = 0;
+    const walk = async (d: string): Promise<void> => {
+      let ents: fsSync.Dirent[] = [];
+      try { ents = await fs.readdir(d, { withFileTypes: true }); } catch { return; }
+      for (const e of ents) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) await walk(p);
+        else if (e.isFile()) { try { total += (await fs.stat(p)).size; } catch {} }
+      }
+    };
+    await walk(dir);
+    adminDirSizeCache = { at: Date.now(), mb: Math.round((total / 1024 / 1024) * 10) / 10 };
+    return adminDirSizeCache.mb;
+  };
+
   app.get("/api/admin/status", async (req, res) => {
     if (!requireAdmin(req, res)) return;
     try {
@@ -9700,6 +9874,7 @@ if %errorlevel% neq 0 (
           sessions: Array.isArray((ag as any).sessions) ? (ag as any).sessions.length : 0,
           models: Array.isArray((ag as any).models) ? (ag as any).models.length : 0,
           clientName: (ag as any).clientName || "",
+          connectedAt: (ag as any).connectedAt || 0,
         });
       }
 
@@ -9710,30 +9885,38 @@ if %errorlevel% neq 0 (
       }
 
       const slots = Object.keys(sessionsRaw || {}).length;
-      const msgCount = Array.isArray(msgs) ? msgs.length : Object.keys(msgs || {}).length;
-      // 会话数：messages_v2.json 里按 sessionId 去重。不依赖任何索引文件
-      // （原来想读 MESSAGES_INDEX_FILE，那份文件根本不存在，编译直接报错）。
-      const sessCount = Array.isArray(msgs)
-        ? new Set(msgs.map((m: any) => m?.sessionId).filter(Boolean)).size
-        : Object.keys(msgs || {}).length;
-      const dataDirSize = (() => {
-        try {
-          let total = 0;
-          for (const f of fsSync.readdirSync(DATA_DIR)) {
-            try { total += fsSync.statSync(path.join(DATA_DIR, f)).size; } catch {}
-          }
-          return Math.round((total / 1024 / 1024) * 10) / 10;
-        } catch { return 0; }
-      })();
+      // 2026-12-09 一期修正：loadMessages() 返回的是 {userId: Message[]}（lxai.db，按 userId 分组的对象），
+      // 原来按「可能是数组」分支，结果 msgCount / sessCount 都等于「有消息的用户数」
+      // （生产只读实测：显示 1，messages 表实际 352 条）。这里展平后再数。
+      const allMsgs: any[] = Array.isArray(msgs)
+        ? msgs
+        : Object.values(msgs || {}).flatMap((arr: any) => (Array.isArray(arr) ? arr : []));
+      const msgCount = allMsgs.length;
+      // 会话数：lxai.db 的 sessions 表（loadSessions，按 userId 分组的对象）里的会话条数。
+      // 不依赖任何索引文件（原来想读 MESSAGES_INDEX_FILE，那份文件根本不存在，编译直接报错）。
+      // 原来在 messages_v2.json 里按 sessionId 去重；现在以会话表为准，消息里出现过的 sessionId 去重数一并返回备查。
+      const sessAll = await loadSessions().catch(() => ({}) as Record<string, any[]>);
+      const sessCount = Object.values(sessAll || {}).reduce((n, arr) => n + (Array.isArray(arr) ? arr.length : 0), 0);
+      const sessInMessages = new Set(allMsgs.map((m: any) => m?.sessionId).filter(Boolean)).size;
+      const dataDirSize = await adminDirSizeMb(DATA_DIR);
 
-      const todayKey = new Date().toISOString().slice(0, 10);
+      // 今日消息：createdAt 存的是 UTC ISO（以 Z 结尾）。原来按 UTC 日期切"今天"，
+      // 在东八区 0~8 点会把前一天算进来；现在按**服务器本地日期**判定。
+      const todayLocal = new Date().toDateString();
       let messagesToday = 0;
-      if (Array.isArray(msgs)) {
-        for (const m of msgs) {
-          const t = String(m?.createdAt || m?.timestamp || "");
-          if (t.startsWith(todayKey)) messagesToday += 1;
-        }
+      for (const m of allMsgs) {
+        const t = Date.parse(String(m?.createdAt || m?.timestamp || ""));
+        if (Number.isFinite(t) && new Date(t).toDateString() === todayLocal) messagesToday += 1;
       }
+      // 注册用户：以账号表 users（kv 表，数组）为准。原来数的是 settings 的键 = 「同步过设置的人」。
+      const usersArr = await readStore(USERS_FILE, [] as any[]).catch(() => [] as any[]);
+      const userCount = Array.isArray(usersArr) ? usersArr.length : Object.keys(usersArr || {}).length;
+      const settingsUsers = Object.keys(settingsAll || {}).length;
+      // 个体会话：按 clientSessionId 去重（原来 UI 读 push.sessions，接口没返回 → 显示 undefined）
+      const pushSessions = new Set(Array.from(appSockets.values()).map((c) => c.clientSessionId).filter(Boolean)).size;
+      // 真实监听地址（原来写死 `${PORT} (127.0.0.1)`）
+      const addr: any = httpServer.address();
+      const listenStr = addr && typeof addr === "object" ? `${addr.address}:${addr.port}` : String(addr || PORT);
 
       res.json({
         now: Date.now(),
@@ -9744,12 +9927,14 @@ if %errorlevel% neq 0 (
           node: process.version,
           pid: process.pid,
           rssMb: Math.round(process.memoryUsage().rss / 1024 / 1024),
-          listen: `${PORT} (127.0.0.1)`,
+          listen: listenStr,
+          access: adminIsLocal(req) ? "本机" : "远程 + TOTP",
+          clientIp: adminClientIp(req),
         },
         bridge: { online: bridgeOnline, count: bridgeOnline.length },
-        push: { total: appSockets.size, mobile, desktop },
-        account: { users: Array.isArray(settingsAll) ? settingsAll.length : Object.keys(settingsAll || {}).length, slots, messagesToday },
-        data: { messages: msgCount, sessions: sessCount, dirSizeMb: dataDirSize },
+        push: { total: appSockets.size, mobile, desktop, sessions: pushSessions },
+        account: { users: userCount, settingsUsers, slots, messagesToday },
+        data: { messages: msgCount, sessions: sessCount, sessionsInMessages: sessInMessages, dirSizeMb: dataDirSize },
       });
     } catch (err: any) {
       console.error("[Admin] 状态读取失败:", err?.message ?? err);
@@ -9765,12 +9950,37 @@ if %errorlevel% neq 0 (
       if (!fsSync.existsSync(logPath)) {
         return res.json({ text: "(日志文件还不存在)", returned: 0, fileLines: 0 });
       }
-      const all = fsSync.readFileSync(logPath, "utf-8").split(/\r?\n/);
-      const tail = all.slice(Math.max(0, all.length - want));
+      // 2026-12-09 一期：改为从文件尾部按块倒读（原来 readFileSync 整读，大日志会阻塞事件循环）。
+      // 读到 want+1 个换行或读满 8 MB 上限即停；因此不再统计全文件行数，改报文件大小。
+      const fh = await fs.open(logPath, "r");
+      let fileSize = 0;
+      let tail: string[] = [];
+      try {
+        fileSize = (await fh.stat()).size;
+        const CHUNK = 64 * 1024, MAX_BYTES = 8 * 1024 * 1024;
+        const chunks: Buffer[] = [];
+        let pos = fileSize, readBytes = 0, newlines = 0;
+        while (pos > 0 && newlines <= want && readBytes < MAX_BYTES) {
+          const len = Math.min(CHUNK, pos);
+          pos -= len;
+          const buf = Buffer.alloc(len);
+          await fh.read(buf, 0, len, pos);
+          chunks.unshift(buf);
+          readBytes += len;
+          for (let i = 0; i < len; i++) if (buf[i] === 0x0a) newlines++;
+        }
+        // 按字节拼好再整体解码，避免多字节 UTF-8 字符被块边界切开
+        let lines = Buffer.concat(chunks).toString("utf-8").split(/\r?\n/);
+        if (pos > 0) lines = lines.slice(1); // 首行可能是半行，丢掉
+        if (lines.length && lines[lines.length - 1] === "") lines.pop();
+        tail = lines.slice(Math.max(0, lines.length - want));
+      } finally {
+        await fh.close();
+      }
       // 再脱一次敏：日志里理论上已经没有完整 token（见 #42 ⑭），
       // 但归档/轮转文件是历史遗留，这里作为最后一道保险。
       const text = tail.join("\n").replace(/lx-[A-Za-z0-9_-]{35,}/g, (s) => `${s.slice(0, 7)}…${s.slice(-4)}`);
-      res.json({ text, returned: tail.length, fileLines: all.length });
+      res.json({ text, returned: tail.length, fileSizeMb: Math.round((fileSize / 1024 / 1024) * 10) / 10 });
     } catch (err: any) {
       res.status(500).json({ error: "日志读取失败：" + String(err?.message ?? err) });
     }
