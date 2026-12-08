@@ -172,8 +172,11 @@ object MusicNotificationBridge {
         val ch = channel
         if (ch == null) {
             Log.w(TAG, "命令 $command 无人接收：MethodChannel 尚未就绪")
-            // ⚠️ 临时兜底，③ 队列搬完后删（2026-12-08）：引擎不在时 next/prev 等命令原本直接丢掉，
-            // 这里先进 App 处理。刻意写成「除 STOP 外一律」，小组件以后加按钮不用回来改这行。
+            // ⚠️ 常态兜底，不要删（2026-12-08 立，③-B 改写说明）：引擎和 App 都不在时，把命令交给 App。
+            // 进入条件是 owner != NATIVE && channel == null —— owner=NATIVE 时上面 nativeCommand 已 return，
+            // 所以这里不是给 next/prev 用的临时补丁；覆盖的是「owner 已是 DART/NONE、但 Dart 进程也没了」
+            // （刚被杀、owner 还没落盘），此时拉起 App 是对的。原注释「③ 队列搬完后删」已作废。
+            // 刻意写成「除 STOP 外一律」，小组件以后加按钮不用回来改这行。
             // 必须 post 到主线程：调用方（MediaSession.Callback / MusicControlReceiver / 媒体键）
             // 不保证在主线程，而 startActivity 需要主线程。
             if (command != CMD_STOP && ctx != null) {

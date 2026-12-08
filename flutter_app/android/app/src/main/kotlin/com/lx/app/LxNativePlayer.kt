@@ -59,8 +59,17 @@ object NativePlaybackStore {
     const val ENGINE_NATIVE = "native"
 
     /**
-     * ⚠️ 默认值暂为 dart：①反向通道、③队列落地前若默认 native，Dart 的 updateState 会被全拒、
-     * 服务里又没队列，包一装就坏。**③ 队列落地那一笔改成 native**（与删除第 1 笔临时兜底同一份交付说明）。
+     * ⚠️ 默认值维持 dart，**③-B 之后也没有改**（2026-12-08 修正：原注释写「③ 队列落地那一笔改成
+     * native」，那条计划已作废）。理由：开关（`kShowEngineSwitch`）已经对用户开放，切不切由用户自己
+     * 决定；而 native 模式下**云端歌、歌词、桌面歌词、小组件这几条路还没在真机验过**，把默认值改成
+     * native 等于替所有用户做一个我们还没验完的选择，一旦某条路坏了，受影响的人连「原来有 Dart 模式」
+     * 都不知道。
+     *
+     * 要改默认值，前置条件是：上述四条链路都在真机验过一遍、且 `native-playback-verification.md` 里
+     * 的 6 步全过。那是单独一笔，不是顺手改一行。
+     *
+     * （历史：①反向通道、③队列落地前若默认 native，Dart 的 updateState 会被全拒、服务里又没队列，
+     * 包一装就坏 —— 这条理由现在不成立了，但上面那条仍然成立。）
      */
     private const val ENGINE_DEFAULT = ENGINE_DART
 

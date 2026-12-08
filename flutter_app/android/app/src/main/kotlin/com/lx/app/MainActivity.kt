@@ -228,6 +228,8 @@ class MainActivity: FlutterActivity() {
                             artist = call.argument<String>("artist") ?: "",
                             positionMs = (call.argument<Number>("positionMs") ?: 0).toLong(),
                             autoplay = call.argument<Boolean>("autoplay") ?: true,
+                            // ③-B：队列 JSON，缺省 null = 单曲路径（服务内 parseQueue 失败也退回单曲）。
+                            tracksJson = call.argument<String>("tracksJson"),
                         )
                         result.success(true)
                     }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
@@ -271,6 +272,10 @@ class MusicNotificationService {
   /// 6 个参数分开传，**不走 [engineCommand] 的 `arg` 塞 Map**（Any 参数类型易错）。
   /// 返回 false = 通道没调通 / 原生拒收（provider 立刻回滚）；true 只代表「已发出」，
   /// 真成功要等快照 owner=NATIVE。
+  ///
+  /// [tracks]（③-B，2026-12-08）：服务持有的队列，非空时序列化成 `tracksJson` 一起传。
+  /// 格式与 Kotlin `LxNativePlayer.parseQueue` 对齐：`[{"id","path","title","artist"}]`。
+  /// 为空 / null 时不传，原生退回单曲路径（队列长度 1）。
   Future<bool> engineStart({
     required String trackId,
     required String path,
@@ -278,6 +283,7 @@ class MusicNotificationService {
     required String artist,
     required int positionMs,
     required bool autoplay,
+    List<Map<String, Object?>>? tracks,
   }) async {
     if (!_available) return false;
     try {
@@ -288,6 +294,7 @@ class MusicNotificationService {
         'artist': artist,
         'positionMs': positionMs,
         'autoplay': autoplay,
+        if (tracks != null && tracks.isNotEmpty) 'tracksJson': jsonEncode(tracks),
       });
       return ok ?? false;
     } catch (e) {

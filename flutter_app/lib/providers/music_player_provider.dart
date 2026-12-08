@@ -1606,6 +1606,19 @@ class MusicPlayerProvider extends ChangeNotifier {
       _updatePositionSaveTimer();
       _engineSwitchTimer = Timer(const Duration(seconds: 3),
           () => unawaited(_rollbackEngine('3 秒内没等到 owner=NATIVE')));
+      // ③-B：队列 = 整个曲库的本地曲目（按 _tracks 全局顺序，与 Dart「下一首」语义一致）。
+      // 跳过云端歌和文件已不在的；原生 parseQueue 还会再按 exists 过滤一遍。
+      // ⚠️ 别顺手改成「当前文件夹内」—— 那是改播放语义，单独一笔。
+      final queue = <Map<String, Object?>>[
+        for (final x in _tracks)
+          if (!x.isServer && x.exists)
+            <String, Object?>{
+              'id': x.id,
+              'path': x.path,
+              'title': x.title,
+              'artist': x.artist,
+            },
+      ];
       final ok = await svc.engineStart(
         trackId: t.id,
         path: t.path,
@@ -1613,6 +1626,7 @@ class MusicPlayerProvider extends ChangeNotifier {
         artist: t.artist,
         positionMs: from.position.inMilliseconds,
         autoplay: from.wasPlaying,
+        tracks: queue,
       );
       if (!ok) unawaited(_rollbackEngine('engineStart 调用失败'));
       return done.future;

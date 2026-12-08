@@ -25,8 +25,10 @@ import 'storage_settings_screen.dart';
 import 'log_console_screen.dart';
 
 /// 「原生播放引擎（实验）」开关显不显示（② UI，2026-12-08）。
-/// ⚠️ 是常量，不是 debug 包判断：验证时改 true 编测试包，**测完改回 false**，true 不许进提交。
-const bool kShowEngineSwitch = false;
+/// ⚠️ 是常量，不是 debug 包判断。③-B（2026-12-08）起正式打开：队列已接上，用户可自行切到 native。
+/// （原说法「测完改回 false，true 不许进提交」只适用于 ③ 队列接上之前。）
+/// 默认引擎仍是 dart（`NativePlaybackStore.ENGINE_DEFAULT`），打开开关不等于替用户切换。
+const bool kShowEngineSwitch = true;
 
 enum _SettingsLockUiState { acquiring, acquired, lockedByOther, unreachable }
 
