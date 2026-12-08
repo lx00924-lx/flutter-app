@@ -9702,77 +9702,143 @@ if %errorlevel% neq 0 (
     return out; // 新的在前
   };
 
+  // 版本标记（2026-12-09 界面重做时加）：用户靠面板左下角这串判断「我看到的是不是新版」。
+  // 优先用环境变量里的 git 短哈希（GIT_SHA / SOURCE_VERSION），再拼上入口文件（生产即 dist/server.cjs）
+  // 的修改时间（≈ 构建时间，UTC）；都拿不到才回落到 SERVER_BOOT_ID。只保留安全字符，直接拼进 HTML。
+  const ADMIN_BUILD_TAG = (() => {
+    const sha = String(process.env.GIT_SHA || process.env.SOURCE_VERSION || "").trim().slice(0, 7);
+    let built = "";
+    try {
+      built = fsSync.statSync(process.argv[1] || "").mtime.toISOString().slice(0, 16).replace("T", " ") + "Z";
+    } catch { built = ""; }
+    const tag = [sha, built].filter(Boolean).join(" · ") || SERVER_BOOT_ID;
+    return tag.replace(/[^\w .:·-]/g, "");
+  })();
+
   /** 面板单页。纯静态 + 前端 fetch，样式手写（不依赖 Tailwind 构建产物）。 */
   const ADMIN_PANEL_HTML = [
     "<!doctype html><html lang=\"zh-CN\"><head>",
     "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
     "<title>LxAI 运维面板</title>",
+    "<meta name='color-scheme' content='light dark'>",
+    // 双主题：在 <style> 之前同步定好 data-theme，避免首屏先按默认色闪一下再切。
+    // 优先 localStorage 里用户手动选过的值；没选过就跟随系统 prefers-color-scheme。只存本地，不加服务端字段。
+    "<script>(function(){var t=null;try{t=localStorage.getItem('lxai_admin_theme')}catch(e){}if(t!=='light'&&t!=='dark'){try{t=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'}catch(e){t='dark'}}document.documentElement.setAttribute('data-theme',t)})()</script>",
     "<style>",
-    ":root{--bg:#0b1220;--card:#131c2e;--line:#243149;--fg:#e6edf7;--dim:#8fa3c0;",
-    "--ok:#3ecf8e;--warn:#e8b84b;--err:#ef6b6b;--accent:#5aa9ff}",
-    "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);",
-    "font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif}",
-    ".wrap{max-width:1100px;margin:0 auto;padding:24px 18px 60px}",
-    "h1{font-size:19px;margin:0 0 4px;font-weight:600}",
-    ".sub{color:var(--dim);font-size:12px;margin-bottom:20px}",
+    // 2026-12-09 界面重做：双主题（白天 / 黑夜），挂在 <html data-theme>。两套是分别调的配色，不是反色。
+    // 新增颜色一律走变量，别在下面写死色值（写死的颜色到另一套主题里会很刺眼）。
+    ":root,[data-theme=dark]{--bg:#070b16;--bg2:#0f1730;--card:rgba(20,29,52,.72);--line:rgba(140,170,240,.14);--fg:#e8eefc;--dim:#8e9dc0;",
+    "--field:#0b1224;--pre:#060a14;--ok:#3ddc97;--warn:#f2c14e;--err:#ff6b7a;--accent:#7c9cff;--accent2:#b47cff;",
+    "--glow1:rgba(124,156,255,.28);--glow2:rgba(180,124,255,.18);--shadow:0 12px 32px rgba(0,0,0,.38);--chip:rgba(124,156,255,.12);color-scheme:dark}",
+    "[data-theme=light]{--bg:#f5f7fc;--bg2:#e6ecf9;--card:rgba(255,255,255,.86);--line:rgba(30,50,110,.11);--fg:#18203a;--dim:#5c6987;",
+    "--field:#f8faff;--pre:#f1f4fb;--ok:#0e9a61;--warn:#b26b00;--err:#d6334a;--accent:#4c66e8;--accent2:#8a55f0;",
+    "--glow1:rgba(76,102,232,.16);--glow2:rgba(138,85,240,.12);--shadow:0 8px 24px rgba(30,50,110,.10);--chip:rgba(76,102,232,.08);color-scheme:light}",
+    "*{box-sizing:border-box}html{min-height:100%}",
+    "body{margin:0;min-height:100vh;color:var(--fg);background:radial-gradient(900px 520px at 0% -10%,var(--glow1),transparent 60%),",
+    "radial-gradient(800px 480px at 100% 0%,var(--glow2),transparent 60%),linear-gradient(180deg,var(--bg),var(--bg2));background-attachment:fixed;",
+    "font:15px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;-webkit-font-smoothing:antialiased;-webkit-tap-highlight-color:transparent}",
+    // 主题切换过渡：只过渡颜色类属性、0.25 秒，够柔和又不拖慢操作
+    "body,.card,input,button,pre,table,th,td,.tag,.theme-btn{transition:background-color .25s ease,color .25s ease,border-color .25s ease,box-shadow .25s ease,transform .15s ease}",
+    ".wrap{max-width:1100px;margin:0 auto;padding:20px 16px 72px}",
+    "h1{font-size:20px;margin:0;font-weight:700;letter-spacing:.01em}",
+    ".sub{color:var(--dim);font-size:12px;margin:6px 0 18px}",
+    // padding-right 给右上角固定的主题按钮让位，避免盖住「退出登录」
+    ".top{display:flex;align-items:center;gap:10px;padding-right:52px;min-height:44px}.brand{display:flex;align-items:center;gap:10px;flex:1;min-width:0}",
+    ".logo{width:56px;height:56px;border-radius:18px;margin:0 auto 14px;display:grid;place-items:center;font-weight:800;font-size:20px;color:#fff;",
+    "background:linear-gradient(135deg,var(--accent),var(--accent2));box-shadow:0 8px 24px var(--glow1);animation:float 6s ease-in-out infinite}",
+    ".logo.sm{width:34px;height:34px;border-radius:11px;font-size:13px;margin:0;animation:none}",
     ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}",
-    ".card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}",
-    ".card h2{font-size:12px;color:var(--dim);margin:0 0 10px;font-weight:500;",
-    "text-transform:uppercase;letter-spacing:.06em}",
-    ".row{display:flex;justify-content:space-between;gap:12px;padding:3px 0;font-size:13px}",
-    ".row span:first-child{color:var(--dim)}.row span:last-child{text-align:right;word-break:break-all}",
+    ".card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 16px;box-shadow:var(--shadow);",
+    "-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);animation:rise .45s ease both}",
+    ".grid .card:nth-child(2){animation-delay:.05s}.grid .card:nth-child(3){animation-delay:.1s}.grid .card:nth-child(4){animation-delay:.15s}.grid .card:nth-child(5){animation-delay:.2s}",
+    ".card h2{font-size:11px;color:var(--dim);margin:0 0 10px;font-weight:600;text-transform:uppercase;letter-spacing:.08em}",
+    ".row{display:flex;justify-content:space-between;gap:12px;padding:4px 0;font-size:13px;border-top:1px dashed var(--line)}.card h2+.row{border-top:0}",
+    ".row span:first-child{color:var(--dim)}.row span:last-child{text-align:right;word-break:break-all;font-variant-numeric:tabular-nums}",
     ".ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--err)}",
-    ".dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}",
-    "pre{background:#0a0f1a;border:1px solid var(--line);border-radius:10px;padding:12px;",
-    "overflow:auto;max-height:420px;font:12px/1.55 ui-monospace,Consolas,monospace;margin:0;",
-    "white-space:pre-wrap;word-break:break-all}",
-    "button{background:var(--accent);color:#04121f;border:0;border-radius:8px;padding:9px 16px;",
-    "font-size:14px;font-weight:600;cursor:pointer}button:disabled{opacity:.5;cursor:default}",
-    "input{background:#0a0f1a;border:1px solid var(--line);border-radius:8px;color:var(--fg);",
-    "padding:10px 12px;font-size:14px;width:100%}",
+    ".dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;box-shadow:0 0 0 3px var(--chip);animation:pulse 2s ease-in-out infinite}",
+    "pre{background:var(--pre);border:1px solid var(--line);border-radius:14px;padding:12px;",
+    "overflow:auto;max-height:420px;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;margin:0;white-space:pre-wrap;word-break:break-all}",
+    "button{font:inherit;font-size:14px;font-weight:600;border:0;border-radius:12px;padding:10px 16px;cursor:pointer;color:var(--fg);background:var(--chip)}",
+    "button:active{transform:scale(.97)}button:disabled{opacity:.55;cursor:default}",
+    ".primary{color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2));box-shadow:0 6px 18px var(--glow1)}",
+    ".primary:hover{box-shadow:0 8px 24px var(--glow1);transform:translateY(-1px)}.block{width:100%;padding:13px 16px;font-size:15px}",
+    ".ghost{background:transparent;border:1px solid var(--line);color:var(--dim)}.ghost:hover{color:var(--fg);border-color:var(--accent)}",
+    ".sm{padding:6px 12px;font-size:12px;border-radius:10px}",
+    "label{display:block;font-size:12px;color:var(--dim);margin:0 0 6px 2px}",
+    // 16px：低于 16px 时 iOS Safari 聚焦输入框会自动放大页面
+    "input{background:var(--field);border:1px solid var(--line);border-radius:12px;color:var(--fg);padding:12px 14px;font-size:16px;width:100%;outline:none}",
+    "input:focus{border-color:var(--accent);box-shadow:0 0 0 4px var(--chip)}input::placeholder{color:var(--dim);opacity:.7}",
+    // 口令框伪装成圆点（见下方 #pwd 的说明）：不是 type=password，系统就不会把它当密码字段套浮层
+    ".secret{-webkit-text-security:disc}",
     // 2026-12-09 移动端修正：Android Chrome 对 autocomplete=current-password 的框套 :-webkit-autofill
     // 浅色背景，普通 background 盖不住，只能用 inset box-shadow 铺满；文字色也得用
     // -webkit-text-fill-color 覆盖，否则填入的字是黑的。不用 autocomplete=off（现代 Chrome 会忽略）。
     // 桌面端未触发 autofill 时这些规则不生效，表现不变。
+    // 2026-12-09 界面重做时修正：实测这条盖不住手机上的白框 —— 那是系统级 Autofill 浮层，不归页面 CSS 管；
+    // 口令框已改为 type=text 绕开（见 #pwd）。这条规则保留，兜底浏览器自身的 autofill 底色，色值改走 var(--field) 以适配双主题。
     "input:-webkit-autofill,input:-webkit-autofill:hover,input:-webkit-autofill:focus{",
-    "-webkit-box-shadow:0 0 0 1000px #0a0f1a inset;box-shadow:0 0 0 1000px #0a0f1a inset;",
+    "-webkit-box-shadow:0 0 0 1000px var(--field) inset;box-shadow:0 0 0 1000px var(--field) inset;",
     "-webkit-text-fill-color:var(--fg);caret-color:var(--fg);transition:background-color 9999s ease-out 0s}",
-    ".login{max-width:340px;margin:14vh auto}.login .card{padding:22px}",
-    ".login h1{text-align:center;margin-bottom:6px}",
-    ".login .sub{text-align:center;margin-bottom:18px}",
-    ".field{margin-bottom:12px}.err-msg{color:var(--err);font-size:13px;min-height:20px;margin-top:10px}",
-    ".hidden{display:none}.bar{display:flex;gap:10px;align-items:center;margin:18px 0 8px}",
-    ".bar h2{font-size:13px;margin:0;color:var(--dim);font-weight:500;flex:1}",
-    ".tag{background:#1b2942;border:1px solid var(--line);border-radius:999px;padding:2px 9px;",
-    "font-size:11px;color:var(--dim)}",
+    ".login{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 18px}",
+    ".login-card{width:100%;max-width:380px;padding:28px 22px 22px;border-radius:22px}",
+    ".login h1{text-align:center}.login .sub{text-align:center;margin-bottom:22px}",
+    ".field{margin-bottom:14px}.err-msg{color:var(--err);font-size:13px;min-height:20px;margin-top:12px;text-align:center}",
+    ".hidden{display:none!important}.bar{display:flex;gap:10px;align-items:center;margin:24px 0 10px}",
+    ".bar h2{font-size:14px;margin:0;font-weight:650;flex:1}",
+    ".tag{background:var(--chip);border:1px solid var(--line);border-radius:999px;padding:2px 10px;font-size:11px;color:var(--dim)}",
     // 二期：用户 / 槽位 / 桥接表格与危险按钮
-    "table{width:100%;border-collapse:collapse;font-size:12px;background:var(--card);border:1px solid var(--line);border-radius:10px}",
-    "th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left}th{color:var(--dim);font-weight:500}",
-    ".danger{background:var(--err);color:#fff;padding:4px 10px;font-size:12px}",
+    // （重做时补：表格外包一层横向滚动，手机上列多时左右滑，不把整页撑宽）
+    ".tbl-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;border-radius:14px}",
+    "table{width:100%;min-width:560px;border-collapse:separate;border-spacing:0;font-size:12px;background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}",
+    "th,td{border-bottom:1px solid var(--line);padding:8px 10px;text-align:left;white-space:nowrap}th{color:var(--dim);font-weight:600;background:var(--chip)}tr:last-child td{border-bottom:0}",
+    ".danger{background:var(--err);color:#fff;padding:5px 11px;font-size:12px;border-radius:9px}",
+    ".theme-btn{position:fixed;top:12px;right:12px;z-index:20;width:42px;height:42px;padding:0;border-radius:50%;font-size:18px;line-height:42px;",
+    "background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}",
+    ".theme-btn:hover{transform:rotate(-15deg)}",
+    // 版本标记：极小、半透明、不可点，只给人核对「看到的是不是新版」
+    ".ver{position:fixed;left:10px;bottom:6px;font:10px/1 ui-monospace,Menlo,Consolas,monospace;color:var(--dim);opacity:.5;pointer-events:none;z-index:5}",
+    "@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}",
+    "@keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-4px)}}",
+    "@keyframes pulse{0%,100%{opacity:1}50%{opacity:.45}}",
+    "@media (max-width:600px){.wrap{padding:14px 12px 64px}.grid{grid-template-columns:1fr}h1{font-size:18px}}",
+    "@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}",
     "</style></head><body>",
-    "<div id=\"login\" class=\"login\"><div class=\"card\">",
-    "<h1>LxAI 运维面板</h1><div class=\"sub\">输入管理口令进入</div>",
-    "<div class=\"field\"><input id=\"pwd\" type=\"password\" placeholder=\"管理口令\" autocomplete=\"current-password\"></div>",
+    "<button id='themeBtn' class='theme-btn' type='button' aria-label='切换主题'></button>",
+    "<div id='login' class='login'><div class='card login-card'>",
+    "<div class='logo'>Lx</div>",
+    "<h1>LxAI 运维面板</h1><div class='sub'>输入管理口令进入</div>",
+    // 2026-12-09 白框修正：手机上口令框被浅色矩形 + 橙色手柄填满，是 Android 系统级 Autofill（密码管理器）
+    // 对「密码字段」画的浮层，页面 CSS 管不到（动态码框不是密码字段所以没事）。不和系统 UI 硬碰：
+    // 改成 type=text + -webkit-text-security:disc 显示圆点，name 不含 password、autocomplete=off，
+    // 再加几个主流密码管理器的忽略标记。⚠️ 别改回 type=password，白框会回来。
+    "<div class='field'><label for='pwd'>管理口令</label><input id='pwd' class='secret' type='text' name='lxai-admin-key' placeholder='••••••••' autocomplete='off' autocapitalize='off' autocorrect='off' spellcheck='false' data-lpignore='true' data-1p-ignore='true' data-form-type='other'></div>",
     // 远程访问时必填；本机访问服务端不校验，留空即可
-    "<div class=\"field\"><input id=\"totp\" inputmode=\"numeric\" maxlength=\"6\" placeholder=\"动态验证码（远程访问必填）\" autocomplete=\"one-time-code\"></div>",
-    "<button id=\"loginBtn\" style=\"width:100%\">进入</button>",
-    "<div id=\"loginErr\" class=\"err-msg\"></div></div></div>",
-    "<div id=\"panel\" class=\"wrap hidden\">",
+    "<div class='field'><label for='totp'>动态验证码</label><input id='totp' inputmode='numeric' maxlength='6' placeholder='远程访问必填' autocomplete='one-time-code'></div>",
+    "<button id='loginBtn' class='primary block'>进入</button>",
+    "<div id='loginErr' class='err-msg'></div></div></div>",
+    "<div id='panel' class='wrap hidden'>",
     // 2026-12-09：「退出登录」挪到右上角（原来藏在日志栏「刷新」旁边，不显眼）
-    "<div style=\"display:flex;align-items:center;gap:10px\"><h1 style=\"flex:1\">LxAI 运维面板</h1>",
-    "<button id=\"logout\" style=\"padding:5px 12px;font-size:12px;background:#243149;color:#8fa3c0\">退出登录</button></div>",
-    "<div class=\"sub\" id=\"meta\">加载中…</div>",
-    "<div class=\"grid\" id=\"cards\"></div>",
-    "<div class=\"bar\"><h2>最近日志</h2><span class=\"tag\" id=\"logTag\"></span>",
-    "<button id=\"refresh\" style=\"padding:5px 12px;font-size:12px\">刷新</button></div>",
-    "<pre id=\"logs\">加载中…</pre>",
+    "<header class='top'><div class='brand'><span class='logo sm'>Lx</span><h1>LxAI 运维面板</h1></div>",
+    "<button id='logout' class='ghost sm'>退出登录</button></header>",
+    "<div class='sub' id='meta'>加载中…</div>",
+    "<div class='grid' id='cards'></div>",
+    "<div class='bar'><h2>最近日志</h2><span class='tag' id='logTag'></span>",
+    "<button id='refresh' class='primary sm'>刷新</button></div>",
+    "<pre id='logs'>加载中…</pre>",
     // 二期：用户、槽位、桥接、审计
-    "<div class=\"bar\"><h2>用户</h2></div><div id=\"users\">加载中…</div>",
-    "<div class=\"bar\"><h2>登录槽位</h2></div><div id=\"slots\">加载中…</div>",
-    "<div class=\"bar\"><h2>桥接连接</h2></div><div id=\"bridges\">加载中…</div>",
-    "<div class=\"bar\"><h2>运维审计（最近 50 条）</h2></div><pre id=\"audit\">加载中…</pre></div>",
+    "<div class='bar'><h2>用户</h2></div><div id='users' class='tbl-wrap'>加载中…</div>",
+    "<div class='bar'><h2>登录槽位</h2></div><div id='slots' class='tbl-wrap'>加载中…</div>",
+    "<div class='bar'><h2>桥接连接</h2></div><div id='bridges' class='tbl-wrap'>加载中…</div>",
+    "<div class='bar'><h2>运维审计（最近 50 条）</h2></div><pre id='audit'>加载中…</pre></div>",
+    "<div class='ver'>build " + ADMIN_BUILD_TAG + "</div>",
     "<script>",
     "var $=function(id){return document.getElementById(id)};",
+    // 主题按钮：手动切换后写 localStorage 记住；没手动选过时继续跟随系统变化
+    "(function(){var b=$('themeBtn'),r=document.documentElement;",
+    "function sync(){var d=r.getAttribute('data-theme')==='dark';b.textContent=d?'☀':'☾';b.title=d?'切换到白天':'切换到黑夜'}",
+    "b.onclick=function(){var n=r.getAttribute('data-theme')==='dark'?'light':'dark';r.setAttribute('data-theme',n);try{localStorage.setItem('lxai_admin_theme',n)}catch(e){}sync()};",
+    "try{matchMedia('(prefers-color-scheme: light)').addEventListener('change',function(e){var s=null;try{s=localStorage.getItem('lxai_admin_theme')}catch(x){}if(s)return;r.setAttribute('data-theme',e.matches?'light':'dark');sync()})}catch(e){}",
+    "sync()})();",
     "function fmtDur(s){var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);",
     "return (d?d+' 天 ':'')+(h?h+' 小时 ':'')+m+' 分'}",
     "function row(k,v,cls){return '<div class=\"row\"><span>'+k+'</span><span class=\"'+(cls||'')+'\">'+v+'</span></div>'}",
@@ -9836,6 +9902,7 @@ if %errorlevel% neq 0 (
     "  .catch(function(e){$('loginBtn').disabled=false;$('loginErr').textContent='网络错误：'+e.message})",
     "};",
     "$('pwd').onkeydown=function(e){if(e.key==='Enter')$('loginBtn').click()};",
+    "$('totp').onkeydown=function(e){if(e.key==='Enter')$('loginBtn').click()};",
     "$('refresh').onclick=function(){loadStatus();loadLogs();loadUsers();loadAudit()};",
     "$('logout').onclick=function(){",
     // 失败也回登录页并清空输入框：服务端会话照样会在 30 分钟后自然过期
@@ -9866,6 +9933,13 @@ if %errorlevel% neq 0 (
     }
     return next();
   };
+  // 2026-12-09：/admin 与 /api/admin/* 一律 no-store —— 面板 HTML 和接口数据都不许被浏览器 / Cloudflare 缓存，
+  // 否则改完界面用户看到的还是旧版（面板左下角的版本标记就是拿来核对这一点的）。
+  // 挂在访问门之前，所以 404 / 503 也带这个头。
+  app.use(["/admin", "/api/admin"], (_req: any, res: any, next: any) => {
+    res.setHeader("Cache-Control", "no-store");
+    next();
+  });
   app.use(["/admin", "/api/admin"], adminGate);
 
   app.get("/admin", (_req, res) => {
