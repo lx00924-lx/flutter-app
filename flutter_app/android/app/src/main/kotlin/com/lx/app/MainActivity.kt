@@ -117,6 +117,8 @@ class MainActivity: FlutterActivity() {
                             path,
                             call.argument<String>("title") ?: "",
                             call.argument<String>("artist") ?: "",
+                            // 快照 trackKey 用 track.id，不用 path（2026-12-08）。
+                            trackId = call.argument<String>("trackId") ?: "",
                         )
                         // 交棒那一轮不写：Dart 冷启动第一次报的位置通常是 0，会盖掉原生刚存的位置。
                         if (handoffPos == null) {

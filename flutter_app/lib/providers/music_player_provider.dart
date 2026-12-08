@@ -492,6 +492,13 @@ class MusicPlayerProvider extends ChangeNotifier {
     // 原生交棒回 Dart（C1 阶段 1）：从原生停下的那一秒接着放。
     MusicNotificationService.instance.onNativeHandoff =
         (path, pos) => unawaited(handleNativeHandoff(path, pos));
+    // ① 反向通道（2026-12-08）：这一笔**只打日志**，不抄值、不 notifyListeners、不回写原生。
+    // 原因：Dart 还没有「引擎模式」缓存（放 ② UI），无法判断该不该抄；而强停后打开 App
+    // 的那一两帧正是 owner=NATIVE，交棒前还会推最后一帧 owner=NATIVE + isPlaying=false ——
+    // 抄了就和 just_audio 打架。② UI 那一笔按引擎模式挡掉这些帧后再抄值。
+    MusicNotificationService.instance.onStateSnapshot = (s) => debugPrint(
+        '[Music] 快照 owner=${s.owner} trackKey=${s.trackKey} '
+        'isPlaying=${s.isPlaying} positionMs=${s.positionMs}');
     await MusicWidgetService.instance.init();
     await DesktopLyricsService.instance.init();
     // 恢复「上次在放的那首」，但**不自动播** —— 冷启动后应该是
@@ -1828,6 +1835,8 @@ class MusicPlayerProvider extends ChangeNotifier {
       // 封面只在**开了开关且真拿到图**时才传。传空会让 kotlin 侧白解码一次。
       artwork: s.musicNotificationArtwork ? _artworkBytes : null,
       path: nativePath,
+      // 与 path 同规则：只有 Android 本地曲目才带，原生快照的 trackKey 就是它。
+      trackId: nativePath != null ? track?.id : null,
       forceSync: force,
     ));
     // 「词」按钮的开关状态 —— 只影响那颗按钮的图标，不影响正文。
@@ -2094,6 +2103,7 @@ class MusicPlayerProvider extends ChangeNotifier {
     }
     MusicNotificationService.instance.onCommand = null;
     MusicNotificationService.instance.onNativeHandoff = null;
+    MusicNotificationService.instance.onStateSnapshot = null;
     // 浮窗是原生 View，**不属于这个 widget 树**，provider 销毁不会连带收掉它。
     // 不收的话：热重载 / 退出登录换账号之后，桌面上会永久挂着一行停住不动的歌词，
     // 而且新 provider 的 `_lastText` 是空串，得等下一句歌词才会重新接管它。

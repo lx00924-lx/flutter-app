@@ -19,6 +19,9 @@ import io.flutter.plugin.common.MethodChannel
  * ⚠️ 不要在这里放播放器逻辑。方案 B（用户 2026-11-29 拍板）就是
  * 「原生只管界面和事件，播放只有一个真相源，在 Dart 的 MusicPlayerProvider 里」。
  * 一旦原生也开始持有播放状态，就会出现「通知栏显示在放、实际没声音」这种双真相。
+ *
+ * （2026-12-08 补：以上是 engine=dart 时的分工。engine=native 时真相在服务里，
+ * 服务经 [pushSnapshot] 把状态推给 Dart，Dart 只读不回写。）
  */
 object MusicNotificationBridge {
 
@@ -184,6 +187,25 @@ object MusicNotificationBridge {
                 ch.invokeMethod(METHOD_COMMAND, payload)
             } catch (e: Exception) {
                 Log.w(TAG, "回传命令 $command 失败: ${e.localizedMessage}")
+            }
+        }
+    }
+
+    /** 原生 → Dart 的状态快照方法名（不是 CMD_*，不参与 music_command_test 的交叉核对）。 */
+    const val METHOD_SNAPSHOT = "onStateSnapshot"
+
+    /**
+     * ① 反向通道：服务持有的状态推给 Dart。
+     * channel 为空（引擎不在）**静默 return** —— saveTick 每秒调一次，记日志会刷屏；
+     * 强停续播靠 SP 落盘，不靠这条。post 到主线程：调用方不保证在主线程。
+     */
+    fun pushSnapshot(snapshot: Map<String, Any?>) {
+        val ch = channel ?: return
+        Handler(Looper.getMainLooper()).post {
+            try {
+                ch.invokeMethod(METHOD_SNAPSHOT, snapshot)
+            } catch (e: Exception) {
+                Log.w(TAG, "推送状态快照失败: ${e.localizedMessage}")
             }
         }
     }

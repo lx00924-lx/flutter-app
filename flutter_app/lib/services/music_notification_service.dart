@@ -60,6 +60,74 @@ const List<String> kMusicCommands = <String>[
 /// 上面那组的查表版（判断"这个命令认不认识"用）。
 final Set<String> kMusicCommandSet = Set<String>.unmodifiable(kMusicCommands);
 
+/// 原生播放服务推来的状态快照（① 反向通道，2026-12-08）。不可变。
+///
+/// ⚠️ [index] = -1、[queueVersion] = 0 是「③ 队列未实现」的占位，**不是无效包**，别丢。
+class MusicEngineSnapshot {
+  const MusicEngineSnapshot({
+    required this.owner,
+    required this.index,
+    required this.isPlaying,
+    required this.positionMs,
+    required this.durationMs,
+    required this.trackKey,
+    required this.shuffle,
+    required this.repeatMode,
+    required this.queueVersion,
+  });
+
+  /// `NONE` / `DART` / `NATIVE`（Kotlin `PlaybackOwner.name`）。
+  final String owner;
+  final int index;
+  final bool isPlaying;
+  final int positionMs;
+  final int durationMs;
+
+  /// Dart 侧的 `track.id`（不是路径）。
+  final String trackKey;
+  final bool shuffle;
+
+  /// `all` / `one` / `off`，与 `MusicRepeatMode.name` 一致。
+  final String repeatMode;
+  final int queueVersion;
+
+  /// 字段缺失或类型不对返回 null（调用方只记 WARN，不往下传）。
+  static MusicEngineSnapshot? tryParse(Object? raw) {
+    if (raw is! Map) return null;
+    final owner = raw['owner'];
+    final index = raw['index'];
+    final isPlaying = raw['isPlaying'];
+    final positionMs = raw['positionMs'];
+    final durationMs = raw['durationMs'];
+    final trackKey = raw['trackKey'];
+    final shuffle = raw['shuffle'];
+    final repeatMode = raw['repeatMode'];
+    final queueVersion = raw['queueVersion'];
+    if (owner is! String ||
+        index is! num ||
+        isPlaying is! bool ||
+        positionMs is! num ||
+        durationMs is! num ||
+        trackKey is! String ||
+        shuffle is! bool ||
+        repeatMode is! String ||
+        queueVersion is! num) {
+      return null;
+    }
+    return MusicEngineSnapshot(
+      owner: owner,
+      index: index.toInt(),
+      isPlaying: isPlaying,
+      positionMs: positionMs.toInt(),
+      durationMs: durationMs.toInt(),
+      trackKey: trackKey,
+      shuffle: shuffle,
+      repeatMode: repeatMode,
+      queueVersion: queueVersion.toInt(),
+    );
+  }
+}
+
 /// 通知栏音乐控件（Android）。
 ///
 /// 分工很明确：
@@ -125,7 +193,18 @@ class MusicNotificationService {
   }
 
   Future<Object?> _handleNativeCall(MethodCall call) async {
-    if (call.method != 'onMusicCommand') return null;
+    // ⚠️ 用 if / else if，别改 switch —— switch 漏 case 会静默吞掉（2026-12-08）。
+    if (call.method == 'onStateSnapshot') {
+      final snap = MusicEngineSnapshot.tryParse(call.arguments);
+      if (snap == null) {
+        debugPrint('[MusicNotification][WARN] 快照字段缺失或类型不对，丢弃: ${call.arguments}');
+      } else {
+        onStateSnapshot?.call(snap);
+      }
+      return null;
+    } else if (call.method != 'onMusicCommand') {
+      return null;
+    }
     final raw = call.arguments;
     String command = '';
     Object? arg;
@@ -184,6 +263,7 @@ class MusicNotificationService {
     required int positionMs,
     Uint8List? artwork,
     String? path,
+    String? trackId,
     bool forceSync = false,
   }) async {
     if (!_available) return;
@@ -211,6 +291,9 @@ class MusicNotificationService {
         if (artwork != null && artwork.isNotEmpty) 'artwork': artwork,
         // 只有 Android 本地曲目才带真实磁盘路径：原生据此在强停后续播（saveTrack）。
         if (path != null && path.isNotEmpty) 'path': path,
+        // 与 path 同规则：只有本地曲目才带。原生存为 lastTrackId，快照 trackKey 取它。
+        if (path != null && path.isNotEmpty && trackId != null && trackId.isNotEmpty)
+          'trackId': trackId,
       });
       // 交棒（C1 阶段 1）：原生刚把播放让回来，带回了停下的位置和曲目路径。
       if (res is Map) {
@@ -229,6 +312,9 @@ class MusicNotificationService {
 
   /// 原生交棒回 Dart 时调用（由 provider 挂上）。参数：曲目路径、原生停下的位置。
   void Function(String path, Duration position)? onNativeHandoff;
+
+  /// ① 反向通道：服务推来的状态快照（2026-12-08）。订阅方**只读**，绝不回写原生。
+  void Function(MusicEngineSnapshot snapshot)? onStateSnapshot;
 
   /// 把**桌面歌词开关的当前状态**推给原生，让「词」按钮显示成开/关。
   ///

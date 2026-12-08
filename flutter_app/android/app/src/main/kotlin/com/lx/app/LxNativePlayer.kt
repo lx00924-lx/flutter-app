@@ -28,6 +28,8 @@ enum class PlaybackOwner { NONE, DART, NATIVE }
  * - engineMode：用户选的播放引擎（dart | native）。**只由 Dart 经 setEngineMode 写**，原生只读；
  *   放在原生自己的 SP 里，强停后服务也读得到，且不参与云端设置同步（设备本地的应急开关）。
  * - lastPath / lastTitle / lastArtist：Dart 每次 sync 本地曲目时写入。
+ * - lastTrackId（2026-12-08 补）：Dart 的 track.id，与 path 同时写入；快照的 trackKey 取它，
+ *   path 只留给 Uri.fromFile 与 lastPath，不当身份用。
  *   强停后原生只剩这些，标题必须有，否则通知一片空白；封面不存。
  * - lastPositionMs：原生停下 / 交棒时写，交棒给 Dart 时读。
  *
@@ -41,6 +43,7 @@ object NativePlaybackStore {
     private const val K_ARTIST = "last_artist"
     private const val K_POS = "last_position_ms"
     private const val K_ENGINE = "engine_mode"
+    private const val K_TRACK_ID = "last_track_id"
 
     const val ENGINE_DART = "dart"
     const val ENGINE_NATIVE = "native"
@@ -75,9 +78,10 @@ object NativePlaybackStore {
         sp(ctx).edit().putString(K_OWNER, owner.name).commit()
     }
 
-    fun saveTrack(ctx: Context, path: String, title: String, artist: String) {
+    fun saveTrack(ctx: Context, path: String, title: String, artist: String, trackId: String = "") {
         sp(ctx).edit()
             .putString(K_PATH, path)
+            .putString(K_TRACK_ID, trackId)
             .putString(K_TITLE, title)
             .putString(K_ARTIST, artist)
             .commit()
@@ -90,6 +94,7 @@ object NativePlaybackStore {
     }
 
     fun lastPath(ctx: Context): String = sp(ctx).getString(K_PATH, "") ?: ""
+    fun lastTrackId(ctx: Context): String = sp(ctx).getString(K_TRACK_ID, "") ?: ""
     fun lastArtist(ctx: Context): String = sp(ctx).getString(K_ARTIST, "") ?: ""
     fun lastPositionMs(ctx: Context): Long = sp(ctx).getLong(K_POS, 0L)
 
@@ -127,6 +132,8 @@ class LxNativePlayer(
     private val saveTick = object : Runnable {
         override fun run() {
             NativePlaybackStore.savePosition(app, positionMs, async = true)
+            // ① 反向通道：位置按 1 秒节流顺带推给 Dart。只推快照、不走 publish() —— 否则每秒重画一次通知。
+            pushSnapshot()
             handler.postDelayed(this, SAVE_INTERVAL_MS)
         }
     }
@@ -153,6 +160,16 @@ class LxNativePlayer(
                 if (state == Player.STATE_ENDED) {
                     NativePlaybackStore.savePosition(app, 0L)
                 }
+                publish()
+            }
+            // ① 反向通道（2026-12-08）：换歌 / 随机 / 循环变化都立即推（换歌本来也该重画通知）。
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                publish()
+            }
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                publish()
+            }
+            override fun onRepeatModeChanged(repeatMode: Int) {
                 publish()
             }
             override fun onPlayerError(error: PlaybackException) {
@@ -228,5 +245,35 @@ class LxNativePlayer(
         val d = player.duration
         MusicNotificationBridge.durationMs = if (d == C.TIME_UNSET) 0L else d
         onStateChanged()
+        pushSnapshot()
+    }
+
+    /**
+     * ① 反向通道：把服务持有的状态推给 Dart（引擎不在时 bridge 内部静默跳过）。
+     *
+     * ⚠️ index = -1、queueVersion = 0 是占位：③ 队列落地前服务里没有队列，**不是无效包**。
+     * ⚠️ stop() 会经 publish() 推出最后一帧 owner=NATIVE + isPlaying=false（交棒前那一帧），
+     * Dart 侧不许抄它，否则会打乱 Dart 自己的播放状态 —— 由 ② UI 那一笔按引擎模式挡掉。
+     */
+    private fun pushSnapshot() {
+        val d = player.duration
+        MusicNotificationBridge.pushSnapshot(
+            mapOf(
+                "owner" to NativePlaybackStore.owner(app).name,
+                "index" to -1,
+                "isPlaying" to player.isPlaying,
+                "positionMs" to positionMs,
+                "durationMs" to (if (d == C.TIME_UNSET) 0L else d),
+                "trackKey" to NativePlaybackStore.lastTrackId(app),
+                "shuffle" to player.shuffleModeEnabled,
+                // 名字与 Dart 的 enum MusicRepeatMode { all, one, off } 的 .name 一致。
+                "repeatMode" to when (player.repeatMode) {
+                    Player.REPEAT_MODE_ONE -> "one"
+                    Player.REPEAT_MODE_ALL -> "all"
+                    else -> "off"
+                },
+                "queueVersion" to 0,
+            )
+        )
     }
 }
