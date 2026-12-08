@@ -94,7 +94,9 @@ class MainActivity: FlutterActivity() {
                 if (engineNative ||
                     call.method == "isSupported" ||
                     call.method == "savePosition" ||
-                    call.method == "setEngineMode") null
+                    call.method == "setEngineMode" ||
+                    call.method == "getEngineMode" ||
+                    call.method == "engineCommand") null
                 else MusicPlaybackService.handoffToDart(this)
             when (call.method) {
                 "isSupported" -> result.success(true)
@@ -194,6 +196,20 @@ class MainActivity: FlutterActivity() {
                         else NotificationCompat.VISIBILITY_SECRET
                     MusicPlaybackService.refresh(this)
                     result.success(true)
+                }
+                "getEngineMode" -> {
+                    // Dart 启动时读一次进内存缓存；真相仍在原生 SP。
+                    result.success(NativePlaybackStore.engineMode(this))
+                }
+                "engineCommand" -> {
+                    // engine=native 时 App 界面按钮的遥控转发（2026-12-08）。命令值沿用 CMD_*，不另起一套。
+                    val cmd = call.argument<String>("command") ?: ""
+                    if (cmd.isBlank()) {
+                        result.success(false)
+                    } else {
+                        MusicPlaybackService.nativeCommand(this, cmd, call.argument<Any>("arg"))
+                        result.success(true)
+                    }
                 }
                 "setEngineMode" -> {
                     // 用户意图的唯一来源是 Dart；原生只读（见 NativePlaybackStore.engineMode）。

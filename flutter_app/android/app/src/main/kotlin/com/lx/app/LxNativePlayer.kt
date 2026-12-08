@@ -217,7 +217,21 @@ class LxNativePlayer(
         NativePlaybackStore.savePosition(app, positionMs)
     }
 
-    fun toggle() = if (player.isPlaying) pause() else play()
+    /**
+     * 播完（STATE_ENDED）后再按：先回到 0 再放，与 Dart 侧 togglePlayPause 语义一致（2026-12-08）。
+     * ⚠️ repeatMode 为 ONE / ALL 时 ExoPlayer 根本不会进 STATE_ENDED，
+     * 所以 seekTo(0) 只发生在「当前队列播完且不循环」这一种情况，不是每次都从头。
+     */
+    fun toggle() {
+        when {
+            player.isPlaying -> pause()
+            player.playbackState == Player.STATE_ENDED -> {
+                player.seekTo(0L)
+                play()
+            }
+            else -> play()
+        }
+    }
 
     fun seek(ms: Long) {
         player.seekTo(ms.coerceAtLeast(0L))
@@ -229,7 +243,8 @@ class LxNativePlayer(
         val pos = positionMs
         NativePlaybackStore.savePosition(app, pos)
         player.stop()
-        publish()
+        // ⚠️ 必须传进来时的 pos：ExoPlayer stop() 后 currentPosition 归零，读 getter 会推出 positionMs=0。
+        publish(pos)
         return pos
     }
 
@@ -239,13 +254,13 @@ class LxNativePlayer(
     }
 
     /** 把原生状态写回 bridge 的显示字段，再让服务重画通知 / MediaSession。 */
-    private fun publish() {
+    private fun publish(pos: Long = positionMs) {
         MusicNotificationBridge.isPlaying = player.isPlaying
-        MusicNotificationBridge.positionMs = positionMs
+        MusicNotificationBridge.positionMs = pos
         val d = player.duration
         MusicNotificationBridge.durationMs = if (d == C.TIME_UNSET) 0L else d
         onStateChanged()
-        pushSnapshot()
+        pushSnapshot(pos)
     }
 
     /**
@@ -255,14 +270,14 @@ class LxNativePlayer(
      * ⚠️ stop() 会经 publish() 推出最后一帧 owner=NATIVE + isPlaying=false（交棒前那一帧），
      * Dart 侧不许抄它，否则会打乱 Dart 自己的播放状态 —— 由 ② UI 那一笔按引擎模式挡掉。
      */
-    private fun pushSnapshot() {
+    private fun pushSnapshot(pos: Long = positionMs) {
         val d = player.duration
         MusicNotificationBridge.pushSnapshot(
             mapOf(
                 "owner" to NativePlaybackStore.owner(app).name,
                 "index" to -1,
                 "isPlaying" to player.isPlaying,
-                "positionMs" to positionMs,
+                "positionMs" to pos,
                 "durationMs" to (if (d == C.TIME_UNSET) 0L else d),
                 "trackKey" to NativePlaybackStore.lastTrackId(app),
                 "shuffle" to player.shuffleModeEnabled,

@@ -77,6 +77,16 @@ class MusicPlayerProvider extends ChangeNotifier {
   double _volume = 1.0;
   MusicRepeatMode _repeatMode = MusicRepeatMode.all;
   bool _shuffle = false;
+
+  /// 播放引擎的内存缓存（`'dart'` | `'native'`，2026-12-08）。**真相在原生 SP**，
+  /// 这里只负责显示和同步判断，不走 channel 往返。init 时读一次；写入口在 ② UI 那一笔。
+  /// ⚠️ 默认值必须是 'dart'。测试 native 路径时可临时改，**绝不能进提交**。
+  String _engineMode = 'dart';
+  bool get _isNativeEngine => _engineMode == 'native';
+
+  /// engine=native 时把界面按钮转给原生。状态不在这里改，等快照回来再抄。
+  Future<void> _forwardToEngine(String command, [Object? arg]) =>
+      MusicNotificationService.instance.engineCommand(command, arg: arg);
   bool _initialized = false;
   bool _busy = false;
 
@@ -488,17 +498,17 @@ class MusicPlayerProvider extends ChangeNotifier {
     }
 
     await MusicNotificationService.instance.init();
+    // 引擎模式只在这里读一次进缓存（2026-12-08）。
+    _engineMode = await MusicNotificationService.instance.getEngineMode();
     MusicNotificationService.instance.onCommand = _handleNotificationCommand;
     // 原生交棒回 Dart（C1 阶段 1）：从原生停下的那一秒接着放。
     MusicNotificationService.instance.onNativeHandoff =
         (path, pos) => unawaited(handleNativeHandoff(path, pos));
-    // ① 反向通道（2026-12-08）：这一笔**只打日志**，不抄值、不 notifyListeners、不回写原生。
-    // 原因：Dart 还没有「引擎模式」缓存（放 ② UI），无法判断该不该抄；而强停后打开 App
-    // 的那一两帧正是 owner=NATIVE，交棒前还会推最后一帧 owner=NATIVE + isPlaying=false ——
-    // 抄了就和 just_audio 打架。② UI 那一笔按引擎模式挡掉这些帧后再抄值。
-    MusicNotificationService.instance.onStateSnapshot = (s) => debugPrint(
-        '[Music] 快照 owner=${s.owner} trackKey=${s.trackKey} '
-        'isPlaying=${s.isPlaying} positionMs=${s.positionMs}');
+    // ① 反向通道（2026-12-08）：抄值只在 [_onEngineSnapshot] 的三条件下做，绝不回写原生。
+    // （2026-12-08 修正：原先这一笔「只打日志」。现在有了引擎模式缓存，可以判断该不该抄。）
+    // 强停后打开 App 的那一两帧正是 owner=NATIVE，交棒前还会推最后一帧 owner=NATIVE + isPlaying=false ——
+    // engine=dart 时抄了就和 just_audio 打架，所以第一条件就是 engine=native。
+    MusicNotificationService.instance.onStateSnapshot = _onEngineSnapshot;
     await MusicWidgetService.instance.init();
     await DesktopLyricsService.instance.init();
     // 恢复「上次在放的那首」，但**不自动播** —— 冷启动后应该是
@@ -916,6 +926,12 @@ class MusicPlayerProvider extends ChangeNotifier {
   Future<void> togglePlayPause() async {
     // 没有当前歌（首次使用 / 刚切账号）：保持空状态，不再随手播曲库第一首。
     if (currentTrack == null) return;
+    // engine=native：直接转 CMD_TOGGLE，由 ExoPlayer 自己判断在不在播（含播完从头），
+    // 不依赖 Dart 的 _playing —— 刚切到 native、快照还没回来时 _playing 是旧值，会调反。
+    if (_isNativeEngine) {
+      unawaited(_forwardToEngine(kCmdToggle));
+      return;
+    }
     if (_playing) {
       await pause();
     } else if (_processing == ProcessingState.completed) {
@@ -929,6 +945,10 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   Future<void> play() async {
     _clearError();
+    if (_isNativeEngine) {
+      unawaited(_forwardToEngine(kCmdPlay));
+      return;
+    }
     // ⚠️ 2026-12-02：`stop()` 之后 `player.audioSource` 是被清掉的，
     // 这时直接 `play()` 什么都不会发生（也不报错）—— 正是「停止后无法播放」
     // 的另一半原因。所以这里先判断「有没有音源」，没有就按当前曲目重新加载。
@@ -990,6 +1010,12 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   Future<void> pause() async {
+    // native：拔耳机时 ExoPlayer 自己会暂停，_onAudioOutputLost 又会走到这里再转一次 ——
+    // 日志里两条暂停是正常的，不是异常。
+    if (_isNativeEngine) {
+      unawaited(_forwardToEngine(kCmdPause));
+      return;
+    }
     try {
       await _player.pause();
       // 暂停那一刻立刻把进度写盘（不走 4 秒节流）——
@@ -1001,6 +1027,11 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   Future<void> next() async {
+    // native：转给服务。⚠️ ③ 之前服务没有队列，原生 next 会停播并进 App —— 所以开关先藏着。
+    if (_isNativeEngine) {
+      unawaited(_forwardToEngine(kCmdNext));
+      return;
+    }
     if (_tracks.isEmpty) return;
     // 随机模式仍按原来的「曲库里随机挑一首」—— 队列是"顺序"概念，
     // 和随机本来就互斥。别在这里混进来，否则随机播放在文件夹里会跳出去。
@@ -1021,6 +1052,11 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   Future<void> previous() async {
+    // native：转给服务（「超过 3 秒先归零」改由原生决定）。⚠️ ③ 之前原生 prev 会停播并进 App。
+    if (_isNativeEngine) {
+      unawaited(_forwardToEngine(kCmdPrevious));
+      return;
+    }
     if (_tracks.isEmpty) return;
     // 播超过 3 秒时"上一首"先归零 —— 和主流播放器一致，避免误触跳歌。
     if (_position.inSeconds > 3) {
@@ -1041,6 +1077,11 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   Future<void> seek(Duration position) async {
+    // native：转给服务后直接 return，下面的 _syncNotification 也就不会被调到（源头停调）。
+    if (_isNativeEngine) {
+      unawaited(_forwardToEngine(kCmdSeek, position.inMilliseconds));
+      return;
+    }
     try {
       await _player.seek(position);
       // ⚠️ 2026-12-04：这里原先直接 `_position = position`。用户拖进度条时
@@ -1134,6 +1175,15 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 歌曲、位置、封面、歌词原样留着，按播放就接着那一秒放。
   /// 真正要从播放器里移除一首，走 [removeTrack]（那里的 `_currentIndex = -1` 是对的）。
   Future<void> stopPlayback() async {
+    // native（2026-12-08）：只跳过「停引擎」那段（_saveProgress / _stopInternal / dismiss），
+    // 停止与撤通知交给原生 CMD_STOP → stopNativeService，一条路径；_playing 等快照回来再抄。
+    // 「收尾」照跑 —— 理由见下面「这三样必须一起收」那段注释。
+    if (_isNativeEngine) {
+      unawaited(_forwardToEngine(kCmdStop));
+      await DesktopLyricsService.instance.hide();
+      await MusicWidgetService.instance.clear();
+      return;
+    }
     // 停之前先把进度写盘（不走节流）—— 之后哪怕进程被杀也能恢复到这一刻。
     await _saveProgress(_position, force: true);
     await _stopInternal();
@@ -1432,6 +1482,26 @@ class MusicPlayerProvider extends ChangeNotifier {
         unawaited(_applyHandoffIndex(handoff.index, handoff.position));
       }
     }
+  }
+
+  /// 服务推来的快照。三条件全满足才抄：engine=native、owner=NATIVE、trackKey 在曲库里。
+  /// 只抄 index / 播放中 / 位置 / 时长 + notifyListeners，**绝不回写原生**。
+  /// shuffle / repeatMode 只解析不应用（③ 再接）。
+  void _onEngineSnapshot(MusicEngineSnapshot s) {
+    debugPrint('[Music] 快照 owner=${s.owner} trackKey=${s.trackKey} '
+        'isPlaying=${s.isPlaying} positionMs=${s.positionMs}');
+    if (!_isNativeEngine || s.owner != 'NATIVE') return;
+    // index 只当提示（③ 前恒为 -1），按 trackKey 反查。
+    final idx = _tracks.indexWhere((t) => t.id == s.trackKey);
+    if (idx < 0) {
+      debugPrint('[Music][WARN] 快照的 trackKey 不在曲库里，不抄: ${s.trackKey}');
+      return;
+    }
+    _currentIndex = idx;
+    _playing = s.isPlaying;
+    _position = Duration(milliseconds: s.positionMs);
+    if (s.durationMs > 0) _duration = Duration(milliseconds: s.durationMs);
+    notifyListeners();
   }
 
   /// 原生交棒回 Dart（C1 阶段 1）：从原生停下的那一秒接着放。

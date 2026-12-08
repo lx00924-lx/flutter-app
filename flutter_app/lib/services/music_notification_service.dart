@@ -243,6 +243,29 @@ class MusicNotificationService {
     }
   }
 
+  /// 读原生存的播放引擎（只在 provider init 时调一次，结果进内存缓存）。读不到按 `'dart'`。
+  Future<String> getEngineMode() async {
+    if (!_available) return 'dart';
+    try {
+      final v = await _channel.invokeMethod<String>('getEngineMode');
+      return v == 'native' ? 'native' : 'dart';
+    } catch (e) {
+      debugPrint('[MusicNotification][WARN] 读取播放引擎失败，按 dart 处理: $e');
+      return 'dart';
+    }
+  }
+
+  /// engine=native 时把 App 界面的按钮转给原生服务（遥控器）。命令值用 `kCmd*`。
+  Future<void> engineCommand(String command, {Object? arg}) async {
+    if (!_available) return;
+    try {
+      await _channel.invokeMethod<Object?>('engineCommand',
+          <String, Object?>{'command': command, if (arg != null) 'arg': arg});
+    } catch (e) {
+      debugPrint('[MusicNotification][WARN] 转发命令 $command 失败: $e');
+    }
+  }
+
   /// 把当前播放状态推给原生。
   ///
   /// [positionMs] 不进指纹 —— 那是每秒都变的东西。只有换歌、播放/暂停、

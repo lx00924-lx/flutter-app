@@ -260,6 +260,10 @@ class MusicPlaybackService : Service() {
             MusicNotificationBridge.CMD_PAUSE -> p.pause()
             MusicNotificationBridge.CMD_SEEK -> (arg as? Number)?.let { p.seek(it.toLong()) }
             MusicNotificationBridge.CMD_STOP -> {
+                // 先 stop()（经 publish 推出 owner=NATIVE + isPlaying=false 的最后一帧），再交出所有权（2026-12-08）。
+                // pushSnapshot 是 post 到主线程的，入队顺序 = 调用顺序，这一帧先到，Dart 能抄到「已停」；
+                // 之后 stopNativeService → releaseNative 只做 release + 退前台，不再 stop / 不再推帧（2026-12-08）。
+                p.stop()
                 NativePlaybackStore.setOwner(applicationContext, PlaybackOwner.NONE)
                 stopNativeService()
             }
@@ -273,10 +277,16 @@ class MusicPlaybackService : Service() {
         }
     }
 
-    /** 停声音、写位置、释放播放器、退出前台。返回停下的位置（没有播放器为 null）。 */
+    /**
+     * 释放播放器、退出前台。返回释放前的位置（没有播放器为 null）。
+     *
+     * ⚠️ 不许再调 p.stop()（2026-12-08）：调用方已经 stop 并存过位置，此时 currentPosition 已归零，
+     * 再 stop 会把 SP 里的正确位置覆盖成 0。只在仍在播放时补存一次（onDestroy 被系统回收、没人先 stop 的情况）。
+     */
     private fun releaseNative(): Long? {
         val p = player ?: return null
-        val pos = p.stop()
+        val pos = p.positionMs
+        if (p.isPlaying) NativePlaybackStore.savePosition(applicationContext, pos)
         p.release()
         player = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
