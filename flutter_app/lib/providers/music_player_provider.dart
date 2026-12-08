@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
@@ -1585,6 +1586,13 @@ class MusicPlayerProvider extends ChangeNotifier {
     // 磁盘上就有一份「哪首、第几秒」，冷启动能原样摆回来。
     if (wasPlaying && !state.playing) {
       unawaited(_saveProgress(_position, force: true));
+      _reportPositionToNative();
+    }
+    // 曲目变了也要重建：换音源时 `playing` 可能一直是 true，只看播放状态会漏掉切歌。
+    final trackId = currentTrack?.id;
+    if (wasPlaying != state.playing || trackId != _positionSaveTrackId) {
+      _positionSaveTrackId = trackId;
+      _updatePositionSaveTimer();
     }
     notifyListeners();
     _syncNotification();
@@ -1803,6 +1811,13 @@ class MusicPlayerProvider extends ChangeNotifier {
     if (!MusicNotificationService.instance.available) return;
     final track = currentTrack;
     final s = _settings.settings;
+    // 只给原生传 Android 本地曲目的真实路径；云端曲目 / 其它平台一律 null。
+    final nativePath = (Platform.isAndroid &&
+            track != null &&
+            !track.isServer &&
+            track.path.trim().isNotEmpty)
+        ? track.path
+        : null;
     unawaited(MusicNotificationService.instance.sync(
       hasTrack: track != null,
       title: track?.title ?? '',
@@ -1812,6 +1827,7 @@ class MusicPlayerProvider extends ChangeNotifier {
       positionMs: _position.inMilliseconds,
       // 封面只在**开了开关且真拿到图**时才传。传空会让 kotlin 侧白解码一次。
       artwork: s.musicNotificationArtwork ? _artworkBytes : null,
+      path: nativePath,
       forceSync: force,
     ));
     // 「词」按钮的开关状态 —— 只影响那颗按钮的图标，不影响正文。
@@ -2067,6 +2083,11 @@ class MusicPlayerProvider extends ChangeNotifier {
     _disposed = true;
     _playlistPushTimer?.cancel();
     _playlistPushTimer = null;
+    _positionSaveTimer?.cancel();
+    _positionSaveTimer = null;
+    _positionSaveTrackId = null;
+    _lifecycle?.dispose();
+    _lifecycle = null;
     _settings.removeListener(_onSettingsChanged);
     if (_settings.musicPlaylistsChangedHandler == _onRemotePlaylistsChanged) {
       _settings.musicPlaylistsChangedHandler = null;
@@ -2100,6 +2121,38 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   /// 歌单上云的防抖定时器（连续改名/加歌只推最后一次）。
   Timer? _playlistPushTimer;
+
+  // 强停后小组件续播：播放中每秒把位置报给原生存储；退到后台再补一次。
+  // 强停不走任何回调，原生只能用最后一次写入的值。
+  Timer? _positionSaveTimer;
+  // 定时器上次是按哪首歌更新的。换音源时 just_audio 的 `playing` 不变，
+  // 只看播放状态的话，从云端歌切到本地歌，定时器不会启动。
+  String? _positionSaveTrackId;
+  AppLifecycleListener? _lifecycle;
+
+  /// 只有 Android 本地曲目原生才能续播，其它情况不报。
+  bool get _canNativeResume {
+    final t = currentTrack;
+    return Platform.isAndroid && t != null && !t.isServer && t.path.trim().isNotEmpty;
+  }
+
+  void _reportPositionToNative() {
+    if (_disposed || !_canNativeResume) return;
+    unawaited(MusicNotificationService.instance
+        .savePosition(_position.inMilliseconds));
+  }
+
+  void _updatePositionSaveTimer() {
+    _positionSaveTimer?.cancel();
+    _positionSaveTimer = null;
+    if (!_playing || !_canNativeResume) return;
+    _lifecycle ??= AppLifecycleListener(
+      onPause: _reportPositionToNative,
+      onHide: _reportPositionToNative,
+    );
+    _positionSaveTimer = Timer.periodic(
+        const Duration(seconds: 1), (_) => _reportPositionToNative());
+  }
 
   /// 全部歌单（按创建时间倒序）。
   List<MusicPlaylist> get playlists => _playlists;

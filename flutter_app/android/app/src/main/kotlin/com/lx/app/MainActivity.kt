@@ -82,7 +82,9 @@ class MainActivity: FlutterActivity() {
             // owner 一律设回 DART；原先是 NATIVE 就先停原生、位置写盘，再往下走。
             // ⚠️ 必须在写 bridge 显示字段之前做 —— 否则冷启动时 Dart 的第一次 sync
             // 会和还在出声的原生抢着改通知。判据只看 owner，不看 isPlaying。
-            val handoffPos: Long? = if (call.method == "isSupported") null
+            // savePosition 也不交棒：它只是 Dart 定时报位置，不能因此停掉正在出声的原生。
+            val handoffPos: Long? =
+                if (call.method == "isSupported" || call.method == "savePosition") null
                 else MusicPlaybackService.handoffToDart(this)
             when (call.method) {
                 "isSupported" -> result.success(true)
@@ -98,6 +100,13 @@ class MainActivity: FlutterActivity() {
                             call.argument<String>("title") ?: "",
                             call.argument<String>("artist") ?: "",
                         )
+                        // 交棒那一轮不写：Dart 冷启动第一次报的位置通常是 0，会盖掉原生刚存的位置。
+                        if (handoffPos == null) {
+                            NativePlaybackStore.savePosition(
+                                this,
+                                (call.argument<Number>("positionMs") ?: 0).toLong(),
+                            )
+                        }
                     }
                     MusicNotificationBridge.applyState(
                         hasTrack = hasTrack,
@@ -126,6 +135,16 @@ class MainActivity: FlutterActivity() {
                             "handoffPath" to NativePlaybackStore.lastPath(this),
                         ) else true
                     )
+                }
+                "savePosition" -> {
+                    // Dart 播放时每秒报一次。只写存储、不碰 bridge、不刷新通知（否则通知会闪）。
+                    // 强停不走任何回调，续播只能靠这里最后一次写入的值。
+                    NativePlaybackStore.savePosition(
+                        this,
+                        (call.argument<Number>("positionMs") ?: 0).toLong(),
+                        async = true,
+                    )
+                    result.success(true)
                 }
                 "setLyricsOn" -> {
                     // 「词」按钮的开/关状态。只影响那颗按钮的图标，不影响正文。

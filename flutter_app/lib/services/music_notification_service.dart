@@ -140,6 +140,16 @@ class MusicNotificationService {
     return null;
   }
 
+  /// 只把播放位置写进原生存储（强停后小组件续播用）。不刷新通知、不触发交棒。
+  /// 失败就算了：下一秒还会再写。
+  Future<void> savePosition(int positionMs) async {
+    if (!_available) return;
+    try {
+      await _channel.invokeMethod<Object?>(
+          'savePosition', <String, Object?>{'positionMs': positionMs});
+    } catch (_) {}
+  }
+
   /// 把当前播放状态推给原生。
   ///
   /// [positionMs] 不进指纹 —— 那是每秒都变的东西。只有换歌、播放/暂停、
@@ -159,10 +169,12 @@ class MusicNotificationService {
     required int durationMs,
     required int positionMs,
     Uint8List? artwork,
+    String? path,
     bool forceSync = false,
   }) async {
     if (!_available) return;
-    final fingerprint = '$hasTrack|$title|$artist|$isPlaying|$durationMs';
+    final fingerprint =
+        '$hasTrack|$title|$artist|$isPlaying|$durationMs|${path ?? ''}';
     if (!forceSync && fingerprint == _lastFingerprint) return;
     _lastFingerprint = fingerprint;
 
@@ -183,6 +195,8 @@ class MusicNotificationService {
         'positionMs': positionMs,
         // 只有真带图时才放进 map —— 省一次序列化。
         if (artwork != null && artwork.isNotEmpty) 'artwork': artwork,
+        // 只有 Android 本地曲目才带真实磁盘路径：原生据此在强停后续播（saveTrack）。
+        if (path != null && path.isNotEmpty) 'path': path,
       });
       // 交棒（C1 阶段 1）：原生刚把播放让回来，带回了停下的位置和曲目路径。
       if (res is Map) {

@@ -2,6 +2,8 @@ package com.lx.app
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -55,8 +57,10 @@ object NativePlaybackStore {
             .commit()
     }
 
-    fun savePosition(ctx: Context, posMs: Long) {
-        sp(ctx).edit().putLong(K_POS, posMs.coerceAtLeast(0L)).commit()
+    /** [async] = true 走 apply()：每秒一次的定时写用它，不阻塞调用线程。 */
+    fun savePosition(ctx: Context, posMs: Long, async: Boolean = false) {
+        val e = sp(ctx).edit().putLong(K_POS, posMs.coerceAtLeast(0L))
+        if (async) e.apply() else e.commit()
     }
 
     fun lastPath(ctx: Context): String = sp(ctx).getString(K_PATH, "") ?: ""
@@ -86,9 +90,20 @@ class LxNativePlayer(
 ) {
     companion object {
         private const val TAG = "LxNativePlayer"
+        private const val RESUME_REWIND_MS = 1500L
+        private const val SAVE_INTERVAL_MS = 1000L
     }
 
     private val app = context.applicationContext
+
+    // 原生出声时每秒写一次位置：强停不走任何回调，续播只能靠最后一次写入。
+    private val handler = Handler(Looper.getMainLooper())
+    private val saveTick = object : Runnable {
+        override fun run() {
+            NativePlaybackStore.savePosition(app, positionMs, async = true)
+            handler.postDelayed(this, SAVE_INTERVAL_MS)
+        }
+    }
 
     private val player: ExoPlayer = ExoPlayer.Builder(app)
         .setAudioAttributes(
@@ -103,7 +118,11 @@ class LxNativePlayer(
 
     init {
         player.addListener(object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) = publish()
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                handler.removeCallbacks(saveTick)
+                if (isPlaying) handler.postDelayed(saveTick, SAVE_INTERVAL_MS)
+                publish()
+            }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED) {
                     NativePlaybackStore.savePosition(app, 0L)
@@ -133,7 +152,11 @@ class LxNativePlayer(
             return false
         }
         return try {
-            player.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)), startMs.coerceAtLeast(0L))
+            // 回退 1.5 秒：强停前最后一次写入本来就可能早约 1 秒，往回退一点听起来是"接上了"而不是漏了一句。
+            player.setMediaItem(
+                MediaItem.fromUri(Uri.fromFile(file)),
+                (startMs - RESUME_REWIND_MS).coerceAtLeast(0L),
+            )
             player.prepare()
             player.play()
             Log.i(TAG, "原生开始播放: $path @${startMs}ms")
@@ -168,6 +191,7 @@ class LxNativePlayer(
     }
 
     fun release() {
+        handler.removeCallbacks(saveTick)
         runCatching { player.release() }
     }
 
