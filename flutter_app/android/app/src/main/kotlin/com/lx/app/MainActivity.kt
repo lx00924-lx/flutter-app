@@ -120,7 +120,11 @@ class MainActivity: FlutterActivity() {
                     }
                     // 交棒时把原生停下的位置回给 Dart，由它从同一秒接着放。
                     result.success(
-                        if (handoffPos != null) mapOf("handoffPositionMs" to handoffPos) else true
+                        // handoffPath：让 Dart 按路径认出原生放的是哪一首，不靠「正常情况下 lastId 对得上」。
+                        if (handoffPos != null) mapOf(
+                            "handoffPositionMs" to handoffPos,
+                            "handoffPath" to NativePlaybackStore.lastPath(this),
+                        ) else true
                     )
                 }
                 "setLyricsOn" -> {

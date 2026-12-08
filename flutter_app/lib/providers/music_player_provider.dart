@@ -81,6 +81,10 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   /// 加载中用户又点了别的歌：先记下来，等当前这次结束自动切过去。
   int? _pendingIndex;
+
+  /// 原生交棒回来时 Dart 正在加载（冷启动的典型情况）：先记下，等这次加载结束再 seek + play。
+  /// 直接调 `_playIndex` 会被当成 `_pendingIndex` 排队，从 0 重新加载一遍。
+  ({int index, Duration position})? _pendingHandoff;
   bool _refreshingLibrary = false;
   bool _handlingCompletion = false;
   String? _error;
@@ -484,6 +488,9 @@ class MusicPlayerProvider extends ChangeNotifier {
 
     await MusicNotificationService.instance.init();
     MusicNotificationService.instance.onCommand = _handleNotificationCommand;
+    // 原生交棒回 Dart（C1 阶段 1）：从原生停下的那一秒接着放。
+    MusicNotificationService.instance.onNativeHandoff =
+        (path, pos) => unawaited(handleNativeHandoff(path, pos));
     await MusicWidgetService.instance.init();
     await DesktopLyricsService.instance.init();
     // 恢复「上次在放的那首」，但**不自动播** —— 冷启动后应该是
@@ -1405,10 +1412,46 @@ class MusicPlayerProvider extends ChangeNotifier {
       _busy = false;
       final pending = _pendingIndex;
       _pendingIndex = null;
+      final handoff = _pendingHandoff;
+      _pendingHandoff = null;
       notifyListeners();
       _syncNotification(force: true);
       // 等待期间用户点过别的歌：这一轮已经结束（成功/失败/超时），切过去。
-      if (pending != null) unawaited(_playIndex(pending));
+      // 用户的点击优先于交棒 —— 人已经明确选了别的歌，不该被拉回原生那首。
+      if (pending != null) {
+        unawaited(_playIndex(pending));
+      } else if (handoff != null) {
+        unawaited(_applyHandoffIndex(handoff.index, handoff.position));
+      }
+    }
+  }
+
+  /// 原生交棒回 Dart（C1 阶段 1）：从原生停下的那一秒接着放。
+  ///
+  /// 按 [path] 认曲目；找不到就不放，只记日志 —— 宁可不响，也不能响错歌。
+  /// ⚠️ 冷启动时 `resumeForWidget` 会先从 0 放出一瞬再跳到 [position]，
+  /// 阶段 1 接受；彻底消掉要在开放前先问原生要位置（留到阶段 3）。
+  Future<void> handleNativeHandoff(String path, Duration position) async {
+    final idx = _tracks.indexWhere((t) => t.path == path);
+    if (idx < 0) {
+      debugPrint('[Music][WARN] 交棒的曲目在曲库里找不到，不接着放：$path');
+      return;
+    }
+    debugPrint('[Music] 原生交棒：index=$idx pos=${position.inMilliseconds}ms busy=$_busy');
+    if (_busy) {
+      _pendingHandoff = (index: idx, position: position);
+      return;
+    }
+    await _applyHandoffIndex(idx, position);
+  }
+
+  Future<void> _applyHandoffIndex(int idx, Duration position) async {
+    if (idx < 0 || idx >= _tracks.length) return;
+    if (_currentIndex == idx && _player.audioSource != null) {
+      await seek(position);
+      await play();
+    } else {
+      await _playIndex(idx, resumeAt: position);
     }
   }
 
@@ -2029,6 +2072,7 @@ class MusicPlayerProvider extends ChangeNotifier {
       _settings.musicPlaylistsChangedHandler = null;
     }
     MusicNotificationService.instance.onCommand = null;
+    MusicNotificationService.instance.onNativeHandoff = null;
     // 浮窗是原生 View，**不属于这个 widget 树**，provider 销毁不会连带收掉它。
     // 不收的话：热重载 / 退出登录换账号之后，桌面上会永久挂着一行停住不动的歌词，
     // 而且新 provider 的 `_lastText` 是空串，得等下一句歌词才会重新接管它。

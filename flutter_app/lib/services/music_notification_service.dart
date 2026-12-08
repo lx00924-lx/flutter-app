@@ -174,7 +174,7 @@ class MusicNotificationService {
     }
 
     try {
-      await _channel.invokeMethod('updateState', <String, Object?>{
+      final res = await _channel.invokeMethod<Object?>('updateState', <String, Object?>{
         'hasTrack': hasTrack,
         'title': title,
         'artist': artist,
@@ -184,10 +184,23 @@ class MusicNotificationService {
         // 只有真带图时才放进 map —— 省一次序列化。
         if (artwork != null && artwork.isNotEmpty) 'artwork': artwork,
       });
+      // 交棒（C1 阶段 1）：原生刚把播放让回来，带回了停下的位置和曲目路径。
+      if (res is Map) {
+        final pos = res['handoffPositionMs'];
+        final path = res['handoffPath'];
+        if (pos is num && path is String && path.isNotEmpty) {
+          onNativeHandoff?.call(path, Duration(milliseconds: pos.toInt()));
+        } else {
+          debugPrint('[MusicNotification][WARN] 交棒返回值不完整，忽略: $res');
+        }
+      }
     } catch (e) {
       debugPrint('[MusicNotification] 同步状态失败: $e');
     }
   }
+
+  /// 原生交棒回 Dart 时调用（由 provider 挂上）。参数：曲目路径、原生停下的位置。
+  void Function(String path, Duration position)? onNativeHandoff;
 
   /// 把**桌面歌词开关的当前状态**推给原生，让「词」按钮显示成开/关。
   ///
