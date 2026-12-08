@@ -69,6 +69,8 @@ class MainActivity: FlutterActivity() {
      *
      * 状态本身**只存在 Dart 侧**（`MusicPlayerProvider`）。原生不存一份播放状态，
      * 只存"要画成什么样"的显示快照 —— 否则会出现「通知栏显示在放、其实没声音」。
+     * （2026-12-08 补：以上是 engine=dart 时的分工；engine=native 时真相在服务里，
+     * Dart 的 updateState / savePosition 一律不写显示字段、不写位置。）
      */
     private fun setupMusicChannel(flutterEngine: FlutterEngine) {
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MUSIC_CHANNEL)
@@ -78,17 +80,33 @@ class MainActivity: FlutterActivity() {
         MusicNotificationBridge.appContext = applicationContext
 
         channel.setMethodCallHandler { call, result ->
-            // 交棒（2026-12-08，C1 阶段 1）：Dart 任何一次调进来都意味着 Dart 活着，
+            // 交棒（2026-12-08，C1 阶段 1）：engine=dart 时，Dart 调进来就意味着 Dart 活着并接管，
             // owner 一律设回 DART；原先是 NATIVE 就先停原生、位置写盘，再往下走。
+            // （2026-12-08 修正：原先是「任何一次调进来都交棒」。engine=native 时 Dart 仍活着、仍会 sync，
+            // 无条件交棒会让每次 sync 把 owner 抢回 DART 并停掉原生 —— 引擎开关等于每次被重置。）
             // ⚠️ 必须在写 bridge 显示字段之前做 —— 否则冷启动时 Dart 的第一次 sync
             // 会和还在出声的原生抢着改通知。判据只看 owner，不看 isPlaying。
             // savePosition 也不交棒：它只是 Dart 定时报位置，不能因此停掉正在出声的原生。
+            // setEngineMode 也不交棒：切引擎的交接顺序由 Dart 侧控制。
+            val engineNative =
+                NativePlaybackStore.engineMode(this) == NativePlaybackStore.ENGINE_NATIVE
             val handoffPos: Long? =
-                if (call.method == "isSupported" || call.method == "savePosition") null
+                if (engineNative ||
+                    call.method == "isSupported" ||
+                    call.method == "savePosition" ||
+                    call.method == "setEngineMode") null
                 else MusicPlaybackService.handoffToDart(this)
             when (call.method) {
                 "isSupported" -> result.success(true)
                 "updateState" -> {
+                    if (engineNative) {
+                        // engine=native：显示字段归服务，Dart 不许写（不 saveTrack / savePosition /
+                        // applyState / ensure / refresh / dismiss）。返回 true 而不是 Map：
+                        // Dart 收到 Map 会走「交棒返回值不完整」WARN，每次 sync 刷一条假警报。
+                        android.util.Log.w("MusicChannel", "拒绝 Dart 写显示字段（engine=native）")
+                        result.success(true)
+                        return@setMethodCallHandler
+                    }
                     val hasTrack = call.argument<Boolean>("hasTrack") ?: false
                     // 只有 Android 本地曲目会带 path（真实磁盘路径）；云端 / 回环地址一律不传。
                     // 连同标题一起存：强停后原生只剩这些，通知不能一片空白。
@@ -137,6 +155,12 @@ class MainActivity: FlutterActivity() {
                     )
                 }
                 "savePosition" -> {
+                    if (engineNative) {
+                        // false = engine=native 时刻意不写盘（位置以原生真实位置为准，
+                        // 不许被 Dart 自己算的位置覆盖），**不是写失败**。
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
                     // Dart 播放时每秒报一次。只写存储、不碰 bridge、不刷新通知（否则通知会闪）。
                     // 强停不走任何回调，续播只能靠这里最后一次写入的值。
                     NativePlaybackStore.savePosition(
@@ -167,6 +191,14 @@ class MainActivity: FlutterActivity() {
                         if (visible) NotificationCompat.VISIBILITY_PUBLIC
                         else NotificationCompat.VISIBILITY_SECRET
                     MusicPlaybackService.refresh(this)
+                    result.success(true)
+                }
+                "setEngineMode" -> {
+                    // 用户意图的唯一来源是 Dart；原生只读（见 NativePlaybackStore.engineMode）。
+                    NativePlaybackStore.setEngineMode(
+                        this,
+                        call.argument<String>("mode") ?: NativePlaybackStore.ENGINE_DART,
+                    )
                     result.success(true)
                 }
                 else -> result.notImplemented()

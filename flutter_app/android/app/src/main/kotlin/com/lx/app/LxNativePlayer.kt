@@ -23,7 +23,10 @@ enum class PlaybackOwner { NONE, DART, NATIVE }
 /**
  * 原生侧的持久状态（进程被杀后仍要读得到）。
  *
- * - owner：Dart 任何一次调进来都设回 DART；原生接手时设 NATIVE。
+ * - owner：engine=dart 时 Dart 调进来（isSupported / savePosition / setEngineMode 除外）就设回 DART；
+ *   原生接手时设 NATIVE。engine=native 时 Dart 调进来不再交棒（2026-12-08 修正）。
+ * - engineMode：用户选的播放引擎（dart | native）。**只由 Dart 经 setEngineMode 写**，原生只读；
+ *   放在原生自己的 SP 里，强停后服务也读得到，且不参与云端设置同步（设备本地的应急开关）。
  * - lastPath / lastTitle / lastArtist：Dart 每次 sync 本地曲目时写入。
  *   强停后原生只剩这些，标题必须有，否则通知一片空白；封面不存。
  * - lastPositionMs：原生停下 / 交棒时写，交棒给 Dart 时读。
@@ -37,6 +40,29 @@ object NativePlaybackStore {
     private const val K_TITLE = "last_title"
     private const val K_ARTIST = "last_artist"
     private const val K_POS = "last_position_ms"
+    private const val K_ENGINE = "engine_mode"
+
+    const val ENGINE_DART = "dart"
+    const val ENGINE_NATIVE = "native"
+
+    /**
+     * ⚠️ 默认值暂为 dart：①反向通道、③队列落地前若默认 native，Dart 的 updateState 会被全拒、
+     * 服务里又没队列，包一装就坏。**③ 队列落地那一笔改成 native**（与删除第 1 笔临时兜底同一份交付说明）。
+     */
+    private const val ENGINE_DEFAULT = ENGINE_DART
+
+    /** 只返回 dart / native；读到别的值按默认处理。 */
+    fun engineMode(ctx: Context): String =
+        when (val v = sp(ctx).getString(K_ENGINE, null)) {
+            ENGINE_DART, ENGINE_NATIVE -> v
+            else -> ENGINE_DEFAULT
+        }
+
+    /** 只由 Dart 调（setEngineMode）。commit() 同步落盘：强停前最后写的值不能丢。 */
+    fun setEngineMode(ctx: Context, mode: String) {
+        val m = if (mode == ENGINE_NATIVE) ENGINE_NATIVE else ENGINE_DART
+        sp(ctx).edit().putString(K_ENGINE, m).commit()
+    }
 
     private fun sp(ctx: Context) =
         ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

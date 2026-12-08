@@ -150,6 +150,20 @@ class MusicNotificationService {
     } catch (_) {}
   }
 
+  /// 把用户选的播放引擎（`'dart'` | `'native'`）写进原生自己的存储（2026-12-08）。
+  ///
+  /// 原生只读不写；强停后服务据此决定自己出声还是进 App。
+  /// ⚠️ 这一笔只是通道，UI 开关与切换交接流程在 ② 的下一笔。
+  Future<void> setEngineMode(String mode) async {
+    if (!_available) return;
+    try {
+      await _channel
+          .invokeMethod<Object?>('setEngineMode', <String, Object?>{'mode': mode});
+    } catch (e) {
+      debugPrint('[MusicNotification][WARN] 设置播放引擎失败: $e');
+    }
+  }
+
   /// 把当前播放状态推给原生。
   ///
   /// [positionMs] 不进指纹 —— 那是每秒都变的东西。只有换歌、播放/暂停、
