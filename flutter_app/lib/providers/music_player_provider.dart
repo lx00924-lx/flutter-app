@@ -87,6 +87,31 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// engine=native 时把界面按钮转给原生。状态不在这里改，等快照回来再抄。
   Future<void> _forwardToEngine(String command, [Object? arg]) =>
       MusicNotificationService.instance.engineCommand(command, arg: arg);
+
+  /// 正在切引擎（② UI，2026-12-08）。为 true 时设置页开关变灰，防连点。
+  /// ⚠️ 快照里的 owner=NONE 只在它为 true（且是 dart → native 那一路）时才算「启动失败」——
+  /// 用户主动停止推的 NONE 不许误判。
+  bool _engineSwitching = false;
+
+  /// 回滚进行中（停原生 → 切回 dart → 接着播）。单独一个标志：回滚一开始就把
+  /// [_engineSwitching] 放掉（保证幂等、也让回滚途中的 NATIVE 帧不被当成「成功」），
+  /// 但开关在回滚结束前仍要保持变灰。
+  bool _engineRollingBack = false;
+
+  /// dart → native 时记下的「从哪来」：成功判据要比 trackId，失败回滚要从 position 接着播。
+  ({String trackId, Duration position, bool wasPlaying})? _engineSwitchFrom;
+
+  /// dart → native 的 3 秒超时。
+  Timer? _engineSwitchTimer;
+
+  /// 切换结果：null = 成功；非 null = 要提示用户的话。设置页 await 它弹提示。
+  Completer<String?>? _engineSwitchDone;
+
+  /// 当前引擎（设置页显示用）。
+  String get engineMode => _engineMode;
+
+  /// 正在切引擎或回滚中（设置页据此把开关设为不可点）。
+  bool get isEngineSwitching => _engineSwitching || _engineRollingBack;
   bool _initialized = false;
   bool _busy = false;
 
@@ -1490,6 +1515,17 @@ class MusicPlayerProvider extends ChangeNotifier {
   void _onEngineSnapshot(MusicEngineSnapshot s) {
     debugPrint('[Music] 快照 owner=${s.owner} trackKey=${s.trackKey} '
         'isPlaying=${s.isPlaying} positionMs=${s.positionMs}');
+    // ② 切引擎（2026-12-08）：dart → native 等待中才看这两条判据。
+    // 成功只看 owner + trackKey，**不看 isPlaying**（暂停状态切引擎时它就是 false，加了永远等不到）。
+    if (_engineSwitching && _engineSwitchFrom != null) {
+      if (s.owner == 'NONE') {
+        unawaited(_rollbackEngine('原生推了 owner=NONE'));
+        return;
+      }
+      if (s.owner == 'NATIVE' && s.trackKey == _engineSwitchFrom!.trackId) {
+        _finishEngineSwitch(null);
+      }
+    }
     if (!_isNativeEngine || s.owner != 'NATIVE') return;
     // index 只当提示（③ 前恒为 -1），按 trackKey 反查。
     final idx = _tracks.indexWhere((t) => t.id == s.trackKey);
@@ -1510,6 +1546,11 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// ⚠️ 冷启动时 `resumeForWidget` 会先从 0 放出一瞬再跳到 [position]，
   /// 阶段 1 接受；彻底消掉要在开放前先问原生要位置（留到阶段 3）。
   Future<void> handleNativeHandoff(String path, Duration position) async {
+    // engine=native 时原生才是出声的那一方，Dart 不该接着放（会两路声音）。只记 WARN（2026-12-08）。
+    if (_isNativeEngine) {
+      debugPrint('[Music][WARN] engine=native 时收到交棒，不接着放：$path');
+      return;
+    }
     final idx = _tracks.indexWhere((t) => t.path == path);
     if (idx < 0) {
       debugPrint('[Music][WARN] 交棒的曲目在曲库里找不到，不接着放：$path');
@@ -1530,6 +1571,112 @@ class MusicPlayerProvider extends ChangeNotifier {
       await play();
     } else {
       await _playIndex(idx, resumeAt: position);
+    }
+  }
+
+  /// 切播放引擎（② UI，2026-12-08）。返回 null = 成功或没动；非 null = 要提示用户的话。
+  ///
+  /// - dart → native：Dart 只 `_player.pause()`（**不 `_stopInternal`**：它会清 audioSource，
+  ///   回滚切回来就得重载）→ 写模式 + 更新缓存 → engineStart，然后等快照
+  ///   `owner == NATIVE && trackKey == 当前 id`；`owner == NONE` 或 3 秒超时判失败并回滚。
+  /// - native → dart：写模式 + 更新缓存 → `_syncNotification(force: true)`，
+  ///   原生在 updateState 里走现有 handoffToDart 交棒，不另加交接。
+  Future<String?> switchEngine(String mode) async {
+    if (isEngineSwitching || mode == _engineMode) return null;
+    final svc = MusicNotificationService.instance;
+    if (mode == 'native') {
+      final t = currentTrack;
+      if (t == null || t.isServer || !t.exists) {
+        return '当前是云端歌曲，切到原生引擎前请先选一首本地歌曲';
+      }
+      final from = (trackId: t.id, position: _position, wasPlaying: _playing);
+      final done = Completer<String?>();
+      _engineSwitching = true;
+      _engineSwitchFrom = from;
+      _engineSwitchDone = done;
+      notifyListeners();
+      try {
+        await _player.pause();
+      } catch (e) {
+        debugPrint('[Music] 切引擎前暂停失败: $e');
+      }
+      await svc.setEngineMode('native');
+      _engineMode = 'native';
+      // native 下 _updatePositionSaveTimer 只 cancel、不重启（源头停调）。
+      _updatePositionSaveTimer();
+      _engineSwitchTimer = Timer(const Duration(seconds: 3),
+          () => unawaited(_rollbackEngine('3 秒内没等到 owner=NATIVE')));
+      final ok = await svc.engineStart(
+        trackId: t.id,
+        path: t.path,
+        title: t.title,
+        artist: t.artist,
+        positionMs: from.position.inMilliseconds,
+        autoplay: from.wasPlaying,
+      );
+      if (!ok) unawaited(_rollbackEngine('engineStart 调用失败'));
+      return done.future;
+    }
+    _engineSwitching = true;
+    notifyListeners();
+    await svc.setEngineMode('dart');
+    _engineMode = 'dart';
+    // 这一次 updateState 在原生侧走 handoffToDart（owner=NATIVE → 停原生、回位置），
+    // 交棒结果经 onNativeHandoff 回到 handleNativeHandoff。
+    _syncNotification(force: true);
+    _engineSwitching = false;
+    notifyListeners();
+    return null;
+  }
+
+  /// dart → native 成功（或回滚完）时收尾。
+  void _finishEngineSwitch(String? message) {
+    _engineSwitchTimer?.cancel();
+    _engineSwitchTimer = null;
+    _engineSwitching = false;
+    _engineSwitchFrom = null;
+    final done = _engineSwitchDone;
+    _engineSwitchDone = null;
+    if (done != null && !done.isCompleted) done.complete(message);
+    notifyListeners();
+  }
+
+  /// 原生引擎启动失败 → 切回 dart，从记下的位置接着播。
+  ///
+  /// **幂等**：第一行的守卫 + 一进来就清掉 [_engineSwitching]，超时和 NONE 前后脚到也只跑一次。
+  /// 先给原生发一次停止：万一它其实已经起来了，不能留两路声音（播放器不在时这条是安全的空操作）。
+  Future<void> _rollbackEngine(String reason) async {
+    if (!_engineSwitching || _engineSwitchFrom == null || _disposed) return;
+    final from = _engineSwitchFrom!;
+    final done = _engineSwitchDone;
+    _engineSwitchTimer?.cancel();
+    _engineSwitchTimer = null;
+    _engineSwitching = false;
+    _engineSwitchFrom = null;
+    _engineSwitchDone = null;
+    _engineRollingBack = true;
+    notifyListeners();
+    debugPrint('[Music][WARN] 原生引擎启动失败（$reason），切回 Dart');
+    try {
+      final svc = MusicNotificationService.instance;
+      await svc.engineCommand(kCmdStop);
+      await svc.setEngineMode('dart');
+      _engineMode = 'dart';
+      _syncNotification(force: true);
+      final idx = _tracks.indexWhere((t) => t.id == from.trackId);
+      if (idx >= 0) {
+        if (from.wasPlaying) {
+          await _applyHandoffIndex(idx, from.position);
+        } else if (_player.audioSource != null) {
+          await seek(from.position);
+        }
+      }
+    } finally {
+      _engineRollingBack = false;
+      notifyListeners();
+      if (done != null && !done.isCompleted) {
+        done.complete('原生引擎启动失败，已切回 Dart');
+      }
     }
   }
 
@@ -1886,6 +2033,9 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 在每次状态变化/换歌/拖进度时调用是安全的 —— 不会变成每秒一次跨平台调用。
   void _syncNotification({bool force = false}) {
     if (!MusicNotificationService.instance.available) return;
+    // 源头停调（2026-12-08）：engine=native 时通知归原生服务，原生本来就拒收 updateState；
+    // 在这里 return，省掉每次一趟白跑的 channel 往返和那条「拒绝写显示字段」日志。
+    if (_isNativeEngine) return;
     final track = currentTrack;
     final s = _settings.settings;
     // 只给原生传 Android 本地曲目的真实路径；云端曲目 / 其它平台一律 null。
@@ -2165,6 +2315,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     _positionSaveTimer?.cancel();
     _positionSaveTimer = null;
     _positionSaveTrackId = null;
+    // 切引擎的 3 秒超时：销毁后不许再回滚（_rollbackEngine 里也有 _disposed 守卫）。
+    _engineSwitchTimer?.cancel();
+    _engineSwitchTimer = null;
     _lifecycle?.dispose();
     _lifecycle = null;
     _settings.removeListener(_onSettingsChanged);
@@ -2218,6 +2371,8 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   void _reportPositionToNative() {
     if (_disposed || !_canNativeResume) return;
+    // 源头停调（2026-12-08）：engine=native 时位置以原生真实位置为准，Dart 不报。
+    if (_isNativeEngine) return;
     unawaited(MusicNotificationService.instance
         .savePosition(_position.inMilliseconds));
   }
@@ -2225,6 +2380,8 @@ class MusicPlayerProvider extends ChangeNotifier {
   void _updatePositionSaveTimer() {
     _positionSaveTimer?.cancel();
     _positionSaveTimer = null;
+    // 源头停调（2026-12-08）：engine=native 下不启动；切过去时调一次这里，正好把旧定时器 cancel 掉。
+    if (_isNativeEngine) return;
     if (!_playing || !_canNativeResume) return;
     _lifecycle ??= AppLifecycleListener(
       onPause: _reportPositionToNative,

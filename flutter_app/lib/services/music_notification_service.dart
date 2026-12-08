@@ -266,6 +266,36 @@ class MusicNotificationService {
     }
   }
 
+  /// 切引擎 dart → native 时让原生从 [positionMs] 接手这一首（② UI，2026-12-08）。
+  ///
+  /// 6 个参数分开传，**不走 [engineCommand] 的 `arg` 塞 Map**（Any 参数类型易错）。
+  /// 返回 false = 通道没调通 / 原生拒收（provider 立刻回滚）；true 只代表「已发出」，
+  /// 真成功要等快照 owner=NATIVE。
+  Future<bool> engineStart({
+    required String trackId,
+    required String path,
+    required String title,
+    required String artist,
+    required int positionMs,
+    required bool autoplay,
+  }) async {
+    if (!_available) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('engineStart', <String, Object?>{
+        'trackId': trackId,
+        'path': path,
+        'title': title,
+        'artist': artist,
+        'positionMs': positionMs,
+        'autoplay': autoplay,
+      });
+      return ok ?? false;
+    } catch (e) {
+      debugPrint('[MusicNotification][WARN] engineStart 失败: $e');
+      return false;
+    }
+  }
+
   /// 把当前播放状态推给原生。
   ///
   /// [positionMs] 不进指纹 —— 那是每秒都变的东西。只有换歌、播放/暂停、

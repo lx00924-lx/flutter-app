@@ -24,6 +24,10 @@ import 'harness_settings_screen.dart';
 import 'storage_settings_screen.dart';
 import 'log_console_screen.dart';
 
+/// 「原生播放引擎（实验）」开关显不显示（② UI，2026-12-08）。
+/// ⚠️ 是常量，不是 debug 包判断：验证时改 true 编测试包，**测完改回 false**，true 不许进提交。
+const bool kShowEngineSwitch = false;
+
 enum _SettingsLockUiState { acquiring, acquired, lockedByOther, unreachable }
 
 class SettingsScreen extends StatefulWidget {
@@ -163,6 +167,10 @@ class _SettingsScreenState extends State<SettingsScreen>
   Widget build(BuildContext context) {
     final settingsProvider = context.watch<SettingsProvider>();
     final s = settingsProvider.settings;
+    // 只 select 引擎这两个字段：watch 整个 MusicPlayerProvider 会让设置页跟着播放进度每帧重建。
+    final (engineMode, engineSwitching) =
+        context.select<MusicPlayerProvider, (String, bool)>(
+            (m) => (m.engineMode, m.isEngineSwitching));
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Scaffold(
@@ -435,6 +443,23 @@ class _SettingsScreenState extends State<SettingsScreen>
                 // 桌面歌词只在手机端有意义：电脑端没有「悬浮在其他窗口上层」
                 // 这件事（要做也是 Win32 置顶窗口，属于另一批）。
                 if (Platform.isAndroid) ...[
+                  // 播放引擎开关（② UI，2026-12-08）：被 kShowEngineSwitch 藏着，见文件顶部。
+                  // 切换中 onChanged 设 null（变灰），防连点。
+                  if (kShowEngineSwitch) ...[
+                    const Divider(height: 1),
+                    SwitchListTile(
+                      secondary: const Icon(Icons.memory_outlined,
+                          color: Color(0xFF0284C7)),
+                      title: const Text('原生播放引擎（实验）'),
+                      subtitle: Text(
+                        engineMode == 'native'
+                            ? '强停后小组件可直接出声'
+                            : '切到 Dart 后，强停 App 时点小组件需要重新打开 App 才能播放',
+                      ),
+                      value: engineMode == 'native',
+                      onChanged: engineSwitching ? null : _toggleEngine,
+                    ),
+                  ],
                   const Divider(height: 1),
                   SwitchListTile(
                     secondary: const Icon(Icons.subtitles_outlined,
@@ -701,6 +726,20 @@ class _SettingsScreenState extends State<SettingsScreen>
       ),
     );
     if (picked != null) sp.setMusicCacheCapMb(picked);
+  }
+
+  /// 切播放引擎。结果（含 3 秒回滚）由 provider 给出，这里只负责把要说的话弹出来。
+  Future<void> _toggleEngine(bool native) async {
+    final msg = await context
+        .read<MusicPlayerProvider>()
+        .switchEngine(native ? 'native' : 'dart');
+    if (!mounted || msg == null) return;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(
+        content: Text(msg),
+        duration: const Duration(seconds: 5),
+      ));
   }
 
   /// 打开 / 关闭桌面歌词。

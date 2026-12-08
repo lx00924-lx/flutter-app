@@ -59,6 +59,12 @@ class MusicPlaybackService : Service() {
         const val ACTION_NATIVE_PLAY = "com.lx.app.music.NATIVE_PLAY"
         const val EXTRA_COMMAND = "command"
 
+        /** engineStart 用（2026-12-08）：false = 接手后停在暂停态。缺省 true，小组件路径不受影响。 */
+        const val EXTRA_AUTOPLAY = "autoplay"
+
+        /** engineStart 用：Dart 在场主动切引擎。失败时推 NONE 快照给 Dart 回滚，而不是 launchAppForPlay。 */
+        const val EXTRA_FROM_DART = "from_dart"
+
         /** 当前活着的实例（未运行时为 null）。刷新通知走这里。 */
         @Volatile
         private var instance: MusicPlaybackService? = null
@@ -112,6 +118,58 @@ class MusicPlaybackService : Service() {
                     launchAppForPlay(context)
                 }
             }
+        }
+
+        /**
+         * 切引擎 dart → native（② UI，2026-12-08）：先把曲目 / 位置写进 SP，再走 ACTION_NATIVE_PLAY。
+         *
+         * ⚠️ 失败不 launchAppForPlay：App 就在前台，`?play=1` 会触发 resumeForWidget → 又转发 play
+         * → 又起原生，可能来回打转。改为推一帧 owner=NONE，Dart 据此立刻回滚。
+         */
+        fun engineStart(
+            context: Context,
+            trackId: String,
+            path: String,
+            title: String,
+            artist: String,
+            positionMs: Long,
+            autoplay: Boolean,
+        ) {
+            NativePlaybackStore.saveTrack(context, path, title, artist, trackId)
+            NativePlaybackStore.savePosition(context, positionMs)
+            val intent = Intent(context, MusicPlaybackService::class.java).apply {
+                action = ACTION_NATIVE_PLAY
+                putExtra(EXTRA_AUTOPLAY, autoplay)
+                putExtra(EXTRA_FROM_DART, true)
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "engineStart 拉不起前台服务: $e")
+                NativePlaybackStore.setOwner(context, PlaybackOwner.NONE)
+                pushNoneSnapshot(context)
+            }
+        }
+
+        /** 告诉 Dart「原生没接上」。字段与 LxNativePlayer.pushSnapshot 一致，否则 Dart tryParse 会丢包。 */
+        private fun pushNoneSnapshot(context: Context) {
+            MusicNotificationBridge.pushSnapshot(
+                mapOf(
+                    "owner" to PlaybackOwner.NONE.name,
+                    "index" to -1,
+                    "isPlaying" to false,
+                    "positionMs" to NativePlaybackStore.lastPositionMs(context),
+                    "durationMs" to 0L,
+                    "trackKey" to NativePlaybackStore.lastTrackId(context),
+                    "shuffle" to false,
+                    "repeatMode" to "off",
+                    "queueVersion" to 0,
+                )
+            )
         }
 
         /**
@@ -189,7 +247,10 @@ class MusicPlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_NATIVE_PLAY) {
-            startNativePlayback()
+            startNativePlayback(
+                autoplay = intent.getBooleanExtra(EXTRA_AUTOPLAY, true),
+                fromDart = intent.getBooleanExtra(EXTRA_FROM_DART, false),
+            )
             return START_NOT_STICKY
         }
         // Dart 模式：通知是否显示由 bridge 里的 hasTrack 决定；没歌就什么都不画。
@@ -216,7 +277,7 @@ class MusicPlaybackService : Service() {
     // ==================== 原生播放 ====================
 
     /** ⚠️ 顺序不能动：先填标题 → startForeground → 再建 ExoPlayer。 */
-    private fun startNativePlayback() {
+    private fun startNativePlayback(autoplay: Boolean = true, fromDart: Boolean = false) {
         val ctx = applicationContext
         MusicNotificationBridge.applyState(
             hasTrack = true,
@@ -242,13 +303,16 @@ class MusicPlaybackService : Service() {
         ) ?: false
 
         if (ok) {
+            // engineStart 且切之前是暂停：接手后停在暂停态（必须在设 owner 之前，后续 READY 帧才是 NATIVE + 暂停）。
+            if (!autoplay) player?.pause()
             NativePlaybackStore.setOwner(ctx, PlaybackOwner.NATIVE)
             Log.i(TAG, "owner=NATIVE")
         } else {
             Log.w(TAG, "原生无法播放，收起前台并退回进 App")
             NativePlaybackStore.setOwner(ctx, PlaybackOwner.NONE)
             stopNativeService()
-            launchAppForPlay(ctx)
+            // Dart 主动切引擎（App 在前台）：推 NONE 让 Dart 回滚，不再拉 App（见 engineStart 注释）。
+            if (fromDart) pushNoneSnapshot(ctx) else launchAppForPlay(ctx)
         }
     }
 

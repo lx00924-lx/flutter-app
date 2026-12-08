@@ -88,6 +88,7 @@ class MainActivity: FlutterActivity() {
             // 会和还在出声的原生抢着改通知。判据只看 owner，不看 isPlaying。
             // savePosition 也不交棒：它只是 Dart 定时报位置，不能因此停掉正在出声的原生。
             // setEngineMode 也不交棒：切引擎的交接顺序由 Dart 侧控制。
+            // engineStart 同理（2026-12-08）：它就是「让原生接手」，交棒会把刚起来的原生立刻停掉。
             val engineNative =
                 NativePlaybackStore.engineMode(this) == NativePlaybackStore.ENGINE_NATIVE
             val handoffPos: Long? =
@@ -96,7 +97,8 @@ class MainActivity: FlutterActivity() {
                     call.method == "savePosition" ||
                     call.method == "setEngineMode" ||
                     call.method == "getEngineMode" ||
-                    call.method == "engineCommand") null
+                    call.method == "engineCommand" ||
+                    call.method == "engineStart") null
                 else MusicPlaybackService.handoffToDart(this)
             when (call.method) {
                 "isSupported" -> result.success(true)
@@ -208,6 +210,25 @@ class MainActivity: FlutterActivity() {
                         result.success(false)
                     } else {
                         MusicPlaybackService.nativeCommand(this, cmd, call.argument<Any>("arg"))
+                        result.success(true)
+                    }
+                }
+                "engineStart" -> {
+                    // 切引擎 dart → native（② UI，2026-12-08）：6 个参数分开传，不走 engineCommand 的 Any 参数塞 Map。
+                    // 返回 true 只代表「已发出」；成败由快照 owner=NATIVE / NONE 告诉 Dart。
+                    val path = call.argument<String>("path") ?: ""
+                    if (path.isBlank()) {
+                        result.success(false)
+                    } else {
+                        MusicPlaybackService.engineStart(
+                            this,
+                            trackId = call.argument<String>("trackId") ?: "",
+                            path = path,
+                            title = call.argument<String>("title") ?: "",
+                            artist = call.argument<String>("artist") ?: "",
+                            positionMs = (call.argument<Number>("positionMs") ?: 0).toLong(),
+                            autoplay = call.argument<Boolean>("autoplay") ?: true,
+                        )
                         result.success(true)
                     }
                 }
