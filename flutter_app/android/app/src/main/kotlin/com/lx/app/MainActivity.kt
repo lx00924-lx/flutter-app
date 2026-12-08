@@ -75,12 +75,30 @@ class MainActivity: FlutterActivity() {
         // 交给中转站：服务与广播都只认它，不直接碰这个 channel 实例
         // （App 重启后引擎换了，channel 也跟着换，中转站里的引用要同步更新）。
         MusicNotificationBridge.channel = channel
+        MusicNotificationBridge.appContext = applicationContext
 
         channel.setMethodCallHandler { call, result ->
+            // 交棒（2026-12-08，C1 阶段 1）：Dart 任何一次调进来都意味着 Dart 活着，
+            // owner 一律设回 DART；原先是 NATIVE 就先停原生、位置写盘，再往下走。
+            // ⚠️ 必须在写 bridge 显示字段之前做 —— 否则冷启动时 Dart 的第一次 sync
+            // 会和还在出声的原生抢着改通知。判据只看 owner，不看 isPlaying。
+            val handoffPos: Long? = if (call.method == "isSupported") null
+                else MusicPlaybackService.handoffToDart(this)
             when (call.method) {
                 "isSupported" -> result.success(true)
                 "updateState" -> {
                     val hasTrack = call.argument<Boolean>("hasTrack") ?: false
+                    // 只有 Android 本地曲目会带 path（真实磁盘路径）；云端 / 回环地址一律不传。
+                    // 连同标题一起存：强停后原生只剩这些，通知不能一片空白。
+                    val path = call.argument<String>("path") ?: ""
+                    if (hasTrack && path.isNotBlank()) {
+                        NativePlaybackStore.saveTrack(
+                            this,
+                            path,
+                            call.argument<String>("title") ?: "",
+                            call.argument<String>("artist") ?: "",
+                        )
+                    }
                     MusicNotificationBridge.applyState(
                         hasTrack = hasTrack,
                         title = call.argument<String>("title") ?: "",
@@ -100,7 +118,10 @@ class MainActivity: FlutterActivity() {
                     } else {
                         MusicPlaybackService.dismiss(this)
                     }
-                    result.success(true)
+                    // 交棒时把原生停下的位置回给 Dart，由它从同一秒接着放。
+                    result.success(
+                        if (handoffPos != null) mapOf("handoffPositionMs" to handoffPos) else true
+                    )
                 }
                 "setLyricsOn" -> {
                     // 「词」按钮的开/关状态。只影响那颗按钮的图标，不影响正文。

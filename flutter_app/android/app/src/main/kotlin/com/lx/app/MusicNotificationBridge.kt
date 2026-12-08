@@ -152,8 +152,20 @@ object MusicNotificationBridge {
         this.lyricNext = next
     }
 
-    /** 原生 → Dart：把通知栏/耳机线控/锁屏的按钮事件交给播放器去执行。 */
+    /** 读 owner 用的 Context（服务 / 广播 / MainActivity 谁先起谁设）。 */
+    @Volatile
+    var appContext: Context? = null
+
+    /**
+     * 按钮事件的唯一分流点。**只看 owner，不看 isPlaying**：
+     * 原生暂停后 isPlaying=false，若据此转给不在的 Dart，就是「再点播放没反应」。
+     */
     fun sendCommand(command: String, arg: Any? = null) {
+        val ctx = appContext
+        if (ctx != null && NativePlaybackStore.owner(ctx) == PlaybackOwner.NATIVE) {
+            MusicPlaybackService.nativeCommand(ctx, command, arg)
+            return
+        }
         val ch = channel
         if (ch == null) {
             Log.w(TAG, "命令 $command 无人接收：MethodChannel 尚未就绪")

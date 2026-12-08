@@ -95,18 +95,20 @@
         </receiver>
 
         <!--
-          音乐通知栏服务（2026-11-29）。
+          音乐播放前台服务（2026-12-08 起，迁移方案 C1）。
 
-          ⚠️ 刻意**不是**前台服务：用户要求「音乐这个通知能划掉」，而 Android 13
-          以前不允许滑动前台服务通知（他的机器是 Android 12）。所以这里只是普通
-          已启动服务，只负责画通知和转发按钮；音频解码在 Dart 侧，不靠它活着。
-          详见 MusicPlaybackService 的类注释 —— 别顺手改成 startForeground。
+          现在**是** mediaPlayback 前台服务：Flutter 引擎不在时（强停后点小组件），
+          由这里的 ExoPlayer 原生出声。代价是 Android 12 上通知划不掉 ——
+          用户 2026-12-08 确认可接受：通知本来就是 setOngoing，只靠展开态的 × 关闭。
+          × / dismiss / stop 时 stopForeground(REMOVE) + stopSelf；暂停时保持前台。
+          详见 MusicPlaybackService 的类注释。
         -->
         <service
             android:name=".MusicPlaybackService"
             android:enabled="true"
             android:exported="false"
-            android:stopWithTask="false" />
+            android:stopWithTask="false"
+            android:foregroundServiceType="mediaPlayback" />
 
         <!--
           音乐控制广播：通知栏三个按钮 + 划掉通知。
