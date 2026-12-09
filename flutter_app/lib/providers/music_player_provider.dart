@@ -1144,6 +1144,11 @@ class MusicPlayerProvider extends ChangeNotifier {
       MusicRepeatMode.one => MusicRepeatMode.off,
       MusicRepeatMode.off => MusicRepeatMode.all,
     };
+    // native（2026-12-10）：以前只改 Dart 本地值，原生 ExoPlayer 根本不知道 —— 「循环按钮无效」。
+    // 带显式模式名转过去，原生不自己轮换，两边不会差一档。
+    if (_isNativeEngine) {
+      unawaited(_forwardToEngine(kCmdRepeat, _repeatMode.name));
+    }
     unawaited(_persistModes());
     notifyListeners();
     _syncWidget();
@@ -1151,6 +1156,10 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   void toggleShuffle() {
     _shuffle = !_shuffle;
+    // native（2026-12-10）：同 cycleRepeatMode，带显式开/关转给原生。
+    if (_isNativeEngine) {
+      unawaited(_forwardToEngine(kCmdShuffle, _shuffle));
+    }
     unawaited(_persistModes());
     notifyListeners();
     _syncWidget();
@@ -1369,6 +1378,13 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 传了 resumeAt 就直接把位置设成它，少这一跳。
   Future<void> _playIndex(int index, {Duration? resumeAt}) async {
     if (index < 0 || index >= _tracks.length) return;
+    // engine=native（2026-12-10）：切歌必须交给原生，Dart 绝不自己 setAudioSource。
+    // 以前这里没分流：滑动 / 列表点歌让 just_audio 放 X、ExoPlayer 还停在 Y，
+    // 之后 Y 的快照把界面拽回去 —— 就是「点进度条切回上一首但音乐没变、点播放又切歌且是旧进度」。
+    if (_isNativeEngine) {
+      await _playIndexOnEngine(index);
+      return;
+    }
     if (_busy) {
       // 不再静默丢弃，也不只是打日志：**记下来等这次结束再切**。
       //
@@ -1509,10 +1525,56 @@ class MusicPlayerProvider extends ChangeNotifier {
     }
   }
 
+  /// engine=native 时切到第 [index] 首（2026-12-10）：重发整份队列 + 目标曲目，复用 engineStart，
+  /// 原生侧 setQueue 会从这首的 0 秒起播。队列内容与 [switchEngine] 里那份同规则（全曲库本地曲目）。
+  ///
+  /// 先把 `_currentIndex` 设过去再等快照：否则沉浸页翻页提交后 build 看到「歌没变」，
+  /// 会把 PageView 拽回原页，等快照到了又翻过去 —— 来回闪一下。快照到达后以快照为准。
+  Future<void> _playIndexOnEngine(int index) async {
+    final t = _tracks[index];
+    if (t.isServer || !t.exists) {
+      // 原生队列只有本地文件。别静默：点了没反应是最难查的形状。
+      _error = '原生播放引擎暂不支持云端歌曲，请在 设置 → 音乐 切回 Dart 引擎再播放';
+      notifyListeners();
+      return;
+    }
+    _clearError();
+    _currentIndex = index;
+    _position = Duration.zero;
+    _duration = t.duration ?? _duration;
+    notifyListeners();
+    unawaited(_rememberTrack(t));
+    final ok = await MusicNotificationService.instance.engineStart(
+      trackId: t.id,
+      path: t.path,
+      title: t.title,
+      artist: t.artist,
+      positionMs: 0,
+      autoplay: true,
+      tracks: <Map<String, Object?>>[
+        for (final x in _tracks)
+          if (!x.isServer && x.exists)
+            <String, Object?>{
+              'id': x.id,
+              'path': x.path,
+              'title': x.title,
+              'artist': x.artist,
+            },
+      ],
+    );
+    if (!ok) {
+      _error = '切歌失败：原生播放引擎没有响应';
+      notifyListeners();
+    }
+  }
+
   /// 服务推来的快照。三条件全满足才抄：engine=native、owner=NATIVE、trackKey 在曲库里。
   /// 只抄 index / 播放中 / 位置 / 时长 + notifyListeners，**绝不回写原生**。
-  /// shuffle / repeatMode 只解析不应用（③ 再接）。
+  /// shuffle / repeatMode（2026-12-10 修正：原注释「只解析不应用（③ 再接）」已不成立）：
+  /// 现在也抄 —— 小组件 / 通知栏改了原生的模式，App 界面要跟上；
+  /// 唯独切引擎成功那一帧不抄，而是把 Dart 的模式推给原生（新建的 ExoPlayer 是默认值）。
   void _onEngineSnapshot(MusicEngineSnapshot s) {
+    var justSwitched = false;
     debugPrint('[Music] 快照 owner=${s.owner} trackKey=${s.trackKey} '
         'isPlaying=${s.isPlaying} positionMs=${s.positionMs}');
     // ② 切引擎（2026-12-08）：dart → native 等待中才看这两条判据。
@@ -1524,6 +1586,10 @@ class MusicPlayerProvider extends ChangeNotifier {
       }
       if (s.owner == 'NATIVE' && s.trackKey == _engineSwitchFrom!.trackId) {
         _finishEngineSwitch(null);
+        // 用户的循环 / 随机以 Dart 为准推给原生，这一帧的默认值不抄（见方法注释）。
+        justSwitched = true;
+        unawaited(_forwardToEngine(kCmdRepeat, _repeatMode.name));
+        unawaited(_forwardToEngine(kCmdShuffle, _shuffle));
       }
     }
     if (!_isNativeEngine || s.owner != 'NATIVE') return;
@@ -1537,6 +1603,12 @@ class MusicPlayerProvider extends ChangeNotifier {
     _playing = s.isPlaying;
     _position = Duration(milliseconds: s.positionMs);
     if (s.durationMs > 0) _duration = Duration(milliseconds: s.durationMs);
+    if (!justSwitched) {
+      _shuffle = s.shuffle;
+      for (final m in MusicRepeatMode.values) {
+        if (m.name == s.repeatMode) _repeatMode = m;
+      }
+    }
     notifyListeners();
   }
 

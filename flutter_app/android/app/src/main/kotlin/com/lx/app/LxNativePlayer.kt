@@ -13,6 +13,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 
 /**
@@ -36,6 +37,8 @@ enum class PlaybackOwner { NONE, DART, NATIVE }
  * - lastPositionMs：原生停下 / 交棒时写，交棒给 Dart 时读。
  * - queue_*（③-A，2026-12-08）：服务持有的队列。只存 track id + 下标 + 随机/循环 + 版本号；
  *   路径不存（队列本体只活在 ExoPlayer 里，进程被杀后只能退回 lastPath 单曲，见 ③-A 待办）。
+ *   （2026-12-10 修正：上一句已不成立。queue_json 另存整份 [{id,path,title,artist}]，
+ *   冷启动按它重建队列 —— 否则强停后队列长度恒为 1，next / prev 被静默忽略。）
  *   queue_version 每次 [saveQueue] 自增，Dart 拿它判断「队列换过了，要重拉」，不能靠比较 ids。
  *
  * 用 commit() 而非 apply()：交棒与进程被杀可能前后脚，异步写会丢。
@@ -54,6 +57,7 @@ object NativePlaybackStore {
     private const val K_Q_SHUFFLE = "queue_shuffle"
     private const val K_Q_REPEAT = "queue_repeat"
     private const val K_Q_VERSION = "queue_version"
+    private const val K_Q_JSON = "queue_json"
 
     const val ENGINE_DART = "dart"
     const val ENGINE_NATIVE = "native"
@@ -123,6 +127,13 @@ object NativePlaybackStore {
             .putInt(K_Q_VERSION, s.getInt(K_Q_VERSION, 0) + 1)
             .commit()
     }
+
+    /** 整份队列（格式同 [LxNativePlayer.parseQueue] 的 tracksJson），强停后重建用（2026-12-10）。 */
+    fun saveQueueJson(ctx: Context, json: String) {
+        sp(ctx).edit().putString(K_Q_JSON, json).commit()
+    }
+
+    fun queueJson(ctx: Context): String = sp(ctx).getString(K_Q_JSON, "") ?: ""
 
     fun saveQueueIndex(ctx: Context, index: Int) {
         sp(ctx).edit().putInt(K_Q_INDEX, index).commit()
@@ -335,6 +346,8 @@ class LxNativePlayer(
             NativePlaybackStore.saveQueue(
                 app, items.map { it.mediaId }, idx, player.shuffleModeEnabled, repeatName(),
             )
+            // 2026-12-10：单曲（playFile 兜底）不覆盖已存的整份队列，否则一次兜底就把队列永久缩成 1 首。
+            if (items.size > 1) NativePlaybackStore.saveQueueJson(app, queueToJson(items))
             player.setMediaItems(items, idx, startPositionMs.coerceAtLeast(0L))
             player.prepare()
             if (autoplay) player.play()
@@ -375,6 +388,30 @@ class LxNativePlayer(
      */
     fun setShuffle(on: Boolean) {
         player.shuffleModeEnabled = on
+    }
+
+    private fun queueToJson(items: List<MediaItem>): String {
+        val arr = JSONArray()
+        for (it in items) {
+            val path = it.localConfiguration?.uri?.path ?: continue
+            arr.put(
+                JSONObject()
+                    .put("id", it.mediaId)
+                    .put("path", path)
+                    .put("title", it.mediaMetadata.title?.toString() ?: "")
+                    .put("artist", it.mediaMetadata.artist?.toString() ?: "")
+            )
+        }
+        return arr.toString()
+    }
+
+    val shuffleOn: Boolean get() = player.shuffleModeEnabled
+
+    /** 小组件 / 通知栏的「循环」不带参数：all → one → off → all，与 Dart cycleRepeatMode 同序。 */
+    fun nextRepeatName(): String = when (repeatName()) {
+        "all" -> "one"
+        "one" -> "off"
+        else -> "all"
     }
 
     private fun repeatName(): String = when (player.repeatMode) {

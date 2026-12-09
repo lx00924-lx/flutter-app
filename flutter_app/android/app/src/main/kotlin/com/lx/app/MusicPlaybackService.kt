@@ -68,6 +68,15 @@ class MusicPlaybackService : Service() {
         /** engineStart 用（③-A）：队列 JSON。缺省 = 单曲路径，Dart 未改时就是这条。 */
         const val EXTRA_TRACKS_JSON = "tracks_json"
 
+        /** 强停后播放器不在时按的 next / prev / repeat / shuffle：起来之后补执行（2026-12-10）。 */
+        const val EXTRA_PENDING_COMMAND = "pending_command"
+
+        /** 只改模式、不该顺带出声的命令。 */
+        private val MODE_COMMANDS = setOf(
+            MusicNotificationBridge.CMD_REPEAT,
+            MusicNotificationBridge.CMD_SHUFFLE,
+        )
+
         /** 当前活着的实例（未运行时为 null）。刷新通知走这里。 */
         @Volatile
         private var instance: MusicPlaybackService? = null
@@ -83,9 +92,10 @@ class MusicPlaybackService : Service() {
         }
 
         /** 原生模式：引擎不在时由小组件 / 线控拉起，本服务自己出声。 */
-        fun startNative(context: Context) {
+        fun startNative(context: Context, pendingCommand: String? = null) {
             val intent = Intent(context, MusicPlaybackService::class.java).apply {
                 action = ACTION_NATIVE_PLAY
+                if (pendingCommand != null) putExtra(EXTRA_PENDING_COMMAND, pendingCommand)
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -116,6 +126,12 @@ class MusicPlaybackService : Service() {
                 MusicNotificationBridge.CMD_PAUSE,
                 MusicNotificationBridge.CMD_STOP ->
                     NativePlaybackStore.setOwner(context, PlaybackOwner.NONE)
+                // 2026-12-10：以前这四个也落进 else → 进 App（现象「强停后上下首 / 循环 / 随机进 App」）。
+                // 队列已落盘，原生自己起来再执行这条命令即可。
+                MusicNotificationBridge.CMD_NEXT,
+                MusicNotificationBridge.CMD_PREV,
+                MusicNotificationBridge.CMD_REPEAT,
+                MusicNotificationBridge.CMD_SHUFFLE -> startNative(context, cmd)
                 else -> {
                     NativePlaybackStore.setOwner(context, PlaybackOwner.NONE)
                     launchAppForPlay(context)
@@ -253,10 +269,13 @@ class MusicPlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_NATIVE_PLAY) {
+            val pending = intent.getStringExtra(EXTRA_PENDING_COMMAND)
             startNativePlayback(
-                autoplay = intent.getBooleanExtra(EXTRA_AUTOPLAY, true),
+                // 按「循环 / 随机」拉起来的：停在暂停态，只改模式不出声。
+                autoplay = intent.getBooleanExtra(EXTRA_AUTOPLAY, pending == null || pending !in MODE_COMMANDS),
                 fromDart = intent.getBooleanExtra(EXTRA_FROM_DART, false),
                 tracksJson = intent.getStringExtra(EXTRA_TRACKS_JSON),
+                pendingCommand = pending,
             )
             return START_NOT_STICKY
         }
@@ -288,6 +307,7 @@ class MusicPlaybackService : Service() {
         autoplay: Boolean = true,
         fromDart: Boolean = false,
         tracksJson: String? = null,
+        pendingCommand: String? = null,
     ) {
         val ctx = applicationContext
         MusicNotificationBridge.applyState(
@@ -307,9 +327,15 @@ class MusicPlaybackService : Service() {
                 Log.w(TAG, "创建原生播放器失败: $e")
                 null
             }
+            // 2026-12-10：新建的 ExoPlayer 是默认模式，而 setQueue 里的 saveQueue 会拿它覆盖 SP ——
+            // 先把上次存的循环 / 随机装回去，强停后模式才不丢。
+            player?.setShuffle(NativePlaybackStore.queueShuffle(ctx))
+            player?.setRepeatMode(NativePlaybackStore.queueRepeat(ctx))
         }
         // ③-A：有队列走 setQueue；解析失败 / 全部文件不在则退回单曲，不因队列坏掉整个切换失败。
-        val parsed = tracksJson?.let {
+        // 2026-12-10：Dart 没带队列（小组件 / 线控冷启动）时用落盘的整份队列，不再直接退回单曲。
+        val json = tracksJson ?: NativePlaybackStore.queueJson(ctx).takeIf { it.isNotBlank() }
+        val parsed = json?.let {
             LxNativePlayer.parseQueue(it, NativePlaybackStore.lastTrackId(ctx))
         }
         val ok = if (parsed != null) {
@@ -330,6 +356,8 @@ class MusicPlaybackService : Service() {
             if (!autoplay) player?.pause()
             NativePlaybackStore.setOwner(ctx, PlaybackOwner.NATIVE)
             Log.i(TAG, "owner=NATIVE")
+            // 强停后按的那颗键（next / prev / repeat / shuffle）在播放器就绪后补执行。
+            pendingCommand?.let { handleNative(it, null) }
         } else {
             Log.w(TAG, "原生无法播放，收起前台并退回进 App")
             NativePlaybackStore.setOwner(ctx, PlaybackOwner.NONE)
@@ -357,10 +385,22 @@ class MusicPlaybackService : Service() {
             // ③-A：服务持有队列，next / prev 真切歌；到队尾只记日志不停播（见 LxNativePlayer.next）。
             MusicNotificationBridge.CMD_NEXT -> p.next()
             MusicNotificationBridge.CMD_PREV -> p.previous()
+            // 2026-12-10：以前这两个落进下面的 else → 停服务进 App。带参数（App 内）按参数设；
+            // 不带（小组件 / 通知栏）原生自己轮换，快照把结果带回 Dart。
+            MusicNotificationBridge.CMD_REPEAT ->
+                p.setRepeatMode((arg as? String) ?: p.nextRepeatName())
+            MusicNotificationBridge.CMD_SHUFFLE ->
+                p.setShuffle((arg as? Boolean) ?: !p.shuffleOn)
+            // 「词」只有 Dart 能画浮窗：App 在就交给它，音乐不停；不在才落到下面进 App。
+            MusicNotificationBridge.CMD_LYRICS ->
+                if (!MusicNotificationBridge.sendToDart(cmd)) {
+                    launchAppForPlay(applicationContext)
+                }
             else -> {
-                // next / previous / lyrics / repeat / shuffle：原生没有队列，进 App 处理。
-                // （③-A 起 next / previous 已由上面两支接走；这里只剩 lyrics / repeat / shuffle，
-                //   repeat / shuffle 的命令转发留给放开开关那一笔。）
+                // 兜底：真正没被上面接走的未知命令，停下原生并进 App。
+                // （历史：这段原本写「next / previous / lyrics / repeat / shuffle 原生没有队列，进 App」，
+                //   ③-A 接走了 next / previous，2026-12-10 又接走了 repeat / shuffle 与 lyrics ——
+                //   现在这里只剩未知命令，别再往里挂新命令的说明。）
                 Log.i(TAG, "原生不支持 $cmd，停下并进 App")
                 NativePlaybackStore.setOwner(applicationContext, PlaybackOwner.NONE)
                 stopNativeService()

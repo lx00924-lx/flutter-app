@@ -194,6 +194,22 @@ object MusicNotificationBridge {
         }
     }
 
+    /**
+     * 只给 Dart 不走 owner 分流（2026-12-10）：「词」按钮只有 Dart 能画浮窗，owner=NATIVE 时也得交给它。
+     * 返回 false = Dart 不在，调用方自己兜底。
+     */
+    fun sendToDart(command: String): Boolean {
+        val ch = channel ?: return false
+        Handler(Looper.getMainLooper()).post {
+            try {
+                ch.invokeMethod(METHOD_COMMAND, command)
+            } catch (e: Exception) {
+                Log.w(TAG, "回传命令 $command 失败: ${e.localizedMessage}")
+            }
+        }
+        return true
+    }
+
     /** 原生 → Dart 的状态快照方法名（不是 CMD_*，不参与 music_command_test 的交叉核对）。 */
     const val METHOD_SNAPSHOT = "onStateSnapshot"
 
