@@ -278,6 +278,19 @@ class LxNativePlayer(
                         mediaItem.mediaId,
                     )
                     NativePlaybackStore.saveQueueIndex(app, player.currentMediaItemIndex)
+                    // 2026-12-10：通知栏 / 锁屏的歌名歌手读 bridge 字段，原先只有 applyState（Dart 调 / 服务启动那一次）会写，
+                    // 原生切歌后一直显示旧歌。这里就地写新歌；封面原生侧拿不到字节，清空总比挂着上一首的图强。
+                    MusicNotificationBridge.hasTrack = true
+                    MusicNotificationBridge.title = md.title?.toString() ?: ""
+                    MusicNotificationBridge.artist = md.artist?.toString() ?: ""
+                    MusicNotificationBridge.artwork = null
+                    // 小组件读的是 home_widget 的 SP，原生引擎下 Dart 不写它，这里同步补写并重画。
+                    // 定义在基类 MusicWidgetProviderBase 的 companion 里，Kotlin 不能经子类名访问。
+                    MusicWidgetProviderBase.pushTrackFromNative(
+                        app,
+                        MusicNotificationBridge.title,
+                        MusicNotificationBridge.artist,
+                    )
                 }
                 publish()
             }
@@ -297,6 +310,18 @@ class LxNativePlayer(
     }
 
     val isPlaying: Boolean get() = player.isPlaying
+
+    /**
+     * 给界面 / 通知 / 快照用的「是否在播」（2026-12-10）。
+     *
+     * player.isPlaying 在 STATE_BUFFERING 时为 false。seek 落到未缓冲区时会经过一小段 BUFFERING，
+     * 若照它显示，播放键会闪一下暂停 —— 落在已缓冲区则不经过 BUFFERING，所以现象是偶发的。
+     * 这里按用户意图判定：playWhenReady 且处于 READY / BUFFERING 就算在播。
+     * ⚠️ 只用于显示；saveTick 的启停仍跟 onIsPlayingChanged（真出声才每秒写盘）。
+     */
+    private fun displayPlaying(): Boolean =
+        player.playWhenReady &&
+            (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING)
 
     val positionMs: Long get() = player.currentPosition.coerceAtLeast(0L)
 
@@ -465,7 +490,9 @@ class LxNativePlayer(
 
     /** 把原生状态写回 bridge 的显示字段，再让服务重画通知 / MediaSession。 */
     private fun publish(pos: Long = positionMs) {
-        MusicNotificationBridge.isPlaying = player.isPlaying
+        // 2026-12-10：显示用 displayPlaying()，不用 player.isPlaying —— seek 期间 BUFFERING 会让后者短暂为 false，
+        // 沉浸页播放键「闪一下暂停」（声音不停）。见 displayPlaying() 注释。
+        MusicNotificationBridge.isPlaying = displayPlaying()
         MusicNotificationBridge.positionMs = pos
         val d = player.duration
         MusicNotificationBridge.durationMs = if (d == C.TIME_UNSET) 0L else d
@@ -487,7 +514,8 @@ class LxNativePlayer(
             mapOf(
                 "owner" to NativePlaybackStore.owner(app).name,
                 "index" to NativePlaybackStore.queueIndex(app),
-                "isPlaying" to player.isPlaying,
+                // 2026-12-10：同 publish()，缓冲中按「仍在播」报，避免 seek 时 Dart 抄到一帧假暂停。
+                "isPlaying" to displayPlaying(),
                 "positionMs" to pos,
                 "durationMs" to (if (d == C.TIME_UNSET) 0L else d),
                 "trackKey" to NativePlaybackStore.lastTrackId(app),

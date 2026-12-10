@@ -323,6 +323,41 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
 
         // 桌面歌词浮窗当前开着没有（决定「词」那颗按钮画成实心还是空心）。
         const val KEY_LYRICS_ON = "music_lyrics_on"
+
+        /**
+         * 原生引擎切歌时写曲目信息并重画所有尺寸（2026-12-10）。
+         *
+         * 原先这份 SP 只有 Dart 的 music_widget_service.dart 会写；原生引擎下 Dart 不再同步，
+         * 小组件就停在旧歌。这里只写曲目三项 + 清封面（原生侧拿不到封面字节，清空总比挂上一首的图强），
+         * 播放态 / 进度等其余键不碰，免得和 Dart 那条写入打架。
+         * SP 名 "HomeWidgetPreferences" 是 home_widget 插件固定用的那份，与 widgetData 同源。
+         */
+        fun pushTrackFromNative(context: Context, title: String, artist: String) {
+            val app = context.applicationContext
+            app.getSharedPreferences("HomeWidgetPreferences", Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_HAS_TRACK, true)
+                .putString(KEY_TITLE, title)
+                .putString(KEY_ARTIST, artist)
+                .putString(KEY_ART_PNG, "")
+                .apply()
+            val mgr = AppWidgetManager.getInstance(app)
+            listOf(
+                LxMusicWidgetProvider::class.java,
+                LxMusicWidgetMiniProvider::class.java,
+                LxMusicWidgetSquareProvider::class.java,
+                LxMusicWidgetLargeProvider::class.java,
+            ).forEach { cls ->
+                val ids = mgr.getAppWidgetIds(android.content.ComponentName(app, cls))
+                if (ids.isNotEmpty()) {
+                    app.sendBroadcast(
+                        android.content.Intent(app, cls).apply {
+                            action = AppWidgetManager.ACTION_APPWIDGET_UPDATE
+                            putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, ids)
+                        }
+                    )
+                }
+            }
+        }
     }
 }
 
