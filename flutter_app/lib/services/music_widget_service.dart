@@ -75,6 +75,8 @@ class MusicWidgetService {
         '$isPlaying|${artwork?.length ?? 0}|$lyric|$shuffle|$repeatMode|$lyricsOn';
     if (fingerprint == _lastFingerprint) return;
     _lastFingerprint = fingerprint;
+    // 全量写会覆盖歌词两键，让 syncLyricOnly 的指纹失效（2026-12-11）。
+    _lastLyricFingerprint = '';
 
     try {
       await HomeWidget.saveWidgetData<bool>('music_has_track', track != null);
@@ -107,9 +109,38 @@ class MusicWidgetService {
     }
   }
 
+  String _lastLyricFingerprint = '';
+
+  /// engine=native 时只写歌词行和「词」按钮这两个键（2026-12-11，收尾②）。
+  ///
+  /// 播放态 / 循环 / 随机 / 封面 / 曲目这时归原生写（LxNativePlayer.publish / loadArtwork /
+  /// pushTrackFromNative），这里一个都不碰，否则会把原生刚写好的值盖回 Dart 的旧值。
+  /// updateAll 重画时读的是整份 SP，原生写的那几键照样生效。
+  Future<void> syncLyricOnly({
+    required String lyric,
+    required bool lyricsOn,
+  }) async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    await init();
+    final fp = '$lyric|$lyricsOn';
+    if (fp == _lastLyricFingerprint) return;
+    _lastLyricFingerprint = fp;
+    // native 期间原生改过其余键，切回 Dart 时全量 sync 不能因为指纹和切换前一样就跳过。
+    _lastFingerprint = '';
+    try {
+      await HomeWidget.saveWidgetData<String>('music_lyric', lyric);
+      await HomeWidget.saveWidgetData<bool>('music_lyrics_on', lyricsOn);
+      await updateAll();
+    } catch (e) {
+      // 同 sync：旁路展示，失败不影响播放。
+      debugPrint('[MusicWidget] 歌词同步失败: $e');
+    }
+  }
+
   Future<void> clear() async {
     if (kIsWeb || !Platform.isAndroid) return;
     _lastFingerprint = '';
+    _lastLyricFingerprint = '';
     try {
       await HomeWidget.saveWidgetData<bool>('music_has_track', false);
       await HomeWidget.saveWidgetData<String>('music_title', '');

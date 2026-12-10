@@ -1,6 +1,9 @@
 package com.lx.app
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -11,10 +14,90 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.Executors
+
+/**
+ * 「播放中自己停」的修法（2026-12-11，现象 A）。
+ *
+ * 日志 `InsufficientCapacityException: Buffer too small (36163 < 37251)`：
+ * FlacExtractor 把 STREAMINFO 里声明的 maxFrameSize 当成 Format.maxInputSize，
+ * MediaCodecAudioRenderer 按它向 MediaCodec 申请**固定大小**的输入 buffer（MediaCodec 的 buffer 不能替换，
+ * 所以 createReplacementByteBuffer 直接抛）。有的编码器写的 maxFrameSize 比真实最大帧小，
+ * 播到那一帧就整个播放器 ERROR_CODE_FAILED_RUNTIME_CHECK 停下。根子在文件头，Media3 照单全收。
+ *
+ * 这里只对 audio/flac 把申请量放大到 max(声明值×2, 256KB)：
+ * - 不换 libflac 扩展：要引新依赖，项目规定 Gradle 依赖不随便动；
+ * - 不改 extractor：maxInputSize 是 FlacExtractor 内部写死的，没有开关；
+ * - 不做「出错后重试」：重试同一帧还是同样不够，只会循环报错。
+ * ⚠️ 其它格式原样走 super，不改行为。
+ */
+@androidx.annotation.OptIn(UnstableApi::class)
+private class LxRenderersFactory(context: Context) : DefaultRenderersFactory(context) {
+    override fun buildAudioRenderers(
+        context: Context,
+        extensionRendererMode: Int,
+        mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean,
+        audioSink: AudioSink,
+        eventHandler: Handler,
+        eventListener: AudioRendererEventListener,
+        out: ArrayList<Renderer>,
+    ) {
+        super.buildAudioRenderers(
+            context, extensionRendererMode, mediaCodecSelector, enableDecoderFallback,
+            audioSink, eventHandler, eventListener, out,
+        )
+        // 只替换默认那一个 MediaCodecAudioRenderer，参数与 super 的构造一致（同一个 audioSink）。
+        val i = out.indexOfFirst { it is MediaCodecAudioRenderer }
+        if (i >= 0) {
+            out[i] = FlacSafeAudioRenderer(
+                context, mediaCodecSelector, enableDecoderFallback, eventHandler, eventListener, audioSink,
+            )
+        }
+    }
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+private class FlacSafeAudioRenderer(
+    context: Context,
+    mediaCodecSelector: MediaCodecSelector,
+    enableDecoderFallback: Boolean,
+    eventHandler: Handler,
+    eventListener: AudioRendererEventListener,
+    audioSink: AudioSink,
+) : MediaCodecAudioRenderer(
+    context, mediaCodecSelector, enableDecoderFallback, eventHandler, eventListener, audioSink,
+) {
+    override fun getCodecMaxInputSize(
+        codecInfo: MediaCodecInfo,
+        format: Format,
+        streamFormats: Array<Format>,
+    ): Int {
+        val base = super.getCodecMaxInputSize(codecInfo, format, streamFormats)
+        if (format.sampleMimeType != MimeTypes.AUDIO_FLAC) return base
+        return maxOf(base * 2, FLAC_MIN_INPUT_SIZE)
+    }
+
+    companion object {
+        /** 常见 16/24bit 立体声 FLAC 的真实最大帧远小于它；×codec 输入 buffer 数（通常 4~16）也只是几 MB。 */
+        const val FLAC_MIN_INPUT_SIZE = 256 * 1024
+    }
+}
 
 /**
  * 谁在出声。分流只看它，**不看 isPlaying**：
@@ -192,6 +275,9 @@ class LxNativePlayer(
         private const val RESUME_REWIND_MS = 1500L
         private const val SAVE_INTERVAL_MS = 1000L
 
+        /** 原生读封面的最长边上限（2026-12-11），与 Dart 侧 ArtworkReader.maxSide 一致：Binder 约 1MB 上限。 */
+        private const val ART_MAX_SIDE = 512
+
         /**
          * tracksJson = `[{"id","path","title","artist"}, ...]`。
          * 文件不存在的条目直接丢掉：ExoPlayer 碰到坏条目会报错停播，不如开头就剔除；
@@ -240,7 +326,8 @@ class LxNativePlayer(
         }
     }
 
-    private val player: ExoPlayer = ExoPlayer.Builder(app)
+    // 2026-12-11：带自定义 RenderersFactory，FLAC 输入 buffer 放大（见 LxRenderersFactory 注释）。
+    private val player: ExoPlayer = ExoPlayer.Builder(app, LxRenderersFactory(app))
         .setAudioAttributes(
             AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
@@ -279,7 +366,9 @@ class LxNativePlayer(
                     )
                     NativePlaybackStore.saveQueueIndex(app, player.currentMediaItemIndex)
                     // 2026-12-10：通知栏 / 锁屏的歌名歌手读 bridge 字段，原先只有 applyState（Dart 调 / 服务启动那一次）会写，
-                    // 原生切歌后一直显示旧歌。这里就地写新歌；封面原生侧拿不到字节，清空总比挂着上一首的图强。
+                    // 原生切歌后一直显示旧歌。这里就地写新歌；封面先清空（总比挂着上一首的图强），
+                    // 再由 loadArtwork 在后台读文件内嵌图补上（2026-12-11 修正：原句「封面原生侧拿不到字节」不成立，
+                    // MediaMetadataRetriever.getEmbeddedPicture 能读 FLAC PICTURE / ID3 APIC / MP4 covr）。
                     MusicNotificationBridge.hasTrack = true
                     MusicNotificationBridge.title = md.title?.toString() ?: ""
                     MusicNotificationBridge.artist = md.artist?.toString() ?: ""
@@ -291,6 +380,7 @@ class LxNativePlayer(
                         MusicNotificationBridge.title,
                         MusicNotificationBridge.artist,
                     )
+                    mediaItem.localConfiguration?.uri?.path?.let { loadArtwork(it, mediaItem.mediaId) }
                 }
                 publish()
             }
@@ -504,8 +594,77 @@ class LxNativePlayer(
     }
 
     fun release() {
+        released = true
+        artExecutor.shutdownNow()
         handler.removeCallbacks(saveTick)
         runCatching { player.release() }
+    }
+
+    // ---------- 封面（2026-12-11，现象 C） ----------
+    // 原生引擎下 Dart 的 updateState 被 MainActivity 拒收，通知 / 小组件的封面只能原生自己读。
+    // 单线程后台读：读文件 + 解码不能占主线程；回主线程前核对「还是不是这首」，防止慢图盖到下一首上。
+    @Volatile
+    private var released = false
+    private val artExecutor = Executors.newSingleThreadExecutor()
+
+    private fun loadArtwork(path: String, mediaId: String) {
+        if (released) return
+        try {
+            artExecutor.execute {
+                val bytes = readEmbeddedArt(path)
+                handler.post {
+                    if (released) return@post
+                    if (player.currentMediaItem?.mediaId != mediaId) return@post
+                    MusicNotificationBridge.artwork = bytes
+                    MusicWidgetProviderBase.pushArtFromNative(app, bytes)
+                    onStateChanged()
+                }
+            }
+        } catch (e: Exception) {
+            // release 后 executor 已关，execute 会抛 RejectedExecution —— 没封面不是错误。
+            Log.d(TAG, "封面读取未排队: $e")
+        }
+    }
+
+    /**
+     * 读内嵌封面并压到 ≤512px 的 JPEG。没有 / 失败返回 null（不抛）。
+     * ⚠️ 必须压：小组件 RemoteViews 走 Binder（约 1MB 上限），与 Dart 侧 ArtworkReader.scaleToPng 同一约束。
+     * 用 JPEG 不用 PNG：照片类封面 PNG 体积大好几倍，Base64 后进 SP 更容易超；解码端 BitmapFactory 两种都认。
+     */
+    private fun readEmbeddedArt(path: String): ByteArray? {
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(path)
+            val raw = r.embeddedPicture ?: return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= ART_MAX_SIDE) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            var bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size, opts) ?: return null
+            val side = maxOf(bmp.width, bmp.height)
+            if (side > ART_MAX_SIDE) {
+                val scale = ART_MAX_SIDE.toFloat() / side
+                val scaled = Bitmap.createScaledBitmap(
+                    bmp,
+                    (bmp.width * scale).toInt().coerceAtLeast(1),
+                    (bmp.height * scale).toInt().coerceAtLeast(1),
+                    true,
+                )
+                if (scaled !== bmp) bmp.recycle()
+                bmp = scaled
+            }
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            bmp.recycle()
+            return out.toByteArray()
+        } catch (e: Exception) {
+            Log.d(TAG, "读封面失败 $path: $e")
+            return null
+        } finally {
+            runCatching { r.release() }
+        }
     }
 
     /** 把原生状态写回 bridge 的显示字段，再让服务重画通知 / MediaSession。 */
@@ -516,6 +675,11 @@ class LxNativePlayer(
         MusicNotificationBridge.positionMs = pos
         val d = player.duration
         MusicNotificationBridge.durationMs = if (d == C.TIME_UNSET) 0L else d
+        // 2026-12-11（现象 B）：小组件的播放态 / 循环 / 随机原先只有 Dart 写；原生引擎下（尤其 App 不在时）没人写，
+        // 图标停在旧值。这里由原生写，内部按 SP 现值判重，没变不重画。
+        MusicWidgetProviderBase.pushPlayStateFromNative(
+            app, displayPlaying(), player.shuffleModeEnabled, repeatName(),
+        )
         onStateChanged()
         pushSnapshot(pos)
     }

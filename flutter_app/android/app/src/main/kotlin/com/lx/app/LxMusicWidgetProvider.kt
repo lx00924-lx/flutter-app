@@ -328,8 +328,10 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
          * 原生引擎切歌时写曲目信息并重画所有尺寸（2026-12-10）。
          *
          * 原先这份 SP 只有 Dart 的 music_widget_service.dart 会写；原生引擎下 Dart 不再同步，
-         * 小组件就停在旧歌。这里只写曲目三项 + 清封面（原生侧拿不到封面字节，清空总比挂上一首的图强），
-         * 播放态 / 进度等其余键不碰，免得和 Dart 那条写入打架。
+         * 小组件就停在旧歌。这里只写曲目三项 + 先清封面（清空总比挂上一首的图强；新封面随后由
+         * LxNativePlayer.loadArtwork 后台读出，经 [pushArtFromNative] 补上 —— 2026-12-11 修正：原句「原生侧拿不到封面字节」不成立）。
+         * 播放态 / 随机 / 循环由 [pushPlayStateFromNative] 写，不在这里；歌词行与「词」按钮仍归 Dart
+         * （MusicWidgetService.syncLyricOnly），进度键原生不写 —— 2026-12-11 修正：原句「播放态、进度等其余键不碰」已不成立。
          * SP 名 "HomeWidgetPreferences" 是 home_widget 插件固定用的那份，与 widgetData 同源。
          */
         fun pushTrackFromNative(context: Context, title: String, artist: String) {
@@ -340,6 +342,44 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
                 .putString(KEY_ARTIST, artist)
                 .putString(KEY_ART_PNG, "")
                 .apply()
+            redrawAll(app)
+        }
+
+        /**
+         * 原生引擎写播放态 / 随机 / 循环（2026-12-11，现象 B）。
+         *
+         * 原先这三项只有 Dart 的 music_widget_service.dart 会写；强停后由小组件拉起的原生播放、
+         * 以及原生里改循环 / 随机，都没人写 → 图标停在旧值。
+         * 按 SP 现值判重：publish() 每次状态变化都会调到这里，没变就不重画（重画要 IPC 到 launcher）。
+         */
+        fun pushPlayStateFromNative(context: Context, playing: Boolean, shuffle: Boolean, repeat: String) {
+            val app = context.applicationContext
+            val sp = app.getSharedPreferences("HomeWidgetPreferences", Context.MODE_PRIVATE)
+            if (sp.getBoolean(KEY_PLAYING, !playing) == playing &&
+                sp.getBoolean(KEY_SHUFFLE, !shuffle) == shuffle &&
+                sp.getString(KEY_REPEAT, null) == repeat
+            ) return
+            sp.edit()
+                .putBoolean(KEY_PLAYING, playing)
+                .putBoolean(KEY_SHUFFLE, shuffle)
+                .putString(KEY_REPEAT, repeat)
+                .apply()
+            redrawAll(app)
+        }
+
+        /** 原生读到的封面（已压到 ≤512px）写进小组件；null = 没封面，退回默认图标（2026-12-11，现象 C）。 */
+        fun pushArtFromNative(context: Context, bytes: ByteArray?) {
+            val app = context.applicationContext
+            val b64 = if (bytes != null && bytes.isNotEmpty())
+                android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP) else ""
+            app.getSharedPreferences("HomeWidgetPreferences", Context.MODE_PRIVATE).edit()
+                .putString(KEY_ART_PNG, b64)
+                .apply()
+            redrawAll(app)
+        }
+
+        /** 四个尺寸全部重画（同 Dart 侧 updateAll 的理由：只刷一个，另一个就一直是旧数据）。 */
+        private fun redrawAll(app: Context) {
             val mgr = AppWidgetManager.getInstance(app)
             listOf(
                 LxMusicWidgetProvider::class.java,

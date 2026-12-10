@@ -1614,6 +1614,36 @@ class MusicPlayerProvider extends ChangeNotifier {
       }
     }
     notifyListeners();
+    // 2026-12-11（收尾①）：native 模式下原先从不调 _loadArtwork，mini 条读的 _artworkBytes 一直是空的。
+    // Dart 自己读文件（复用 ArtworkReader + compute），不让原生经 channel 回传字节：快照每次状态变化都推，
+    // 带图会让每帧 Binder 负载变大。_loadArtwork 结尾只调 notifyListeners / _syncNotification（native 下直接 return），
+    // 不写小组件，所以不会盖掉原生 pushArtFromNative 写好的封面。
+    // _artworkLoadingFor 防止读图期间连续快照重复排队。
+    final t = _tracks[idx];
+    if (_artworkFor != t.id && _artworkLoadingFor != t.id) {
+      _artworkLoadingFor = t.id;
+      unawaited(() async {
+        try {
+          await _loadArtwork(t);
+        } catch (e) {
+          debugPrint('[Music] native 模式读封面失败: $e');
+        } finally {
+          if (_artworkLoadingFor == t.id) _artworkLoadingFor = null;
+        }
+      }());
+    }
+    // 2026-12-11（收尾②补齐）：native 下切歌走 _playIndexOnEngine，不经 _playIndex ——
+    // 而 _loadLyrics 只有两个调用点（_restoreQueue 的冷启动恢复、_playIndex 的 Dart 切歌），
+    // 两条都不经过。结果 _lyrics 一直是空、_currentLyricLine 也空，上面 syncLyricOnly
+    // 写出去的就是空字符串 —— 歌词行永远不动。这里和 _loadArtwork 并列补一次。
+    if (_lyricsTrackId != t.id) {
+      _lyricsTrackId = t.id;
+      _lyrics = Lyrics.empty;
+      notifyListeners();
+      unawaited(_loadLyrics(t));
+    }
+    // 2026-12-11（收尾②）：native 下 just_audio 闲置，_onPosition 不会触发，歌词行 / 「词」按钮只能靠快照驱动。
+    _syncWidget();
   }
 
   /// 原生交棒回 Dart（C1 阶段 1）：从原生停下的那一秒接着放。
@@ -1875,6 +1905,18 @@ class MusicPlayerProvider extends ChangeNotifier {
   ///
   /// 所有需要让小组件跟上的时机都该走这里，别再各写一份参数列表。
   void _syncWidget() {
+    // 2026-12-11（现象 B / C）：engine=native 时小组件归原生写（LxNativePlayer.publish /
+    // loadArtwork）。Dart 这时的 _playing 来自闲置的 just_audio、封面缓存也是空的，
+    // 照写会把原生刚写好的「在播 / 循环 / 随机 / 封面」盖回旧值 —— 冷启动那句 _syncWidget() 就是这么盖掉的。
+    // 2026-12-11 修正（收尾②）：原来整段 return，把歌词行和「词」按钮也一起拦掉了；这两样原生算不出来，
+    // 只有 Dart 能给。现在 native 下只写这两个键（syncLyricOnly），上面四样仍然不碰。
+    if (_isNativeEngine) {
+      unawaited(MusicWidgetService.instance.syncLyricOnly(
+        lyric: _settings.settings.musicWidgetLyric ? _currentLyricLine : '',
+        lyricsOn: _settings.settings.desktopLyricsEnabled,
+      ));
+      return;
+    }
     unawaited(MusicWidgetService.instance.sync(
       track: currentTrack,
       isPlaying: _playing,
@@ -2224,6 +2266,8 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   Uint8List? _artworkCache;
   String? _artworkFor;
+  // 2026-12-11：native 模式下正在读哪首的封面（见 _onEngineSnapshot），防重复排队。
+  String? _artworkLoadingFor;
 
   /// 抠当前曲目的内嵌封面。抠到就刷新一次通知。
   ///
@@ -2316,6 +2360,7 @@ class MusicPlayerProvider extends ChangeNotifier {
     _lyricsTrackId = null;
     _artworkCache = null;
     _artworkFor = null;
+    _artworkLoadingFor = null;
     try {
       await _library.setAccount(acc);
       await _migrateResumeKeys();
