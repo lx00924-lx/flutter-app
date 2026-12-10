@@ -267,6 +267,22 @@ class MusicNotificationService {
     }
   }
 
+  /// engine=native 时在原生**已持有**的队列里按 [trackId] 切歌（2026-12-10，队列归原生第一步）。
+  ///
+  /// 只传 id 不传下标：`_tracks` 含云端歌，原生队列只有本地存在的文件，两边下标不对齐。
+  /// 返回 false = 通道不通 / 播放器不在 / 这首不在原生队列里 —— 调用方回退 [engineStart]。
+  Future<bool> engineSkipTo(String trackId) async {
+    if (!_available) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+          'engineSkipTo', <String, Object?>{'trackId': trackId});
+      return ok ?? false;
+    } catch (e) {
+      debugPrint('[MusicNotification][WARN] engineSkipTo 失败，回退 engineStart: $e');
+      return false;
+    }
+  }
+
   /// 切引擎 dart → native 时让原生从 [positionMs] 接手这一首（② UI，2026-12-08）。
   ///
   /// 6 个参数分开传，**不走 [engineCommand] 的 `arg` 塞 Map**（Any 参数类型易错）。

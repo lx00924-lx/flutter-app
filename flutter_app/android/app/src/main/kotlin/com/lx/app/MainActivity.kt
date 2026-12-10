@@ -98,7 +98,9 @@ class MainActivity: FlutterActivity() {
                     call.method == "setEngineMode" ||
                     call.method == "getEngineMode" ||
                     call.method == "engineCommand" ||
-                    call.method == "engineStart") null
+                    call.method == "engineStart" ||
+                    // engineSkipTo（2026-12-10）同理：原生队列内切歌，交棒会把正在放的原生停掉。
+                    call.method == "engineSkipTo") null
                 else MusicPlaybackService.handoffToDart(this)
             when (call.method) {
                 "isSupported" -> result.success(true)
@@ -233,6 +235,12 @@ class MainActivity: FlutterActivity() {
                         )
                         result.success(true)
                     }
+                }
+                "engineSkipTo" -> {
+                    // 队列归原生第一步（2026-12-10）：只传 trackId，在原生已持有的队列里切。
+                    // false = 播放器不在 / 不在队列里，Dart 回退 engineStart 重发整份队列。
+                    val id = call.argument<String>("trackId") ?: ""
+                    result.success(id.isNotBlank() && MusicPlaybackService.skipTo(id))
                 }
                 "setEngineMode" -> {
                     // 用户意图的唯一来源是 Dart；原生只读（见 NativePlaybackStore.engineMode）。

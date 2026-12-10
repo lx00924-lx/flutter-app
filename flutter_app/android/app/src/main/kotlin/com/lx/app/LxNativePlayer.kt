@@ -399,6 +399,26 @@ class LxNativePlayer(
         else Log.i(TAG, "已是队首，previous 忽略")
     }
 
+    /**
+     * 在已持有的队列里按 mediaId（= Dart 的 track.id）跳到这首、从 0 秒起播（2026-12-10，队列归原生第一步）。
+     * ⚠️ 按 id 找不按下标：Dart 的 _tracks 含云端歌，这里的队列只有本地且文件存在的曲目，下标不对齐。
+     * 返回 false = 不在队列里，调用方回退整份重发（engineStart）。
+     * 换歌后的 SP 写回 / 快照仍由 onMediaItemTransition 负责，这里不重复写。
+     */
+    fun skipToId(id: String): Boolean {
+        if (id.isBlank()) return false
+        for (i in 0 until player.mediaItemCount) {
+            if (player.getMediaItemAt(i).mediaId == id) {
+                player.seekTo(i, 0L)
+                player.play()
+                Log.i(TAG, "队内切歌 -> 第 $i 首 id=$id")
+                return true
+            }
+        }
+        Log.i(TAG, "id=$id 不在原生队列里，交回调用方回退")
+        return false
+    }
+
     /** 值与 Dart 的 MusicRepeatMode.name 一致；未知值按 off。 */
     fun setRepeatMode(mode: String) {
         player.repeatMode = when (mode) {

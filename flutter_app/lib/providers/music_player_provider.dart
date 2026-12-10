@@ -1525,8 +1525,10 @@ class MusicPlayerProvider extends ChangeNotifier {
     }
   }
 
-  /// engine=native 时切到第 [index] 首（2026-12-10）：重发整份队列 + 目标曲目，复用 engineStart，
-  /// 原生侧 setQueue 会从这首的 0 秒起播。队列内容与 [switchEngine] 里那份同规则（全曲库本地曲目）。
+  /// engine=native 时切到第 [index] 首（2026-12-10）：先 engineSkipTo 按 trackId 在原生已持有的队列里
+  /// seek（不重发队列）；没命中（播放器不在 / 不在队列里）才回退原路径 —— 重发整份队列 + 目标曲目，
+  /// 复用 engineStart，原生侧 setQueue 会从这首的 0 秒起播。回退队列内容与 [switchEngine] 里那份同规则（全曲库本地曲目）。
+  /// （2026-12-10 修正：原注释写「重发整份队列」是每次都走的路径，现在只是回退路径。）
   ///
   /// 先把 `_currentIndex` 设过去再等快照：否则沉浸页翻页提交后 build 看到「歌没变」，
   /// 会把 PageView 拽回原页，等快照到了又翻过去 —— 来回闪一下。快照到达后以快照为准。
@@ -1544,6 +1546,8 @@ class MusicPlayerProvider extends ChangeNotifier {
     _duration = t.duration ?? _duration;
     notifyListeners();
     unawaited(_rememberTrack(t));
+    // 命中原生队列就只 seek，不重发；成败仍以快照为准（_onEngineSnapshot 按 trackKey 抄）。
+    if (await MusicNotificationService.instance.engineSkipTo(t.id)) return;
     final ok = await MusicNotificationService.instance.engineStart(
       trackId: t.id,
       path: t.path,

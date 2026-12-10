@@ -140,6 +140,16 @@ class MusicPlaybackService : Service() {
         }
 
         /**
+         * 切歌（2026-12-10，队列归原生第一步）：在原生**已持有**的队列里按 trackId 跳过去，不重发队列、不 startForegroundService。
+         * 返回 false = 服务 / 播放器不在，或这首不在原生队列里 —— Dart 据此回退 [engineStart] 原路径。
+         * ⚠️ 用 trackId 不用下标：Dart 的 _tracks 含云端歌，原生队列只有本地存在的文件，两边下标不对齐。
+         */
+        fun skipTo(trackId: String): Boolean {
+            val p = instance?.player ?: return false
+            return p.skipToId(trackId)
+        }
+
+        /**
          * 切引擎 dart → native（② UI，2026-12-08）：先把曲目 / 位置写进 SP，再走 ACTION_NATIVE_PLAY。
          *
          * ⚠️ 失败不 launchAppForPlay：App 就在前台，`?play=1` 会触发 resumeForWidget → 又转发 play
