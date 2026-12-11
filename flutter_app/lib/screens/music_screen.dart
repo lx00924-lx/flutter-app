@@ -61,6 +61,15 @@ class _MusicScreenState extends State<MusicScreen>
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final track = player.currentTrack;
 
+    // 飞行快照的作废点（2026-12-11）：进度落到两端（不在飞），或屏幕尺寸变了
+    // （旋转 / 窗口缩放），快照就丢掉，下一次起飞重新取。
+    final screenSize = MediaQuery.sizeOf(context);
+    if (!_flyMid || _flySnapSize != screenSize) {
+      _flySnap = null;
+      _flyTextSize.clear();
+    }
+    _flySnapSize = screenSize;
+
     // 浮层展开时，返回键应该先收起浮层 —— 它已经不是路由了，
     // 不拦的话按返回会直接把整个音乐页退出（用户会觉得是"返回键失灵"）。
     return PopScope(
@@ -227,6 +236,9 @@ class _MusicScreenState extends State<MusicScreen>
             coverKey: _miniCoverKey,
             flyKeys: _miniFly,
             flyHidden: _flyHidden,
+            // 2026-12-11：进度离开 0 就冻结（拖动的第一帧、点击动画的第一帧都会走到这里），
+            // 回到 0 就解冻并重新测量。冻结前最后一次测量用的是静止状态下的正常宽度。
+            textFrozen: _sheetProgress > 0,
             onSheetProgressDelta: _nudgeSheet,
             coverHidden: _sheetProgress > 0.01 && _sheetProgress < 0.99,
             onSheetSettle: _settleSheet,
@@ -367,9 +379,43 @@ class _MusicScreenState extends State<MusicScreen>
   /// 拖动中间且 12 个位置都量到了，才把两头真元素藏起来交给飞行层。
   bool get _flyHidden => _flyMid && _flyRects() != null;
 
+  /// 起飞时的端点快照（2026-12-11）。
+  ///
+  /// 原来 `_flyRects()` 每帧重新 `_measure()`，拖动中迷你条自己在变形，
+  /// 起点 rect 跟着漂。现在第一次在飞行中量齐就存下来，整段飞行（含松手回弹、
+  /// 取消退回）都用它；进度回到 0/1 或屏幕尺寸变化时在 build 开头作废。
+  List<Rect>? _flySnap;
+  Size? _flySnapSize;
+
+  /// 起飞时锁定的文本：飞行中途换歌不让飞行副本跳字，落地后真元素自然同步。
+  String _flySnapTitle = '';
+  String _flySnapArtist = '';
+
+  /// 每段文字在「较宽那端」排一次版的结果尺寸，跟快照同生同灭。
+  final Map<int, Size> _flyTextSize = {};
+
   /// 按 [_FlyKeys.all] 顺序返回 [起点0, 终点0, 起点1, 终点1, ...]；
   /// 任何一个量不到就返回 null（整组不飞，真元素照常显示）。
+  /// 飞行中优先返回快照（见 [_flySnap]）。
   List<Rect>? _flyRects() {
+    if (_flySnap != null) return _flySnap;
+    final live = _measureFlyRects();
+    if (live != null && _flyMid) {
+      _flySnap = live;
+      _flyTextSize.clear();
+      // ⚠️ 这里在 build 期间被调用（经 _flyHidden / _flyingElements），
+      // 不能用 context.read（provider 在 debug 下会断言），用 listen:false。
+      final tr = Provider.of<MusicPlayerProvider>(context, listen: false)
+          .currentTrack;
+      _flySnapTitle = tr?.title ?? '';
+      _flySnapArtist =
+          (tr != null && tr.artist.isNotEmpty) ? tr.artist : '未知歌手';
+    }
+    return live;
+  }
+
+  /// 实测 12 个位置（不走快照）。
+  List<Rect>? _measureFlyRects() {
     final a = _miniFly.all, b = _bigFly.all;
     final out = <Rect>[];
     for (var i = 0; i < a.length; i++) {
@@ -395,18 +441,78 @@ class _MusicScreenState extends State<MusicScreen>
         ? const Color(0xFFE11D48)
         : (isDark ? Colors.white54 : Colors.black45);
     Rect at(int i) => Rect.lerp(r[i * 2], r[i * 2 + 1], t)!;
-    Widget text(int i, String s, TextStyle from, TextStyle to) =>
-        Positioned.fromRect(
-          rect: at(i),
+    final scaler = MediaQuery.textScalerOf(context);
+    final dir = Directionality.of(context);
+    // 文字：排一次版 + 等比缩放（2026-12-11）。
+    //
+    // 以前是 `overflow: ellipsis` + 字号 14→20 插值：宽度每帧在变，
+    // 「放不放得下」是二态，跨线那一帧完整↔省略号翻转 —— 展开、收起都闪。
+    // 现在：在两端中**较宽那端**、用**那端的字号**排一次版（宽度固定，
+    // 省略与否在这里一次定死），飞行中只做单一比例的等比缩放，不分别拉伸宽高。
+    // 两个方向用同一份排版（快照决定，与拖动方向无关）。
+    Widget text(int i, String s, TextStyle from, TextStyle to) {
+      final a = r[i * 2], b = r[i * 2 + 1];
+      final wideTo = b.width >= a.width;
+      final wide = wideTo ? b : a;
+      final wideStyle = wideTo ? to : from;
+      final narrowStyle = wideTo ? from : to;
+      final box = _flyTextSize.putIfAbsent(i, () {
+        // ⚠️ 必须传 textScaler，否则量出来的宽和真实渲染不一致。
+        final tp = TextPainter(
+          text: TextSpan(text: s, style: wideStyle),
+          textDirection: dir,
+          textScaler: scaler,
+          maxLines: 1,
+          ellipsis: '…',
+        )..layout(maxWidth: wide.width);
+        final sz = tp.size;
+        tp.dispose();
+        return sz;
+      });
+      final cur = at(i);
+      if (box.width <= 0 || box.height <= 0) {
+        return Positioned.fromRect(rect: cur, child: const SizedBox.shrink());
+      }
+      // 比例：宽端 = 1，窄端 = 两端字号比（落地时字形大小与真元素一致），
+      // 中间线性；再按当前高度封顶，避免竖向溢出。只有一个 k，字不会变形。
+      final kNarrow =
+          (narrowStyle.fontSize ?? 14) / (wideStyle.fontSize ?? 14);
+      final p = wideTo ? t : 1 - t; // 1 = 在宽端
+      var k = kNarrow + (1 - kNarrow) * p;
+      if (box.height * k > cur.height) k = cur.height / box.height;
+      return Positioned.fromRect(
+        rect: cur,
+        child: ClipRect(
           child: Align(
             alignment:
                 Alignment.lerp(Alignment.centerLeft, Alignment.center, t)!,
-            child: Text(s,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle.lerp(from, to, t)),
+            child: SizedBox(
+              width: box.width * k,
+              height: box.height * k,
+              child: OverflowBox(
+                alignment: Alignment.topLeft,
+                minWidth: wide.width,
+                maxWidth: wide.width,
+                minHeight: box.height,
+                maxHeight: box.height,
+                child: Transform.scale(
+                  scale: k,
+                  alignment: Alignment.topLeft,
+                  // 宽度恒为 wide.width：省略号只在这一个宽度下判一次，
+                  // 飞行中不会再翻转。颜色是连续量，照常插值。
+                  child: Text(s,
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: wideStyle.copyWith(
+                          color: Color.lerp(from.color, to.color, t))),
+                ),
+              ),
+            ),
           ),
-        );
+        ),
+      );
+    }
     Widget icon(int i, IconData d, double from, double to, Color? c,
             {Color? bg}) =>
         Positioned.fromRect(
@@ -420,12 +526,13 @@ class _MusicScreenState extends State<MusicScreen>
           ),
         );
     return [
-      text(0, track.title,
+      // 文本用起飞时锁定的那份（中途换歌不跳字）。
+      text(0, _flySnapTitle,
           const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
           const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
       text(
           1,
-          track.artist.isNotEmpty ? track.artist : '未知歌手',
+          _flySnapArtist,
           TextStyle(
               fontSize: 11, color: isDark ? Colors.white60 : Colors.black54),
           TextStyle(
@@ -1424,6 +1531,7 @@ class _MiniPlayer extends StatelessWidget {
     this.coverKey,
     this.flyKeys,
     this.flyHidden = false,
+    this.textFrozen = false,
   });
 
   /// 挂在 44x44 封面上，给外层实测飞行封面的起点。
@@ -1434,6 +1542,9 @@ class _MiniPlayer extends StatelessWidget {
 
   /// 拖动中间藏起这 6 个元素（外层在画飞行副本），布局保留。
   final bool flyHidden;
+
+  /// 展开/收起期间冻结歌名、歌手的滚动和省略号判定（见 [_MarqueeText.frozen]）。
+  final bool textFrozen;
 
   Widget _fly(GlobalKey? k, Widget child) => Opacity(
         opacity: flyHidden ? 0 : 1,
@@ -1535,6 +1646,7 @@ class _MiniPlayer extends StatelessWidget {
                         _fly(
                           flyKeys?.title,
                           _MarqueeText(
+                            frozen: textFrozen,
                             text: track?.title ?? '还没有正在播放的音乐',
                             style: const TextStyle(
                                 fontSize: 14, fontWeight: FontWeight.w600),
@@ -1544,6 +1656,7 @@ class _MiniPlayer extends StatelessWidget {
                         _fly(
                           flyKeys?.artist,
                           _MarqueeText(
+                            frozen: textFrozen,
                             text: hasTrack
                                 ? (track!.artist.isNotEmpty
                                     ? track!.artist
@@ -3338,10 +3451,22 @@ void openImmersivePlayer(BuildContext context) {
 /// ⚠️ 宽度只在**文本或约束变化时**重量一次。每帧调 `TextPainter.layout()`
 /// 在这台 2 核机器上是实打实的开销。
 class _MarqueeText extends StatefulWidget {
-  const _MarqueeText({required this.text, required this.style});
+  const _MarqueeText({
+    required this.text,
+    required this.style,
+    this.frozen = false,
+  });
 
   final String text;
   final TextStyle style;
+
+  /// 冻结「滚不滚 / 省略号」的判定（2026-12-11）。
+  ///
+  /// 展开/收起动画期间 mini 条的可用宽度是被挤压过的失真值，拿它判断
+  /// 「放不放得下」没有意义，`overflow` 在 0 附近抖时会在完整文字和省略号之间闪。
+  /// 所以 frozen 为 true 时沿用冻结前最后一次正常测量的结果，不重新测量、不切换分支；
+  /// frozen 从 true 变回 false 时强制重新测量（见 didUpdateWidget），不会一直用旧值。
+  final bool frozen;
 
   @override
   State<_MarqueeText> createState() => _MarqueeTextState();
@@ -3360,6 +3485,9 @@ class _MarqueeTextState extends State<_MarqueeText>
   /// 当前是否处于滚动态（用于滞后判定，见 build 里的说明）。
   bool _scrolling = false;
 
+  /// 最后一次正常（非冻结）测量得到的 overflow，冻结期间滚动距离用它。
+  double _lastOverflow = 0;
+
   @override
   void dispose() {
     _ctrl?.dispose();
@@ -3372,6 +3500,10 @@ class _MarqueeTextState extends State<_MarqueeText>
     if (old.text != widget.text || old.style != widget.style) {
       _textWidth = null; // 文本变了，下次 build 重量
       _stop();
+    }
+    // 解冻：动画结束、宽度回到真值，强制重新测量一次，避免一直沿用冻结前的结果。
+    if (old.frozen && !widget.frozen) {
+      _textWidth = null;
     }
   }
 
@@ -3418,8 +3550,13 @@ class _MarqueeTextState extends State<_MarqueeText>
           return Text(widget.text, style: widget.style, maxLines: 1);
         }
 
+        // 冻结生效的前提是之前正常测量过；没测量过（例如动画中途换了歌）就照常测量。
+        final frozen =
+            widget.frozen && _textWidth != null && _lastMaxWidth != null;
+
         // 只在文本或宽度变了时重量。
-        if (_textWidth == null || _lastMaxWidth != maxW) {
+        // （冻结期间跳过：此时 maxW 是动画里的失真值，见 [_MarqueeText.frozen]。）
+        if (!frozen && (_textWidth == null || _lastMaxWidth != maxW)) {
           _lastMaxWidth = maxW;
           final tp = TextPainter(
             text: TextSpan(text: widget.text, style: widget.style),
@@ -3432,20 +3569,33 @@ class _MarqueeTextState extends State<_MarqueeText>
           _textWidth = tp.width;
         }
 
-        final overflow = (_textWidth ?? 0) - maxW;
+        final overflow = frozen ? _lastOverflow : (_textWidth ?? 0) - maxW;
         // 2026-12-11 加滞后：原来是单一阈值 overflow <= 1。飞行动画期间 maxW 每帧
         // 在变，文本宽刚好在边界附近时会逐帧在「省略号静态文本」和「裁切的滚动文本」
         // 之间翻转，看起来就是末尾几个字和 ... 来回闪。
         // 现在：进入滚动要 overflow > 8，退出滚动要 overflow <= 0，中间带保持原状态。
-        final shouldScroll = _scrolling ? overflow > 0 : overflow > 8;
+        // 冻结期间（2026-12-11）滞后也不算了，直接沿用冻结前的分支。
+        final shouldScroll = frozen
+            ? _scrolling
+            : (_scrolling ? overflow > 0 : overflow > 8);
+        if (!frozen) _lastOverflow = overflow;
         if (!shouldScroll) {
           // 放得下（或处于滞后带内且原本就是静态）：静态文本（不滚，也不起动画）。
           _stop();
-          return Text(
+          final text = Text(
             widget.text,
             style: widget.style,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
+          );
+          if (!frozen) return text;
+          // 冻结时：Text 自己的省略号也会随实际宽度变，所以按冻结前的宽度排版，
+          // 超出部分直接裁掉 —— 有没有省略号和冻结前完全一致。
+          return UnconstrainedBox(
+            constrainedAxis: Axis.vertical,
+            alignment: Alignment.centerLeft,
+            clipBehavior: Clip.hardEdge,
+            child: SizedBox(width: _lastMaxWidth, child: text),
           );
         }
 
