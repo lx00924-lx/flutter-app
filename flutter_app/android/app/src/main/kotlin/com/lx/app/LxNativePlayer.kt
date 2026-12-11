@@ -473,6 +473,10 @@ class LxNativePlayer(
             )
             // 2026-12-10：单曲（playFile 兜底）不覆盖已存的整份队列，否则一次兜底就把队列永久缩成 1 首。
             if (items.size > 1) NativePlaybackStore.saveQueueJson(app, queueToJson(items))
+            // 2026-12-11（第 8 条，闪一下三角）：playWhenReady 必须在 setMediaItems 之前设。
+            // setMediaItems/prepare 会同步触发 BUFFERING 帧 → publish()，那一刻若 playWhenReady 还是 false，
+            // displayPlaying() 就按「没在播」写一帧 music_is_playing=false，小组件会「竖线→三角→竖线」闪一下。
+            player.playWhenReady = autoplay
             player.setMediaItems(items, idx, startPositionMs.coerceAtLeast(0L))
             player.prepare()
             if (autoplay) player.play()
