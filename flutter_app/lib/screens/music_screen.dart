@@ -3357,6 +3357,9 @@ class _MarqueeTextState extends State<_MarqueeText>
   /// 上一次量宽度时的约束宽度，变了要重量。
   double? _lastMaxWidth;
 
+  /// 当前是否处于滚动态（用于滞后判定，见 build 里的说明）。
+  bool _scrolling = false;
+
   @override
   void dispose() {
     _ctrl?.dispose();
@@ -3373,6 +3376,7 @@ class _MarqueeTextState extends State<_MarqueeText>
   }
 
   void _stop() {
+    _scrolling = false;
     _ctrl?.stop();
     _ctrl?.dispose();
     _ctrl = null;
@@ -3429,8 +3433,13 @@ class _MarqueeTextState extends State<_MarqueeText>
         }
 
         final overflow = (_textWidth ?? 0) - maxW;
-        if (overflow <= 1) {
-          // 放得下：静态文本（不滚，也不起动画）。
+        // 2026-12-11 加滞后：原来是单一阈值 overflow <= 1。飞行动画期间 maxW 每帧
+        // 在变，文本宽刚好在边界附近时会逐帧在「省略号静态文本」和「裁切的滚动文本」
+        // 之间翻转，看起来就是末尾几个字和 ... 来回闪。
+        // 现在：进入滚动要 overflow > 8，退出滚动要 overflow <= 0，中间带保持原状态。
+        final shouldScroll = _scrolling ? overflow > 0 : overflow > 8;
+        if (!shouldScroll) {
+          // 放得下（或处于滞后带内且原本就是静态）：静态文本（不滚，也不起动画）。
           _stop();
           return Text(
             widget.text,
@@ -3440,6 +3449,7 @@ class _MarqueeTextState extends State<_MarqueeText>
           );
         }
 
+        _scrolling = true;
         _ensureAnimation(overflow);
         final ctrl = _ctrl;
         if (ctrl == null) {
@@ -3529,22 +3539,66 @@ class _MiniPlayerDragArea extends StatefulWidget {
 }
 
 class _MiniPlayerDragAreaState extends State<_MiniPlayerDragArea> {
+  /// 本次拖拽是否由 App 接管。起点落在系统手势区时为 false，整次拖拽都不响应。
+  bool _active = false;
+
+  /// 本次拖拽是否已经把增量交给过外层（没交过就不必 settle）。
+  bool _moved = false;
+
+  /// 本次拖拽累计交给外层的增量，被系统抢走时原样撤回。
+  double _accum = 0;
+
   @override
   Widget build(BuildContext context) {
-    final screenH = MediaQuery.of(context).size.height;
+    final mq = MediaQuery.of(context);
+    final screenH = mq.size.height;
+    // 2026-12-11：系统手势与 App 手势的边界。
+    // 屏幕最底部 systemGestureInsets.bottom（手势导航的上滑多任务区）归系统；
+    // 三键导航时该值为 0，再用 viewPadding.bottom 兜底，留出导航栏高度。
+    // 起点在此线以下的拖拽一律放给系统，起点在迷你条本体上（此线以上）照常跟手展开。
+    final systemEdge = screenH -
+        (mq.systemGestureInsets.bottom > mq.viewPadding.bottom
+            ? mq.systemGestureInsets.bottom
+            : mq.viewPadding.bottom);
     return GestureDetector(
       // ⚠️ 必须 opaque：Row 里图标之间的空白 hit test 打不穿，
       // 从那儿开始上滑就收不到事件（这正是 2026-12-01 之前"上滑没反应"的根因）。
       behavior: HitTestBehavior.opaque,
+      onVerticalDragStart: (d) {
+        _active = d.globalPosition.dy < systemEdge;
+        _moved = false;
+        _accum = 0;
+      },
       onVerticalDragUpdate: (d) {
+        if (!_active) return;
         final cb = widget.onDragDelta;
         if (cb == null) return;
-        cb(-d.delta.dy / screenH);
+        _moved = true;
+        final v = -d.delta.dy / screenH;
+        _accum += v;
+        cb(v);
       },
       onVerticalDragEnd: (d) {
-        widget.onDragSettle?.call(d.primaryVelocity ?? 0);
+        if (_active && _moved) {
+          widget.onDragSettle?.call(d.primaryVelocity ?? 0);
+        }
+        _active = false;
+        _moved = false;
       },
-      onVerticalDragCancel: () => widget.onDragSettle?.call(0),
+      // 被取消 = 手势被系统（多任务/返回）抢走了。原来传 0，外层会按已累积进度
+      // 判定，可能直接补满进沉浸页。
+      // ⚠️ 不能靠传"向下甩速"来强制退回：外层 _settleSheet 是
+      // `progress > 0.35 || velocity < -700`，甩速只能促成展开、压不住进度。
+      // 所以先把本次交出去的增量原样撤回，进度回到拖拽前，再 settle(0) 必然退回。
+      onVerticalDragCancel: () {
+        if (_active && _moved) {
+          widget.onDragDelta?.call(-_accum);
+          widget.onDragSettle?.call(0);
+        }
+        _active = false;
+        _moved = false;
+        _accum = 0;
+      },
       child: GestureDetector(
         onTap: widget.onOpen,
         child: widget.child,
