@@ -84,8 +84,15 @@ class _MusicScreenState extends State<MusicScreen>
       //
       // 用户要的是「拖进来和点进来都要盖住顶部 —— 返回箭头、标题、文件夹、
       // 三个点那一排」。沉浸页是 music 页 body 里的浮层，`Positioned.fill`
-      // 够不到 AppBar，所以这里在浮层起来时把 AppBar 塌成 0 高度，
+      // 够不到 AppBar，所以这里在浮层起来时把 AppBar 的**工具栏**塌成 0 高度，
       // body 的起点就挪到状态栏下沿，浮层能整块盖上去。
+      //
+      // ⚠️ 只塌工具栏、不塌状态栏（2026-12-11 修正）：原来用
+      // `PreferredSize(Size.zero)` 把整个 AppBar 连状态栏那条一起塌掉，
+      // body 就从屏幕最顶开始 —— 拖动第一帧「歌单/云端/文件夹」那排
+      // 顶进状态栏，沉浸页也铺进状态栏，跟音乐页的白色状态栏有色差。
+      // `AppBar(toolbarHeight: 0)` 仍会用 AppBar 自己的底色画出状态栏那一条
+      // （颜色、状态栏图标样式都和正常时一致），只把下面那排收成 0。
       //
       // ⚠️ 结构不动、只把高度塌成 0：直接 `appBar: null` 会让 body 在
       // 某一帧整体跳一下，正在插值的飞行封面会跟着抖。
@@ -93,9 +100,9 @@ class _MusicScreenState extends State<MusicScreen>
       // 判据用 `_sheetProgress > 0`：拖动和点击走的是同一条进度，
       // 两种进入方式的表现必然一致 —— 这正是他报的那条。
       appBar: _sheetProgress > 0
-          ? PreferredSize(
-              preferredSize: Size.zero,
-              child: const SizedBox.shrink(),
+          ? AppBar(
+              toolbarHeight: 0,
+              automaticallyImplyLeading: false,
             )
           : AppBar(
         title: const Text('音乐'),
@@ -2840,18 +2847,18 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                 // 动画到 1 时人是全屏专注看的，拖动时手指还压在迷你条上、
                 // 视线停在封面，于是同一件事看起来像两个症状。
                 //
-                // 修法：让**音乐页在浮层起来时把自己的 AppBar 让开**
-                // （见音乐页 `Scaffold` 的 `_sheetProgress` 判定），
-                // 沉浸页这边再补一条从屏幕顶部开始的底色，两者一起做到"全覆盖"。
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  top: 0,
-                  height: media.padding.top,
-                  child: ColoredBox(
-                    color: Theme.of(context).scaffoldBackgroundColor,
-                  ),
-                ),
+                // 修法：让**音乐页在浮层起来时把自己的 AppBar 工具栏让开**
+                // （见音乐页 `Scaffold` 的 `_sheetProgress` 判定）。
+                //
+                // ### 原来这里那条「状态栏高度的底色块」为什么删了（2026-12-11）
+                //
+                // 原先 AppBar 是连状态栏一起塌成 0 的，顶上会露空，于是这里补了一条
+                // `top: 0, height: media.padding.top` 的 scaffoldBackgroundColor 色块。
+                // 结果它**正好盖在状态栏上**，颜色又和音乐页 AppBar 不同 ——
+                // 用户靠这个色差发现「沉浸页全屏覆盖了状态栏」。
+                // 现在音乐页只塌工具栏、状态栏那条仍由 AppBar 自己画，
+                // 本页从状态栏下沿开始，顶上不再露空，这个色块就不需要了。
+                // ⚠️ 别再加回来：要盖的是 AppBar 那排，不是状态栏。
                 SafeArea(
                   child: Column(
                     children: [
@@ -3570,14 +3577,14 @@ class _MarqueeTextState extends State<_MarqueeText>
         }
 
         final overflow = frozen ? _lastOverflow : (_textWidth ?? 0) - maxW;
-        // 2026-12-11 加滞后：原来是单一阈值 overflow <= 1。飞行动画期间 maxW 每帧
-        // 在变，文本宽刚好在边界附近时会逐帧在「省略号静态文本」和「裁切的滚动文本」
-        // 之间翻转，看起来就是末尾几个字和 ... 来回闪。
-        // 现在：进入滚动要 overflow > 8，退出滚动要 overflow <= 0，中间带保持原状态。
-        // 冻结期间（2026-12-11）滞后也不算了，直接沿用冻结前的分支。
-        final shouldScroll = frozen
-            ? _scrolling
-            : (_scrolling ? overflow > 0 : overflow > 8);
+        // 2026-12-11 曾在这里加过「滞后」：进入滚动要 overflow > 8、退出要 <= 0，
+        // 本意是防飞行动画期间 maxW 每帧变化导致的来回翻转。
+        // ⚠️ 2026-12-11 晚撤回：那次的真凶不在这一层 —— 闪的是**飞行副本**
+        // （`_flyingElements` 里那个普通 Text），不是迷你条本体自己。
+        // 飞行副本已改成「按宽端排一次版 + 等比缩放」，本循环里也不再判断。
+        // 滞后留着只剩坏处：静态时宽度并不变化、本来就不会跳，却会让
+        // 超出 0~8dp 的文字不滚动、被裁掉约 8dp。所以恢复成单一阈值。
+        final shouldScroll = frozen ? _scrolling : overflow > 1;
         if (!frozen) _lastOverflow = overflow;
         if (!shouldScroll) {
           // 放得下（或处于滞后带内且原本就是静态）：静态文本（不滚，也不起动画）。
