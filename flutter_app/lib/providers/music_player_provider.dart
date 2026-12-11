@@ -84,6 +84,12 @@ class MusicPlayerProvider extends ChangeNotifier {
   String _engineMode = 'dart';
   bool get _isNativeEngine => _engineMode == 'native';
 
+  /// [_engineMode] 是否已从原生 SP 读出（2026-12-11，小组件「没有正在播放」）。
+  /// 构造函数里同步订阅的 playerStateStream 会在 initialize() 读出引擎模式之前吐一帧 idle，
+  /// 那时若按默认值 'dart' 走 [_syncWidget] 的全量分支，会把 has_track=false 写进小组件，
+  /// 而 native 分支之后只写歌词、再也不会写回。读出之前 [_syncWidget] 一律不写。
+  bool _engineModeLoaded = false;
+
   /// engine=native 时把界面按钮转给原生。状态不在这里改，等快照回来再抄。
   Future<void> _forwardToEngine(String command, [Object? arg]) =>
       MusicNotificationService.instance.engineCommand(command, arg: arg);
@@ -525,6 +531,8 @@ class MusicPlayerProvider extends ChangeNotifier {
     await MusicNotificationService.instance.init();
     // 引擎模式只在这里读一次进缓存（2026-12-08）。
     _engineMode = await MusicNotificationService.instance.getEngineMode();
+    // 读到了才放行 _syncWidget（见 [_engineModeLoaded]）；本函数末尾那次 _syncWidget() 依赖这里已置位。
+    _engineModeLoaded = true;
     MusicNotificationService.instance.onCommand = _handleNotificationCommand;
     // 原生交棒回 Dart（C1 阶段 1）：从原生停下的那一秒接着放。
     MusicNotificationService.instance.onNativeHandoff =
@@ -1905,6 +1913,8 @@ class MusicPlayerProvider extends ChangeNotifier {
   ///
   /// 所有需要让小组件跟上的时机都该走这里，别再各写一份参数列表。
   void _syncWidget() {
+    // 2026-12-11：引擎模式还没读出来时不许按默认 'dart' 写小组件（冷启动第一帧 idle 走的是同步路径）。
+    if (!_engineModeLoaded) return;
     // 2026-12-11（现象 B / C）：engine=native 时小组件归原生写（LxNativePlayer.publish /
     // loadArtwork）。Dart 这时的 _playing 来自闲置的 just_audio、封面缓存也是空的，
     // 照写会把原生刚写好的「在播 / 循环 / 随机 / 封面」盖回旧值 —— 冷启动那句 _syncWidget() 就是这么盖掉的。

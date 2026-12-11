@@ -333,17 +333,35 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
          * 播放态 / 随机 / 循环由 [pushPlayStateFromNative] 写，不在这里；歌词行与「词」按钮仍归 Dart
          * （MusicWidgetService.syncLyricOnly），进度键原生不写 —— 2026-12-11 修正：原句「播放态、进度等其余键不碰」已不成立。
          * SP 名 "HomeWidgetPreferences" 是 home_widget 插件固定用的那份，与 widgetData 同源。
+         *
+         * 2026-12-11 修正（小组件闪一下）：上面「先清封面」只在换歌时成立。[keepArt] = true（同曲续播）时保留现有封面；
+         * [redraw] = false 时只落盘不重画，记下 [pendingRedraw]，由随后的 [pushArtFromNative] 一次画好曲目 + 封面。
          */
-        fun pushTrackFromNative(context: Context, title: String, artist: String) {
+        fun pushTrackFromNative(
+            context: Context,
+            title: String,
+            artist: String,
+            keepArt: Boolean = false,
+            redraw: Boolean = true,
+        ) {
             val app = context.applicationContext
-            app.getSharedPreferences("HomeWidgetPreferences", Context.MODE_PRIVATE).edit()
+            val e = app.getSharedPreferences("HomeWidgetPreferences", Context.MODE_PRIVATE).edit()
                 .putBoolean(KEY_HAS_TRACK, true)
                 .putString(KEY_TITLE, title)
                 .putString(KEY_ARTIST, artist)
-                .putString(KEY_ART_PNG, "")
-                .apply()
-            redrawAll(app)
+            if (!keepArt) e.putString(KEY_ART_PNG, "")
+            e.apply()
+            if (redraw) {
+                pendingRedraw = false
+                redrawAll(app)
+            } else {
+                pendingRedraw = true
+            }
         }
+
+        /** 曲目已落盘但还没重画（等封面一起画）。只在主线程读写（transition 与 loadArtwork 回调都在 handler 上）。 */
+        @Volatile
+        private var pendingRedraw = false
 
         /**
          * 原生引擎写播放态 / 随机 / 循环（2026-12-11，现象 B）。
@@ -364,6 +382,9 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
                 .putBoolean(KEY_SHUFFLE, shuffle)
                 .putString(KEY_REPEAT, repeat)
                 .apply()
+            // 2026-12-11（审核补）：换歌后还在等封面（pendingRedraw）时，这里先画就会画出一帧无封面的
+            // 中间态 —— 而那正是要消掉的「闪」。只落盘，等 pushArtFromNative 一次画好。
+            if (pendingRedraw) return
             redrawAll(app)
         }
 
@@ -372,9 +393,13 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
             val app = context.applicationContext
             val b64 = if (bytes != null && bytes.isNotEmpty())
                 android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP) else ""
-            app.getSharedPreferences("HomeWidgetPreferences", Context.MODE_PRIVATE).edit()
+            val sp = app.getSharedPreferences("HomeWidgetPreferences", Context.MODE_PRIVATE)
+            // 2026-12-11：同曲续播时读出的封面与 SP 现值相同，又没有待补的曲目重画，就不再重画（少一次 IPC、少一次闪）。
+            if (!pendingRedraw && sp.getString(KEY_ART_PNG, null) == b64) return
+            sp.edit()
                 .putString(KEY_ART_PNG, b64)
                 .apply()
+            pendingRedraw = false
             redrawAll(app)
         }
 

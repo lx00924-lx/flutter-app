@@ -357,6 +357,10 @@ class LxNativePlayer(
                 // 顺序反了 Dart 会收到「新位置 + 旧曲目」的一帧。强停后续播也靠这里写的 lastPath。
                 if (mediaItem != null) {
                     val md = mediaItem.mediaMetadata
+                    // 2026-12-11（小组件闪一下）：必须在 saveTrack 之前读旧 trackId —— 写完就分不出是不是同一首了。
+                    // 强停后点小组件续播走 playFile，mediaId 就是 lastTrackId，这里为 true。
+                    val sameTrack = mediaItem.mediaId.isNotEmpty() &&
+                        mediaItem.mediaId == NativePlaybackStore.lastTrackId(app)
                     NativePlaybackStore.saveTrack(
                         app,
                         mediaItem.localConfiguration?.uri?.path ?: NativePlaybackStore.lastPath(app),
@@ -375,12 +379,18 @@ class LxNativePlayer(
                     MusicNotificationBridge.artwork = null
                     // 小组件读的是 home_widget 的 SP，原生引擎下 Dart 不写它，这里同步补写并重画。
                     // 定义在基类 MusicWidgetProviderBase 的 companion 里，Kotlin 不能经子类名访问。
+                    // 2026-12-11（闪一下）：同曲续播保留小组件现有封面、当场重画一次；换歌则清封面但先不重画，
+                    // 等 loadArtwork 读完（含读不到）由 pushArtFromNative 一次画好「曲目 + 封面」，不出无封面的中间帧。
+                    // 没有本地路径就不会去读封面，只能当场重画，否则新曲目一直画不出来。
+                    val artPath = mediaItem.localConfiguration?.uri?.path
                     MusicWidgetProviderBase.pushTrackFromNative(
                         app,
                         MusicNotificationBridge.title,
                         MusicNotificationBridge.artist,
+                        keepArt = sameTrack,
+                        redraw = sameTrack || artPath == null,
                     )
-                    mediaItem.localConfiguration?.uri?.path?.let { loadArtwork(it, mediaItem.mediaId) }
+                    artPath?.let { loadArtwork(it, mediaItem.mediaId) }
                 }
                 publish()
             }
