@@ -69,10 +69,100 @@ class MusicApiService {
     );
     final data = resp.data;
     if (data == null || data['tracks'] is! List) return [];
-    return (data['tracks'] as List)
+    final maps = (data['tracks'] as List)
         .whereType<Map>()
-        .map((e) => MusicTrack.fromServerJson(Map<String, dynamic>.from(e)))
+        .map((e) => Map<String, dynamic>.from(e))
         .toList();
+    // 顺带记下哪些曲目在服务器上有歌词（服务端 publicTrack 只回 hasLyrics 布尔）。
+    // 为什么记在这里而不是 MusicTrack 上：本批次不允许改模型文件；而列表每次刷新
+    // 都会整份重建这张表，不会和服务端漂移。
+    _serverIdsWithLyrics
+      ..clear()
+      ..addAll(maps
+          .where((m) => m['hasLyrics'] == true)
+          .map((m) => m['id']?.toString() ?? '')
+          .where((id) => id.isNotEmpty));
+    return maps.map(MusicTrack.fromServerJson).toList();
+  }
+
+  /// 最近一次拉列表时，服务器说「有歌词」的 serverId。
+  final Set<String> _serverIdsWithLyrics = <String>{};
+
+  /// 这首云端曲目在服务器上有没有歌词。
+  ///
+  /// 歌词查找链靠它决定要不要发 GET：false 就**不发请求**，
+  /// 否则每首没歌词的歌每次播放都会白打一次服务器。
+  bool serverHasLyrics(String serverId) =>
+      _serverIdsWithLyrics.contains(serverId);
+
+  /// 拉一首云端曲目的歌词正文。服务器说没有（404）返回 null；其它错误抛出。
+  Future<String?> getLyrics({
+    required String userId,
+    required String clientSessionId,
+    required String serverId,
+  }) async {
+    _ensureConfigured();
+    try {
+      final resp = await _dio.get<Map<String, dynamic>>(
+        '$_base/api/music/$serverId/lyrics',
+        queryParameters: {'userId': userId},
+        options: _opts(userId: userId, clientSessionId: clientSessionId),
+      );
+      final lrc = resp.data?['lrc'];
+      return lrc is String && lrc.isNotEmpty ? lrc : null;
+    } on DioException catch (e) {
+      // 只有服务端明确说「没有歌词」才当作「无歌词」；路由不存在等 404 照样抛，
+      // 不把坏了的链路伪装成「这首歌没歌词」。
+      final data = e.response?.data;
+      if (e.response?.statusCode == 404 &&
+          data is Map &&
+          data['error'] == '这首歌没有歌词') {
+        _serverIdsWithLyrics.remove(serverId);
+        return null;
+      }
+      rethrow;
+    }
+  }
+
+  /// 把歌词存到服务器（跟曲目同一行，换设备还在）。
+  ///
+  /// 失败时抛出，异常信息里带服务端给的 error 文案（如「歌词文件过大」）。
+  Future<void> putLyrics({
+    required String userId,
+    required String clientSessionId,
+    required String serverId,
+    required String lrc,
+  }) async {
+    _ensureConfigured();
+    try {
+      await _dio.put<Map<String, dynamic>>(
+        '$_base/api/music/$serverId/lyrics',
+        data: {'userId': userId, 'lrc': lrc},
+        options: _opts(userId: userId, clientSessionId: clientSessionId),
+      );
+      _serverIdsWithLyrics.add(serverId);
+    } on DioException catch (e) {
+      final data = e.response?.data;
+      final msg = data is Map && data['error'] is String
+          ? data['error'] as String
+          : '上传歌词失败（${e.response?.statusCode ?? e.type.name}）';
+      throw Exception(msg);
+    }
+  }
+
+  /// 清掉服务器上这首歌的歌词。
+  Future<void> deleteLyrics({
+    required String userId,
+    required String clientSessionId,
+    required String serverId,
+  }) async {
+    _ensureConfigured();
+    await _dio.delete<Map<String, dynamic>>(
+      '$_base/api/music/$serverId/lyrics',
+      queryParameters: {'userId': userId},
+      options: _opts(userId: userId, clientSessionId: clientSessionId),
+    );
+    _serverIdsWithLyrics.remove(serverId);
   }
 
   /// 拉服务端那份歌单（可能为空）。

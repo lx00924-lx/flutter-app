@@ -1160,7 +1160,7 @@ class _LyricsSheet extends StatelessWidget {
                         player.lyricsLoading
                             ? '正在读取歌词…'
                             : (player.lyrics.isEmpty
-                                ? '暂无歌词（可导入 .lrc）'
+                                ? (player.lyrics.error ?? '暂无歌词（可导入 .lrc）')
                                 : '${player.lyrics.length} 行歌词'),
                         style: TextStyle(
                           fontSize: 11,
@@ -1331,6 +1331,22 @@ class _TrackTile extends StatelessWidget {
                         title: const Text('取消下载'),
                         onTap: () => Navigator.pop(context, 'cancel'),
                       ),
+                    // 两个歌词按钮的区别：上传 = 存服务器（换设备还在）；
+                    // 选择本地 = 只在这台设备（不上传）。
+                    ListTile(
+                      leading: const Icon(Icons.cloud_upload_outlined),
+                      title: const Text('上传歌词文件'),
+                      subtitle: Text(track.isServer
+                          ? '存到服务器，换设备也能看到'
+                          : '这首歌不在服务器上，不适用'),
+                      onTap: () => Navigator.pop(context, 'lyrics_upload'),
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.lyrics_outlined),
+                      title: const Text('选择本地歌词文件'),
+                      subtitle: const Text('只在这台设备上使用，不上传'),
+                      onTap: () => Navigator.pop(context, 'lyrics_local'),
+                    ),
                     ListTile(
                       leading: const Icon(Icons.remove_circle_outline),
                       title: const Text('从播放列表移除'),
@@ -1354,6 +1370,15 @@ class _TrackTile extends StatelessWidget {
                   ..clearSnackBars()
                   ..showSnackBar(SnackBar(content: Text(notice)));
               }
+            } else if (action == 'lyrics_upload' ||
+                action == 'lyrics_local') {
+              final msg = action == 'lyrics_upload'
+                  ? await player.uploadLyricsFor(track)
+                  : await player.useLocalLyricsFor(track);
+              if (msg == null || !context.mounted) return;
+              ScaffoldMessenger.of(context)
+                ..clearSnackBars()
+                ..showSnackBar(SnackBar(content: Text(msg)));
             } else if (action == 'cancel' && task != null) {
               await player.cancelDownload(task.serverId);
             } else if (action == 'remove') {

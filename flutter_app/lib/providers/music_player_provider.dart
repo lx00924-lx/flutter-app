@@ -2033,7 +2033,26 @@ class MusicPlayerProvider extends ChangeNotifier {
     _lyricsLoading = true;
     notifyListeners();
     try {
-      final loaded = await LyricsService.instance.loadFor(track);
+      final userId = _settings.settings.loginAccount.trim();
+      final sid = _settings.settings.clientSessionId.trim();
+      final loaded = await LyricsService.instance.loadFor(
+        track,
+        // hasLyrics 随列表回来；false 时 LyricsService 不会发请求。
+        serverHasLyrics: track.isServer &&
+            MusicApiService.instance.serverHasLyrics(track.serverId),
+        fetchServer: (!track.isServer || userId.isEmpty || sid.isEmpty)
+            ? null
+            : () => MusicApiService.instance.getLyrics(
+                  userId: userId,
+                  clientSessionId: sid,
+                  serverId: track.serverId,
+                ),
+        pickedLocalPath: track.isServer
+            ? null
+            : MusicLibraryService.instance.lyricPathFor(track.id),
+        onPickedPathMissing: () =>
+            unawaited(MusicLibraryService.instance.removeLyricPath(track.id)),
+      );
       // 读的过程中用户可能又切歌了 —— 过期结果不能盖掉新的。
       if (_lyricsTrackId != track.id) return;
       _lyrics = loaded;
@@ -2087,6 +2106,74 @@ class MusicPlayerProvider extends ChangeNotifier {
       notifyListeners();
     }
     return lyrics.length;
+  }
+
+  /// 挑一个 `.lrc` 并做严格 UTF-8 检查。返回 (路径, 文本, 提示)：
+  /// 用户取消三者全 null；读坏了只有提示。
+  Future<({String? path, String? lrc, String? message})> _pickLrc() async {
+    final picked = await MusicApiService.instance.pickLyricFiles();
+    if (picked.isEmpty) return (path: null, lrc: null, message: null);
+    final path = picked.first.path;
+    if (path == null || path.isEmpty) {
+      return (path: null, lrc: null, message: '读不到所选文件的路径');
+    }
+    try {
+      final bytes = await File(path).readAsBytes();
+      if (bytes.length > 256 * 1024) {
+        // 和服务端 256 KB 上限一致；本地也拦，防误选大文件。
+        return (path: null, lrc: null, message: '歌词文件过大（超过 256 KB）');
+      }
+      final lrc = LyricsService.instance.decodeLrcBytes(bytes);
+      return (path: path, lrc: lrc, message: null);
+    } on LyricsEncodingException catch (e) {
+      return (path: null, lrc: null, message: e.message);
+    } catch (e) {
+      return (path: null, lrc: null, message: '读取歌词文件失败：$e');
+    }
+  }
+
+  /// 「上传歌词文件」：**存服务器**（跟曲目同一行，换设备还在）。
+  ///
+  /// 返回给界面显示的提示；用户取消返回 null。
+  /// 本地曲目直接返回「不适用」提示、不发请求 —— 那不是失败，是本来就不可能
+  /// （服务端同样会 404，防有人绕过客户端直接调接口）。
+  Future<String?> uploadLyricsFor(MusicTrack track) async {
+    if (!track.isServer) return '这首歌不在服务器上，无法上传歌词';
+    final userId = _settings.settings.loginAccount.trim();
+    final sid = _settings.settings.clientSessionId.trim();
+    if (userId.isEmpty || sid.isEmpty) return '需要先登录才能上传歌词';
+    final picked = await _pickLrc();
+    if (picked.lrc == null) return picked.message;
+    try {
+      await MusicApiService.instance.putLyrics(
+        userId: userId,
+        clientSessionId: sid,
+        serverId: track.serverId,
+        lrc: picked.lrc!,
+      );
+    } catch (e) {
+      return '上传歌词失败：${e.toString().replaceFirst('Exception: ', '')}';
+    }
+    await LyricsService.instance.writeServerCache(track, picked.lrc!);
+    if (_lyricsTrackId == track.id) await _loadLyrics(track);
+    return '已上传到服务器（换设备也能看到）';
+  }
+
+  /// 「选择本地歌词文件」：**只在这台设备生效，不上传**。
+  ///
+  /// 云端曲目：写进本地缓存；本地曲目：记住路径（设备级），下次直接读。
+  Future<String?> useLocalLyricsFor(MusicTrack track) async {
+    final picked = await _pickLrc();
+    if (picked.lrc == null) return picked.message;
+    if (track.isServer) {
+      final ok =
+          await LyricsService.instance.writeServerCache(track, picked.lrc!);
+      if (!ok) return '写入本地歌词缓存失败';
+    } else {
+      await MusicLibraryService.instance.setLyricPath(track.id, picked.path!);
+    }
+    if (_lyricsTrackId == track.id) await _loadLyrics(track);
+    return '已在这个设备上使用（未上传到服务器）';
   }
 
   /// 删掉当前曲目的歌词。

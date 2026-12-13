@@ -515,7 +515,10 @@ const getDb = (): DatabaseSync => {
       mime        TEXT,
       ext         TEXT NOT NULL,
       sha256      TEXT NOT NULL,
-      created_at  INTEGER NOT NULL
+      created_at  INTEGER NOT NULL,
+      -- 歌词（2026-12-13）：跟曲目同一行，删歌时歌词一起没，不会出现孤儿歌词，
+      -- 也不需要另造键。NULL = 没有歌词。已有库由下方 PRAGMA 守卫补列。
+      lyrics      TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_music_user ON music_tracks(user_id, created_at);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_music_user_sha ON music_tracks(user_id, sha256);
@@ -533,6 +536,14 @@ const getDb = (): DatabaseSync => {
       updated_at INTEGER NOT NULL
     );
   `);
+  // 老库补 lyrics 列。⚠️ SQLite 没有 `ADD COLUMN IF NOT EXISTS`，无条件 ALTER 会在
+  // 第二次启动时报 duplicate column name —— 这里在启动路径上，报错 = 中继起不来。
+  // 所以必须先查 PRAGMA，确认没有这一列才加。老数据保持 NULL（= 无歌词），不回填。
+  const musicCols = db.prepare("PRAGMA table_info(music_tracks)").all() as Array<{ name: string }>;
+  if (!musicCols.some((c) => c.name === "lyrics")) {
+    db.exec("ALTER TABLE music_tracks ADD COLUMN lyrics TEXT");
+    console.log("[Music] music_tracks 已补 lyrics 列");
+  }
   settingsDb = db;
   return db;
 };
@@ -5929,7 +5940,7 @@ async function startServer() {
       const db = getDb();
       // 同一账号重复上传同一首歌 → 直接复用已有那一行（去重，不占第二份磁盘）
       const dup = db
-        .prepare("SELECT id, title, artist, album, duration_ms, size, mime, ext, sha256, created_at FROM music_tracks WHERE user_id = ? AND sha256 = ?")
+        .prepare("SELECT id, title, artist, album, duration_ms, size, mime, ext, sha256, created_at, lyrics FROM music_tracks WHERE user_id = ? AND sha256 = ?")
         .get(claimed, sha256) as any;
       if (dup) {
         // 顺带修一种可能：行在、文件不在（手工清理过目录）。重建文件。
@@ -5992,6 +6003,9 @@ async function startServer() {
       ext: row.ext ?? "",
       streamUrl: `/api/music/stream/${row.id}?t=${encodeURIComponent(ticket)}`,
       ticketExpiresAt: expiresAt,
+      // 只回布尔、不回正文：列表每次刷新都拉，几百首带正文会变几 MB。
+      // 客户端靠它决定要不要去 GET 歌词（false 就不发请求）。
+      hasLyrics: !!(row.lyrics && row.lyrics.length > 0),
     };
   }
 
@@ -6002,7 +6016,7 @@ async function startServer() {
     try {
       const rows = getDb()
         .prepare(
-          `SELECT id, title, artist, album, duration_ms, size, mime, ext, sha256, created_at
+          `SELECT id, title, artist, album, duration_ms, size, mime, ext, sha256, created_at, lyrics
            FROM music_tracks WHERE user_id = ? ORDER BY created_at DESC`,
         )
         .all(userId) as any[];
@@ -6166,6 +6180,75 @@ async function startServer() {
     res.setHeader("Content-Length", String(end - start + 1));
     if (req.method === "HEAD") return res.end();
     fsSync.createReadStream(full, { start, end }).pipe(res);
+  });
+
+  /**
+   * 歌词（2026-12-13）。存在 music_tracks 同一行，键就是曲目 id。
+   *
+   * 三个路由都走 verifyUserIdentity，且 SQL 一律带 `user_id = ?`：
+   * 拿别人的 id 来读/写只会得到「不存在」，碰不到别人的歌词。
+   */
+  const MUSIC_LYRICS_MAX_BYTES = 256 * 1024;
+
+  app.get("/api/music/:id/lyrics", async (req: any, res: any) => {
+    const trackId = String(req.params.id || "").trim();
+    const userId = String(req.query?.userId ?? req.headers["x-user-id"] ?? "").trim();
+    if (!userId) return res.status(401).json({ error: "缺少 userId" });
+    if (!(await verifyUserIdentity(req, res, userId, "读取歌词"))) return;
+    try {
+      const row = getDb()
+        .prepare("SELECT lyrics FROM music_tracks WHERE id = ? AND user_id = ?")
+        .get(trackId, userId) as any;
+      if (!row || !row.lyrics) return res.status(404).json({ error: "这首歌没有歌词" });
+      res.json({ ok: true, lrc: row.lyrics });
+    } catch (err: any) {
+      console.error("[Music] 歌词读取失败:", err?.message ?? err);
+      res.status(500).json({ error: "读取歌词失败" });
+    }
+  });
+
+  app.put("/api/music/:id/lyrics", async (req: any, res: any) => {
+    const trackId = String(req.params.id || "").trim();
+    const userId = String(req.body?.userId ?? req.headers["x-user-id"] ?? "").trim();
+    if (!userId) return res.status(401).json({ error: "缺少 userId" });
+    if (!(await verifyUserIdentity(req, res, userId, "上传歌词"))) return;
+    const lrc = typeof req.body?.lrc === "string" ? req.body.lrc : "";
+    if (!lrc) return res.status(400).json({ error: "缺少歌词内容" });
+    // 256 KB：歌词通常 2–10 KB，这个上限防的是误选了大文本/音视频文件。
+    if (Buffer.byteLength(lrc, "utf8") > MUSIC_LYRICS_MAX_BYTES) {
+      return res.status(413).json({ error: "歌词文件过大" });
+    }
+    try {
+      const db = getDb();
+      // 服务器先核对一遍：没有这首歌（或不是这个账号的）就拒绝，不静默 200。
+      const row = db
+        .prepare("SELECT id FROM music_tracks WHERE id = ? AND user_id = ?")
+        .get(trackId, userId) as any;
+      if (!row) return res.status(404).json({ error: "服务器上没有这首歌，无法上传歌词" });
+      db.prepare("UPDATE music_tracks SET lyrics = ? WHERE id = ? AND user_id = ?").run(lrc, trackId, userId);
+      console.log(`[Music] ${userId} 上传歌词 ${trackId} (${Buffer.byteLength(lrc, "utf8")} B)`);
+      res.json({ ok: true });
+    } catch (err: any) {
+      console.error("[Music] 歌词保存失败:", err?.message ?? err);
+      res.status(500).json({ error: "保存歌词失败" });
+    }
+  });
+
+  app.delete("/api/music/:id/lyrics", async (req: any, res: any) => {
+    const trackId = String(req.params.id || "").trim();
+    const userId = String(req.query?.userId ?? req.headers["x-user-id"] ?? "").trim();
+    if (!userId) return res.status(401).json({ error: "缺少 userId" });
+    if (!(await verifyUserIdentity(req, res, userId, "删除歌词"))) return;
+    try {
+      // 带 user_id：别人的 id 只会更新 0 行，不会清掉别人的歌词。
+      getDb()
+        .prepare("UPDATE music_tracks SET lyrics = NULL WHERE id = ? AND user_id = ?")
+        .run(trackId, userId);
+      res.json({ ok: true });
+    } catch (err: any) {
+      console.error("[Music] 歌词删除失败:", err?.message ?? err);
+      res.status(500).json({ error: "删除歌词失败" });
+    }
   });
 
   app.delete("/api/music/:id", async (req: any, res: any) => {

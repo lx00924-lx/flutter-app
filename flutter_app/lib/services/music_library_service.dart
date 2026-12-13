@@ -114,6 +114,37 @@ class MusicLibraryService {
     );
   }
 
+  // ------------------------------------------------------ 本地曲目的歌词路径
+  //
+  // 「选择本地歌词文件」选完要记住：本地曲目 id → lrc 绝对路径。
+  // **设备级**（不带 @账号 后缀）：本地曲目本身就是设备级的 `tracks`，
+  // 路径只在这台机器上有意义，跟着账号走反而会指向不存在的文件。
+  static const _lyricPathsKey = 'localLyricPaths';
+
+  String? lyricPathFor(String trackId) {
+    final m = _box?.get(_lyricPathsKey);
+    if (m is! Map) return null;
+    final v = m[trackId];
+    return v is String && v.isNotEmpty ? v : null;
+  }
+
+  Future<void> setLyricPath(String trackId, String path) async {
+    await init();
+    final raw = _box?.get(_lyricPathsKey);
+    final m = raw is Map ? Map<String, dynamic>.from(raw) : <String, dynamic>{};
+    m[trackId] = path;
+    await _box?.put(_lyricPathsKey, m);
+  }
+
+  /// 文件已被删 / 找不到时清掉映射，下次不再白查。
+  Future<void> removeLyricPath(String trackId) async {
+    await init();
+    final raw = _box?.get(_lyricPathsKey);
+    if (raw is! Map || !raw.containsKey(trackId)) return;
+    final m = Map<String, dynamic>.from(raw)..remove(trackId);
+    await _box?.put(_lyricPathsKey, m);
+  }
+
   // ---------------------------------------------------------------- 内容哈希
   //
   // 本地曲目要跨端认同一首歌，只能靠内容哈希（路径和 uuid 都是每端自己的）。

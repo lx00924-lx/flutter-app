@@ -42,9 +42,14 @@ class Lyrics {
     this.artist,
     this.offset = Duration.zero,
     this.sourcePath,
+    this.error,
   });
 
   static const Lyrics empty = Lyrics(lines: <LyricLine>[]);
+
+  /// 读取失败的明确原因（如「不是 UTF-8 编码」）。null 表示没出错 ——
+  /// 「本来就没有歌词」也是 null，那是正常状态，不算失败。
+  final String? error;
 
   /// 按时间升序。
   final List<LyricLine> lines;
@@ -71,9 +76,10 @@ class Lyrics {
 /// 不能搜歌」，歌词同属这一类，不引第三方歌词源）：
 ///
 /// - 本地曲目：音频旁边的同名 `.lrc`（`song.mp3` → `song.lrc`）
-/// - 服务器曲目：缓存目录里按 `sha256` 命名的 `.lrc`（`<sha256>.lrc`），
-///   用户「导入歌词」时写在那里。**为什么不放服务端**：那要再加一套上传 /
-///   存储 / 鉴权，而歌词是纯文本、几十 KB，本地存一份就够；以后要同步再说。
+/// - 服务器曲目（2026-12-13 起）：歌词存在服务端 `music_tracks` 同一行，
+///   查找链 = 本地缓存（`lyrics_<serverId>.lrc`）→ 列表说 hasLyrics 才 GET → 落盘。
+///   旧版按 `sha256` 命名的本地缓存（`<sha256>.lrc`）仍会被读到，不丢历史导入。
+/// - 本地曲目：同名 `.lrc` 之外，还会读用户在 App 里手动选过并记住的路径。
 ///
 /// 读不到就返回 [Lyrics.empty]，界面显示「暂无歌词」—— 不猜、不编。
 class LyricsService {
@@ -87,11 +93,60 @@ class LyricsService {
   /// 用 id 会把旧歌词一直端出来，看着像「导入没生效」。
   final Map<String, _CacheEntry> _cache = <String, _CacheEntry>{};
 
-  /// 读某个曲目的歌词。读不到返回 [Lyrics.empty]。
-  Future<Lyrics> loadFor(MusicTrack track) async {
+  /// 读某个曲目的歌词。读不到返回 [Lyrics.empty]；读坏了返回带 [Lyrics.error] 的空歌词。
+  ///
+  /// - [serverHasLyrics]：云端曲目在服务器上有没有歌词（随列表回来）。false 时
+  ///   **不发请求**，直接判无歌词。
+  /// - [fetchServer]：拉服务器歌词正文（provider 带着账号传进来）。
+  /// - [pickedLocalPath]：本地曲目被用户手动选过的 `.lrc` 路径。
+  /// - [onPickedPathMissing]：上面那个路径的文件没了 → 让调用方清掉映射。
+  Future<Lyrics> loadFor(
+    MusicTrack track, {
+    bool serverHasLyrics = false,
+    Future<String?> Function()? fetchServer,
+    String? pickedLocalPath,
+    void Function()? onPickedPathMissing,
+  }) async {
     if (kIsWeb) return Lyrics.empty;
 
-    final path = await _sidecarPathFor(track);
+    String? path;
+    if (track.isServer) {
+      // ① 本地缓存（新命名优先，再看旧版 sha256 命名）
+      final cachePath = await _sidecarPathFor(track);
+      final legacy = await _legacyServerCachePath(track);
+      if (cachePath != null && await File(cachePath).exists()) {
+        path = cachePath;
+      } else if (legacy != null && await File(legacy).exists()) {
+        path = legacy;
+      } else if (serverHasLyrics && fetchServer != null && cachePath != null) {
+        // ② 服务器说有 → GET → 落盘缓存。网络错误交给外层 catch，不伪装成无歌词。
+        try {
+          final lrc = await fetchServer();
+          if (lrc != null) {
+            await File(cachePath).writeAsString(lrc, encoding: utf8);
+            path = cachePath;
+          }
+        } catch (e) {
+          debugPrint('[lyrics] 拉服务器歌词失败 ${track.serverId}: $e');
+          return const Lyrics(lines: <LyricLine>[], error: '歌词下载失败，请检查网络后重试');
+        }
+      }
+      // ③ hasLyrics == false：什么都不做，下面按无歌词返回。
+    } else {
+      // ① 同目录同名 .lrc
+      final sidecar = await _sidecarPathFor(track);
+      if (sidecar != null && await File(sidecar).exists()) {
+        path = sidecar;
+      } else if (pickedLocalPath != null && pickedLocalPath.isNotEmpty) {
+        // ② 用户选过的路径；文件没了就安静回退并清映射。
+        if (await File(pickedLocalPath).exists()) {
+          path = pickedLocalPath;
+        } else {
+          onPickedPathMissing?.call();
+        }
+      }
+    }
+
     if (path == null) {
       _cache.remove(track.id);
       return Lyrics.empty;
@@ -113,6 +168,10 @@ class LyricsService {
       final lyrics = parse(text, sourcePath: path);
       _cache[track.id] = _CacheEntry(stamp: stamp, lyrics: lyrics);
       return lyrics;
+    } on LyricsEncodingException catch (e) {
+      // 编码不对要明确告诉用户，不能吞成「暂无歌词」或一屏乱码。
+      _cache.remove(track.id);
+      return Lyrics(lines: const <LyricLine>[], sourcePath: path, error: e.message);
     } catch (e) {
       // 读坏了不该让播放页崩：返回空歌词，只在调试日志里留一句。
       debugPrint('[lyrics] 读取失败 $path: $e');
@@ -157,12 +216,38 @@ class LyricsService {
     }
   }
 
+  /// 把一段 `.lrc` 字节解成文本（上传前的编码检查也走这里）。
+  /// 非 UTF-8 抛 [LyricsEncodingException]。
+  String decodeLrcBytes(Uint8List bytes) => _decodeBytes(bytes);
+
+  /// 直接把文本写进云端曲目的本地缓存（上传成功 / 「只在本设备使用」时用）。
+  Future<bool> writeServerCache(MusicTrack track, String lrc) async {
+    final target = await _sidecarPathFor(track);
+    if (target == null || !track.isServer) return false;
+    try {
+      await File(target).writeAsString(lrc, encoding: utf8);
+      _cache.remove(track.id);
+      return true;
+    } catch (e) {
+      debugPrint('[lyrics] 写缓存失败 $target: $e');
+      return false;
+    }
+  }
+
+  Future<String?> _legacyServerCachePath(MusicTrack track) async {
+    if (!track.isServer) return null;
+    final dir = await MusicCacheService.instance.directory();
+    final key = MusicCacheService.instance.keyOf(track);
+    return '${dir.path}${Platform.pathSeparator}$key.lrc';
+  }
+
   Future<String?> _sidecarPathFor(MusicTrack track) async {
     if (track.isServer) {
       // 缓存目录是 Android/Windows 都有的（Windows 上只是不拿它做播放缓存）。
+      // 2026-12-13 起按 serverId 命名：歌词的权威键就是服务端曲目 id。
       final dir = await MusicCacheService.instance.directory();
-      final key = MusicCacheService.instance.keyOf(track);
-      return '${dir.path}${Platform.pathSeparator}$key.lrc';
+      if (track.serverId.isEmpty) return null;
+      return '${dir.path}${Platform.pathSeparator}lyrics_${track.serverId}.lrc';
     }
     final audio = track.path;
     if (audio.isEmpty) return null;
@@ -175,13 +260,13 @@ class LyricsService {
   /// 把 LRC 字节解成文本。
   ///
   /// 先去掉 UTF-8 BOM（Windows 记事本存出来的都有，留着会让第一个 `[ti:]`
-  /// 标签解析不出来），再按 UTF-8 解；解不动就用 `allowMalformed` 兜底，
-  /// 保证**永远不会抛异常**把播放页带崩。
+  /// 标签解析不出来），再按**严格** UTF-8 解；解不动抛 [LyricsEncodingException]，
+  /// 由 [loadFor] 接住转成带 error 的空歌词（不会把播放页带崩）。
   ///
-  /// ⚠️ **已知限制：GBK 编码的 LRC 会变成乱码。** 国内歌词站确实有大量 GBK
+  /// ⚠️ **已知限制：GBK 编码的 LRC 不支持（#75）。** 国内歌词站确实有大量 GBK
   /// 文件，但 `dart:convert` 只有 utf8/latin1/ascii，解 GBK 要引第三方码表包
-  /// （用户定过：引新依赖要先问）。所以这里的取舍是「不崩、不乱猜」，乱码时
-  /// 界面上看到的是一堆 `�` —— 那是**明确的失败**，不是静默的假成功，
+  /// （用户定过：引新依赖要先问）。2026-12-13 起不再用 `allowMalformed` 吞成一堆
+  /// `�`，改为明确报「不是 UTF-8」—— 宁可明确失败，不要静默假成功，
   /// 用户把文件另存为 UTF-8 即可。真要支持 GBK 时在这里加一个解码分支。
   String _decodeBytes(Uint8List bytes) {
     var data = bytes;
@@ -194,10 +279,19 @@ class LyricsService {
     try {
       return utf8.decode(data);
     } on FormatException {
-      debugPrint('[lyrics] 不是合法 UTF-8（可能是 GBK），按容错模式解码');
-      return utf8.decode(data, allowMalformed: true);
+      debugPrint('[lyrics] 不是合法 UTF-8（可能是 GBK），明确拒绝');
+      throw const LyricsEncodingException(
+          '这个歌词文件不是 UTF-8 编码（可能是 GBK），暂时无法显示');
     }
   }
+}
+
+/// `.lrc` 不是 UTF-8。单独一个类型，好让调用方把它和「文件读不了」区分开。
+class LyricsEncodingException implements Exception {
+  const LyricsEncodingException(this.message);
+  final String message;
+  @override
+  String toString() => message;
 }
 
 class _CacheEntry {
