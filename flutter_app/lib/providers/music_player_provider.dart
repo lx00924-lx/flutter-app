@@ -704,6 +704,7 @@ class MusicPlayerProvider extends ChangeNotifier {
       return;
     }
     _clearError();
+    _lastActionMessage = null;
     _busy = true;
     notifyListeners();
     try {
@@ -717,8 +718,32 @@ class MusicPlayerProvider extends ChangeNotifier {
       if (result.uploaded.isNotEmpty) {
         await refreshServerLibrary(silent: true);
       }
+      // 汇总提示：「歌词没传」必须明说，不能只报「上传完成」—— 否则用户以为
+      // 歌词跟着上去了。没有同名 .lrc 的不在 lyricsFailed 里，不会被算进 K。
+      final parts = <String>[];
+      final n = result.uploaded.length;
+      if (n > 0) {
+        if (result.lyricsFailed.isEmpty) {
+          parts.add(result.lyricsUploaded > 0
+              ? '已上传 $n 首（含 ${result.lyricsUploaded} 份歌词）'
+              : '已上传 $n 首');
+        } else {
+          parts.add('已上传 $n 首，其中 ${result.lyricsFailed.length} 首的歌词没传：'
+              '${_summarizeReasons(result.lyricsFailed)}');
+        }
+      }
       if (result.failed.isNotEmpty) {
-        _error = '${result.failed.length} 个文件上传失败：${result.failed.join('、')}';
+        parts.add('${result.failed.length} 个文件上传失败：${result.failed.join('、')}');
+      }
+      final msg = parts.join('；');
+      // 只有「音频真的没传上去」（result.failed 非空）才走 _error，让错误横幅也挂着，不是一闪而过的提示。
+      // 只有歌词没传（failed 为空、lyricsFailed 非空）走下面的 _lastActionMessage：歌词没传不影响听歌，
+      // 且用户可以用「批量导入歌词」补上，所以它是部分完成而不是失败。msg 里已写明「其中 K 首的歌词没传：原因」，
+      // 信息不丢；把正常的部分状态渲染成红色错误横幅，和把坏了报成好的是同一类失真。
+      if (result.failed.isNotEmpty) {
+        _error = msg;
+      } else if (msg.isNotEmpty) {
+        _lastActionMessage = msg;
       }
     } catch (e) {
       _error = '上传失败：$e';
@@ -727,6 +752,129 @@ class MusicPlayerProvider extends ChangeNotifier {
       _busy = false;
       notifyListeners();
     }
+  }
+
+  /// 上一次上传 / 批量导入歌词**完成**时的汇总文案（如「已上传 3 首（含 3 份歌词）」）。
+  /// 正常完成和「部分完成」（音频全部传上去、只有部分歌词没传）都放这里，
+  /// 因为音频已经落地，不该按失败报给用户。
+  /// 只有音频真的有文件没传上去时文案才放 [error]（[error] 非空），此时这里为 null。
+  /// 用户取消也为 null。
+  String? get lastActionMessage => _lastActionMessage;
+  String? _lastActionMessage;
+
+  /// 原因清单太长时只列前 3 条，其余报总数 —— 110 首全失败时一条提示塞不下。
+  static String _summarizeReasons(List<String> reasons) {
+    if (reasons.length <= 3) return reasons.join('；');
+    return '${reasons.take(3).join('；')} 等共 ${reasons.length} 条';
+  }
+
+  /// 选一个目录，扫里面所有 .lrc，按「同文件名 stem」匹配服务器曲目，逐首 PUT。
+  /// 返回 (matched, uploaded, failed, skippedNoTrack)。
+  ///
+  /// 匹配**只做精确相等**（stem == 服务器曲目 title）：title 就是上传时的原文件名，
+  /// 同名配对时正好相等。匹配不到计入 skippedNoTrack，不模糊猜 —— 猜错会把
+  /// 别的歌的词挂上去，比没有歌词更糟，而且用户很难发现。
+  Future<({int matched, int uploaded, int failed, int skippedNoTrack})>
+      importLyricsFromFolder() async {
+    var matched = 0;
+    var uploaded = 0;
+    var failed = 0;
+    var skipped = 0;
+    result() => (
+          matched: matched,
+          uploaded: uploaded,
+          failed: failed,
+          skippedNoTrack: skipped,
+        );
+    if (_busy) return result();
+    final userId = _settings.settings.loginAccount.trim();
+    final sid = _settings.settings.clientSessionId.trim();
+    if (userId.isEmpty || sid.isEmpty) {
+      _error = '需要先登录才能导入歌词到服务器';
+      notifyListeners();
+      return result();
+    }
+    _clearError();
+    _lastActionMessage = null;
+    _busy = true;
+    notifyListeners();
+    try {
+      final dir = await MusicApiService.instance.pickLyricsFolder();
+      if (dir == null) return result();
+      final lrcFiles =
+          await MusicApiService.instance.listLrcFilesRecursive(dir);
+      if (lrcFiles.isEmpty) {
+        _error = '这个目录里没有找到 .lrc 歌词文件';
+        return result();
+      }
+      // 现拉一次列表而不是用本地存的曲库：别的设备刚传的歌也要能匹配上。
+      // 拉失败直接落进 catch 报错，不拿旧列表凑合 —— 否则能匹配的会被错算成「没找到曲目」。
+      final remote = await MusicApiService.instance.list(
+        userId: userId,
+        clientSessionId: sid,
+      );
+      final byTitle = <String, List<MusicTrack>>{};
+      for (final t in remote) {
+        byTitle.putIfAbsent(t.title, () => <MusicTrack>[]).add(t);
+      }
+      final reasons = <String>[];
+      final seenStems = <String>{};
+      var sentAny = false;
+      for (final lrc in lrcFiles) {
+        final stem = MusicApiService.fileStem(lrc);
+        final hits = byTitle[stem];
+        if (hits == null || hits.isEmpty) {
+          skipped++;
+          continue;
+        }
+        matched++;
+        // 递归扫描时子目录里可能有同名 .lrc：后一个会覆盖前一个，宁可明确报出来。
+        if (!seenStems.add(stem)) {
+          failed++;
+          reasons.add('$stem：目录里有多个同名 .lrc，只用了第一个');
+          continue;
+        }
+        // 服务器上同名曲目不止一首（同名不同文件）：不替用户挑，明确报失败。
+        if (hits.length > 1) {
+          failed++;
+          reasons.add('$stem：服务器上有 ${hits.length} 首同名曲目，无法确定挂哪首');
+          continue;
+        }
+        // 串行 + 两次请求间隔约 100ms：110 首一起并发会把中继打满。
+        if (sentAny) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        sentAny = true;
+        final reason = await MusicApiService.instance.uploadLyricsFile(
+          userId: userId,
+          clientSessionId: sid,
+          track: hits.first,
+          lrcPath: lrc,
+        );
+        if (reason == null) {
+          uploaded++;
+        } else {
+          failed++;
+          reasons.add('$stem：$reason');
+        }
+      }
+      // 刷新列表让 hasLyrics 跟上，否则刚导入的歌播放时仍按「无歌词」不去拉。
+      if (uploaded > 0) await refreshServerLibrary(silent: true);
+      final summary = '匹配到 $matched 首，成功 $uploaded 首，失败 $failed 首，'
+          '另有 $skipped 个歌词没找到对应曲目';
+      if (failed > 0) {
+        _error = '$summary。失败原因：${_summarizeReasons(reasons)}';
+      } else {
+        _lastActionMessage = summary;
+      }
+    } catch (e) {
+      _error = '批量导入歌词失败：$e';
+      debugPrint('[Music] importLyricsFromFolder failed: $e');
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+    return result();
   }
 
   /// 从服务器拉曲库列表（同时把新票据带回来）。

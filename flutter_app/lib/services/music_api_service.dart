@@ -8,6 +8,7 @@ import '../config/app_config.dart';
 import '../models/app_settings.dart';
 import '../models/music_track.dart';
 import '../utils/http_client_helper.dart';
+import 'lyrics_service.dart';
 
 /// 服务器曲库的 HTTP 客户端。
 ///
@@ -208,7 +209,21 @@ class MusicApiService {
   /// 返回 `deduped: true`。所以这里不用自己算哈希去重。
   ///
   /// 返回成功上传/命中去重的曲目；失败的文件留在 [failed] 里给界面报出来。
-  Future<({List<MusicTrack> uploaded, List<String> failed})> upload({
+  ///
+  /// 2026-12-13 起：音频同目录有同名 `.lrc` 时，音频传成功后紧接着把歌词 PUT 上去
+  /// （所有者 110 首歌 + 110 份同名 .lrc，逐首点不可接受）。
+  /// - [lyricsUploaded]：歌词也传成功的首数；
+  /// - [lyricsFailed]：音频传上去了、但歌词**没传**的，每项「文件名：原因」。
+  ///   刻意单独一张清单而不是并进 [failed]：音频确实成功了，不能报成上传失败；
+  ///   但也不能闷声只传音频 —— 否则用户以为歌词跟着上去了，播放时才发现没有。
+  /// - 没有同名 `.lrc` 是正常情况，**不进任何清单**。
+  Future<
+      ({
+        List<MusicTrack> uploaded,
+        List<String> failed,
+        List<String> lyricsFailed,
+        int lyricsUploaded,
+      })> upload({
     required String userId,
     required String clientSessionId,
     required List<PlatformFile> files,
@@ -217,6 +232,8 @@ class MusicApiService {
     _ensureConfigured();
     final uploaded = <MusicTrack>[];
     final failed = <String>[];
+    final lyricsFailed = <String>[];
+    var lyricsUploaded = 0;
 
     for (final file in files) {
       final path = file.path;
@@ -236,9 +253,25 @@ class MusicApiService {
         );
         final track = resp.data?['track'];
         if (track is Map) {
-          uploaded.add(
-            MusicTrack.fromServerJson(Map<String, dynamic>.from(track)),
-          );
+          final serverTrack =
+              MusicTrack.fromServerJson(Map<String, dynamic>.from(track));
+          uploaded.add(serverTrack);
+          // 歌词失败只记清单、不抛：音频已经在服务器上了，不能因为歌词把它算成失败。
+          // uploadLyricsFile 自己吞掉所有异常并返回原因，所以不会落进下面的 catch。
+          final lrcPath = findSidecarLrc(path);
+          if (lrcPath != null) {
+            final reason = await uploadLyricsFile(
+              userId: userId,
+              clientSessionId: clientSessionId,
+              track: serverTrack,
+              lrcPath: lrcPath,
+            );
+            if (reason == null) {
+              lyricsUploaded++;
+            } else {
+              lyricsFailed.add('${file.name}：$reason');
+            }
+          }
         } else {
           failed.add(file.name);
         }
@@ -247,7 +280,108 @@ class MusicApiService {
         failed.add(file.name);
       }
     }
-    return (uploaded: uploaded, failed: failed);
+    return (
+      uploaded: uploaded,
+      failed: failed,
+      lyricsFailed: lyricsFailed,
+      lyricsUploaded: lyricsUploaded,
+    );
+  }
+
+  /// 把一个本地 `.lrc` 读出来、过严格 UTF-8 检查后 PUT 到这首云端曲目上。
+  ///
+  /// 成功返回 null；失败返回**给人看的原因**（不抛）。之所以返回原因而不是抛：
+  /// 批量场景（上传带歌词 / 批量导入）里一首失败不能打断后面的，
+  /// 而调用方又必须拿到原因去汇总 —— 不能吞成「无歌词」。
+  ///
+  /// 编码检查复用 [LyricsService.decodeLrcBytes]，不另写一套：播放时和上传时
+  /// 对「什么算合法 LRC」的判断必须是同一份，否则会出现「能传上去但显示不了」。
+  /// 本批不做 GBK 兼容（#75，要引码表包），非 UTF-8 就是明确失败。
+  Future<String?> uploadLyricsFile({
+    required String userId,
+    required String clientSessionId,
+    required MusicTrack track,
+    required String lrcPath,
+  }) async {
+    if (track.serverId.isEmpty) return '服务器没有返回曲目 id';
+    final String text;
+    try {
+      final bytes = await File(lrcPath).readAsBytes();
+      text = LyricsService.instance.decodeLrcBytes(bytes);
+    } on LyricsEncodingException {
+      return '不是 UTF-8';
+    } catch (e) {
+      return '读取歌词文件失败：$e';
+    }
+    try {
+      await putLyrics(
+        userId: userId,
+        clientSessionId: clientSessionId,
+        serverId: track.serverId,
+        lrc: text,
+      );
+    } catch (e) {
+      return '上传失败：${e.toString().replaceFirst('Exception: ', '')}';
+    }
+    // 服务器已存好，顺手覆盖本机缓存：去重命中的老曲目可能缓存过旧歌词，
+    // 不覆盖的话本机会一直显示旧的，看着像「导入没生效」。
+    await LyricsService.instance.writeServerCache(track, text);
+    return null;
+  }
+
+  /// 路径里的文件名。兼容 `/` 与 `\`：Windows 上 file_picker 给的是反斜杠。
+  static String _baseName(String path) {
+    final i = path.lastIndexOf(RegExp(r'[\\/]'));
+    return i >= 0 ? path.substring(i + 1) : path;
+  }
+
+  /// 去掉扩展名的文件名：`歌手 - 歌名.flac` → `歌手 - 歌名`。
+  /// 批量导入歌词就拿它和服务器曲目 title **精确**比对。
+  static String fileStem(String path) {
+    final name = _baseName(path);
+    final dot = name.lastIndexOf('.');
+    return dot > 0 ? name.substring(0, dot) : name;
+  }
+
+  /// 找音频同目录、同 stem 的 `.lrc`；没有返回 null（没有不算错误）。
+  ///
+  /// 先试精确文件名，再列目录做一次大小写不敏感比对：Windows 文件系统本身
+  /// 不分大小写，但 Android 分，`.LRC` 这种写法在那边要靠列目录才找得到。
+  String? findSidecarLrc(String audioPath) {
+    final i = audioPath.lastIndexOf(RegExp(r'[\\/]'));
+    if (i < 0) return null;
+    final dirPath = audioPath.substring(0, i);
+    final stem = fileStem(audioPath);
+    final exact = '${audioPath.substring(0, i + 1)}$stem.lrc';
+    if (File(exact).existsSync()) return exact;
+    final want = '$stem.lrc'.toLowerCase();
+    try {
+      for (final e in Directory(dirPath).listSync(followLinks: false)) {
+        if (e is File && _baseName(e.path).toLowerCase() == want) return e.path;
+      }
+    } catch (e) {
+      debugPrint('[MusicApi] 列目录找歌词失败 $dirPath: $e');
+    }
+    return null;
+  }
+
+  /// 递归列出目录下所有 `.lrc`（扩展名大小写不敏感），按路径排序保证每次顺序一致。
+  Future<List<String>> listLrcFilesRecursive(String dir) async {
+    final out = <String>[];
+    await for (final e
+        in Directory(dir).list(recursive: true, followLinks: false)) {
+      if (e is File && e.path.toLowerCase().endsWith('.lrc')) out.add(e.path);
+    }
+    out.sort();
+    return out;
+  }
+
+  /// 选一个歌词目录。用 `getDirectoryPath`，理由同 `music_library_service.pickAudioFolder`。
+  /// 取消返回 null。
+  Future<String?> pickLyricsFolder() async {
+    final dir = await FilePicker.platform.getDirectoryPath();
+    if (dir == null || dir.trim().isEmpty) return null;
+    return dir;
   }
 
   /// 从服务器删掉一首（磁盘上的文件一起删）。

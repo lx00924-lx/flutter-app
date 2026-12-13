@@ -136,6 +136,9 @@ class _MusicScreenState extends State<MusicScreen>
                 case 'upload':
                   _upload(context);
                   break;
+                case 'importLyrics':
+                  _importLyrics(context);
+                  break;
                 case 'clean':
                   _cleanMissing(context);
                   break;
@@ -177,6 +180,17 @@ class _MusicScreenState extends State<MusicScreen>
                   contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.cloud_upload_outlined),
                   title: Text('上传音乐到服务器'),
+                ),
+              ),
+              // 批量导入歌词：放溢出菜单，不挤工具栏（所有者说 UI 之后自己重做）。
+              PopupMenuItem(
+                value: 'importLyrics',
+                enabled: !player.isBusy && player.hasServerAccess,
+                child: const ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.lyrics_outlined),
+                  title: Text('批量导入歌词'),
                 ),
               ),
               PopupMenuItem(
@@ -909,11 +923,40 @@ class _MusicScreenState extends State<MusicScreen>
       ..showSnackBar(const SnackBar(content: Text('正在上传，选完文件后请稍等')));
     await player.uploadToServer();
     if (!context.mounted) return;
+    // lastActionMessage 带「含 N 份歌词」的汇总；都为空时（如取消）沿用旧文案。
+    final msg = player.error ?? player.lastActionMessage ?? '上传完成';
+    // 长文案给更长的停留时间：4 秒读不完「K 首歌词没传 + 原因」，
+    // 一闪而过等于没报。短文案保持默认，免得每条提示都赖在屏幕上。
+    final long = msg.length > 40;
     ScaffoldMessenger.of(context)
       ..clearSnackBars()
       ..showSnackBar(SnackBar(
-        content: Text(player.error ?? '上传完成'),
+        content: Text(msg),
+        duration:
+            long ? const Duration(seconds: 10) : const Duration(seconds: 4),
       ));
+  }
+
+  Future<void> _importLyrics(BuildContext context) async {
+    final player = context.read<MusicPlayerProvider>();
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(const SnackBar(content: Text('正在导入歌词，选完目录后请稍等')));
+    await player.importLyricsFromFolder();
+    if (!context.mounted) return;
+    final msg = player.error ?? player.lastActionMessage;
+    final messenger = ScaffoldMessenger.of(context)..clearSnackBars();
+    // 两者都空 = 用户取消了选目录，不弹提示。
+    if (msg != null) {
+      // 长文案给更长的停留时间：4 秒读不完「K 首歌词没传 + 原因」，
+      // 一闪而过等于没报。短文案保持默认，免得每条提示都赖在屏幕上。
+      final long = msg.length > 40;
+      messenger.showSnackBar(SnackBar(
+        content: Text(msg),
+        duration:
+            long ? const Duration(seconds: 10) : const Duration(seconds: 4),
+      ));
+    }
   }
 
   /// 歌词面板：全屏滚动歌词 + 导入 / 删除 / 重读。
