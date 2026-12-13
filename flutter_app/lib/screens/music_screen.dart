@@ -8,6 +8,7 @@ import '../models/music_track.dart';
 import '../providers/music_player_provider.dart';
 import '../services/artwork_reader.dart';
 import '../services/music_download_service.dart';
+import '../services/music_upload_service.dart';
 import '../widgets/lyrics_view.dart';
 
 // ⚠️ 2026-12-02：Hero 那条路**已经整个拆掉了**（迷你条和沉浸页两头的
@@ -174,7 +175,8 @@ class _MusicScreenState extends State<MusicScreen>
               ),
               PopupMenuItem(
                 value: 'upload',
-                enabled: !player.isBusy && player.hasServerAccess,
+                // 上传任务化后只把这个入口置灰防重复点，不再跟 isBusy 绑在一起锁全页。
+                enabled: !player.isUploading && player.hasServerAccess,
                 child: const ListTile(
                   dense: true,
                   contentPadding: EdgeInsets.zero,
@@ -798,7 +800,16 @@ class _MusicScreenState extends State<MusicScreen>
     bool isDark,
   ) {
     final items = player.serverTracks;
-    if (items.isEmpty) {
+    // 上传中的条目排在真实曲目前面。已完成的那条要等列表里**真的出现**这首歌
+    // （serverId 对上）才藏起来 —— 否则会闪一下消失、刷新后又出现。
+    final serverIds = items.map((t) => t.serverId).toSet();
+    final uploads = player.uploadTasks
+        .where((u) => !(u.state == UploadState.done &&
+            u.serverId != null &&
+            serverIds.contains(u.serverId)))
+        .toList();
+    final headline = player.uploadHeadline;
+    if (items.isEmpty && uploads.isEmpty && headline == null) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(32),
@@ -814,11 +825,34 @@ class _MusicScreenState extends State<MusicScreen>
         ),
       );
     }
+    final headerCount = headline == null ? 0 : 1;
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-      itemCount: items.length,
+      itemCount: headerCount + uploads.length + items.length,
       itemBuilder: (_, i) {
-        final item = items[i];
+        if (i < headerCount) {
+          return _UploadHeadline(
+            text: headline!,
+            progress:
+                player.isUploadQueueActive ? player.uploadTotalProgress : null,
+            isDark: isDark,
+          );
+        }
+        final j = i - headerCount;
+        if (j < uploads.length) {
+          final u = uploads[j];
+          // ⚠️ 上传条目不是服务器曲目：不给 onTap，不走播放 / 下载，只给重试 / 取消。
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: _UploadTaskTile(
+              task: u,
+              isDark: isDark,
+              onRetry: () => player.retryUpload(u.id),
+              onCancel: () => player.cancelUpload(u.id),
+            ),
+          );
+        }
+        final item = items[j - uploads.length];
         return Padding(
           padding: const EdgeInsets.only(bottom: 8),
           child: _TrackTile(
@@ -918,13 +952,14 @@ class _MusicScreenState extends State<MusicScreen>
 
   Future<void> _upload(BuildContext context) async {
     final player = context.read<MusicPlayerProvider>();
-    ScaffoldMessenger.of(context)
-      ..clearSnackBars()
-      ..showSnackBar(const SnackBar(content: Text('正在上传，选完文件后请稍等')));
     await player.uploadToServer();
     if (!context.mounted) return;
-    // lastActionMessage 带「含 N 份歌词」的汇总；都为空时（如取消）沿用旧文案。
-    final msg = player.error ?? player.lastActionMessage ?? '上传完成';
+    // 任务化后这里只报「入队了几首」，进度和最终汇总在云端列表顶部那一行。
+    // lastActionMessage 带「含 N 份歌词」的汇总；都为空时（如取消）不弹提示。
+    final n = player.lastUploadEnqueued;
+    final msg = player.error ??
+        (n > 0 ? '已加入上传队列 $n 首，进度见「云端」列表' : null);
+    if (msg == null) return;
     // 长文案给更长的停留时间：4 秒读不完「K 首歌词没传 + 原因」，
     // 一闪而过等于没报。短文案保持默认，免得每条提示都赖在屏幕上。
     final long = msg.length > 40;
@@ -1437,6 +1472,132 @@ class _TrackTile extends StatelessWidget {
 
 /// 列表行上的下载状态（2026-12-13）。所有者说 UI 之后会重做，这里只求信息齐、
 /// 不挤掉行尾的「更多」按钮：放在副标题行里，宽度受限、文字可截断。
+/// 云端 Tab 顶部的上传总进度 / 汇总。[progress] 为 null 表示已结束，不画进度条。
+class _UploadHeadline extends StatelessWidget {
+  const _UploadHeadline({
+    required this.text,
+    required this.progress,
+    required this.isDark,
+  });
+
+  final String text;
+  final double? progress;
+  final bool isDark;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            text,
+            style: TextStyle(
+              fontSize: 13,
+              color: isDark ? Colors.white70 : Colors.black87,
+            ),
+          ),
+          if (progress != null) ...[
+            const SizedBox(height: 4),
+            LinearProgressIndicator(value: progress),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// 一条上传任务。刻意不复用 [_TrackTile]：那个点了会播放、菜单里有下载 / 删除，
+/// 而上传中的条目在服务器上还不存在，只能重试 / 取消。
+class _UploadTaskTile extends StatelessWidget {
+  const _UploadTaskTile({
+    required this.task,
+    required this.isDark,
+    required this.onRetry,
+    required this.onCancel,
+  });
+
+  final UploadTask task;
+  final bool isDark;
+  final VoidCallback onRetry;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    final failed = task.state == UploadState.failed;
+    final cancellable = task.state == UploadState.queued ||
+        task.state == UploadState.uploading;
+    final String status;
+    if (task.state == UploadState.queued) {
+      status = '等待上传';
+    } else if (task.state == UploadState.uploading) {
+      status = '上传中 ${(task.progress * 100).floor()}%';
+    } else if (task.state == UploadState.done) {
+      status = task.lyricsError == null
+          ? '已上传'
+          : '已上传（歌词没传：${task.lyricsError}）';
+    } else {
+      status = '上传失败：${task.error ?? '未知原因'}';
+    }
+    return Container(
+      decoration: BoxDecoration(
+        color: isDark ? Colors.white10 : Colors.black12,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: ListTile(
+        dense: true,
+        leading: Icon(
+          failed ? Icons.error_outline : Icons.cloud_upload_outlined,
+          color: failed ? Colors.redAccent : null,
+        ),
+        title: Text(
+          task.fileName,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              status,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: failed ? Colors.redAccent : null),
+            ),
+            if (task.state == UploadState.uploading) ...[
+              const SizedBox(height: 4),
+              LinearProgressIndicator(value: task.progress),
+            ],
+          ],
+        ),
+        trailing: (failed || cancellable)
+            ? Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // 每条失败的单独一个「重试」，不做一键全部重试（本批不做）。
+                  if (failed)
+                    TextButton(onPressed: onRetry, child: const Text('重试')),
+                  PopupMenuButton<String>(
+                    onSelected: (v) {
+                      if (v == 'retry') onRetry();
+                      if (v == 'cancel') onCancel();
+                    },
+                    itemBuilder: (_) => [
+                      if (failed)
+                        const PopupMenuItem(value: 'retry', child: Text('重试')),
+                      if (cancellable)
+                        const PopupMenuItem(value: 'cancel', child: Text('取消')),
+                    ],
+                  ),
+                ],
+              )
+            : null,
+      ),
+    );
+  }
+}
+
 class _DownloadStatus extends StatelessWidget {
   const _DownloadStatus({
     required this.task,

@@ -22,6 +22,7 @@ import '../services/music_cache_service.dart';
 import '../services/music_download_service.dart';
 import '../services/music_library_service.dart';
 import '../services/music_notification_service.dart';
+import '../services/music_upload_service.dart';
 import '../services/music_widget_service.dart';
 import 'settings_provider.dart';
 
@@ -46,6 +47,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     _player.durationStream.listen(_onDuration);
     // 下载进度由下载服务通知；在这里转发一次，界面就不用自己管监听的生命周期。
     MusicDownloadService.instance.addListener(_onDownloadChanged);
+    // 上传队列同理：在这里转发，界面只 watch 这个 provider。
+    MusicUploadService.instance.addListener(_onUploadChanged);
+    MusicUploadService.instance.onUploaded = _onTrackUploaded;
   }
 
   final SettingsProvider _settings;
@@ -694,8 +698,12 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 把本地文件传到服务器曲库。
   /// 传上去之后那首歌就从"本地文件"变成"服务器曲目"（另一条记录），
   /// 本地那条**不删** —— 用户可能就想两台设备各留一份。
+  ///
+  /// 2026-12-13 起改成「入队」：选完文件立刻返回，各首由 [MusicUploadService]
+  /// 并发上传、各自报进度。**不再占 `_busy`** —— 原来 `_busy` 把整个音乐页锁死，
+  /// 用户既看不到进度也没法切歌；现在只把「上传音乐」入口置灰（见 [isUploading]）。
   Future<void> uploadToServer() async {
-    if (_busy) return;
+    if (_uploadPicking) return;
     final userId = _settings.settings.loginAccount.trim();
     final sid = _settings.settings.clientSessionId.trim();
     if (userId.isEmpty || sid.isEmpty) {
@@ -705,52 +713,144 @@ class MusicPlayerProvider extends ChangeNotifier {
     }
     _clearError();
     _lastActionMessage = null;
-    _busy = true;
+    _lastUploadEnqueued = 0;
+    _uploadPicking = true;
     notifyListeners();
     try {
       final files = await MusicApiService.instance.pickAudioFiles();
       if (files.isEmpty) return;
-      final result = await MusicApiService.instance.upload(
+      final svc = MusicUploadService.instance;
+      // 上一批已经全部结束才清：让顶部那行总进度 / 汇总只算这一批。
+      if (svc.activeCount == 0) svc.clearFinished();
+      // path 为空时退回文件名：那条会在队列里直接标「读不到」，而不是被静默丢掉。
+      final paths = files.map((f) => f.path ?? f.name).toList();
+      _lastUploadEnqueued = svc.enqueue(
+        paths,
         userId: userId,
         clientSessionId: sid,
-        files: files,
       );
-      if (result.uploaded.isNotEmpty) {
-        await refreshServerLibrary(silent: true);
-      }
-      // 汇总提示：「歌词没传」必须明说，不能只报「上传完成」—— 否则用户以为
-      // 歌词跟着上去了。没有同名 .lrc 的不在 lyricsFailed 里，不会被算进 K。
-      final parts = <String>[];
-      final n = result.uploaded.length;
-      if (n > 0) {
-        if (result.lyricsFailed.isEmpty) {
-          parts.add(result.lyricsUploaded > 0
-              ? '已上传 $n 首（含 ${result.lyricsUploaded} 份歌词）'
-              : '已上传 $n 首');
-        } else {
-          parts.add('已上传 $n 首，其中 ${result.lyricsFailed.length} 首的歌词没传：'
-              '${_summarizeReasons(result.lyricsFailed)}');
-        }
-      }
-      if (result.failed.isNotEmpty) {
-        parts.add('${result.failed.length} 个文件上传失败：${result.failed.join('、')}');
-      }
-      final msg = parts.join('；');
-      // 只有「音频真的没传上去」（result.failed 非空）才走 _error，让错误横幅也挂着，不是一闪而过的提示。
-      // 只有歌词没传（failed 为空、lyricsFailed 非空）走下面的 _lastActionMessage：歌词没传不影响听歌，
-      // 且用户可以用「批量导入歌词」补上，所以它是部分完成而不是失败。msg 里已写明「其中 K 首的歌词没传：原因」，
-      // 信息不丢；把正常的部分状态渲染成红色错误横幅，和把坏了报成好的是同一类失真。
-      if (result.failed.isNotEmpty) {
-        _error = msg;
-      } else if (msg.isNotEmpty) {
-        _lastActionMessage = msg;
-      }
     } catch (e) {
-      _error = '上传失败：$e';
-      debugPrint('[Music] upload failed: $e');
+      _error = '选择上传文件失败：$e';
+      debugPrint('[Music] upload pick failed: $e');
     } finally {
-      _busy = false;
+      _uploadPicking = false;
       notifyListeners();
+    }
+  }
+
+  /// 正在弹文件选择框（防重复点）。
+  bool _uploadPicking = false;
+
+  /// 上一次 [uploadToServer] 入队了几首（0 = 取消 / 没选）。
+  int get lastUploadEnqueued => _lastUploadEnqueued;
+  int _lastUploadEnqueued = 0;
+
+  /// 上传任务列表（云端 Tab 渲染「上传中」的条目用）。
+  List<UploadTask> get uploadTasks => MusicUploadService.instance.tasks;
+
+  /// 按字节算的总进度（0~1）。
+  double get uploadTotalProgress => MusicUploadService.instance.totalProgress;
+
+  /// 队列里还有没结束的。
+  bool get isUploadQueueActive => MusicUploadService.instance.activeCount > 0;
+
+  /// 「上传音乐」入口是否该置灰：选文件中 或 队列没跑完。
+  bool get isUploading => _uploadPicking || isUploadQueueActive;
+
+  void retryUpload(String id) => MusicUploadService.instance.retry(id);
+  void cancelUpload(String id) => MusicUploadService.instance.cancel(id);
+
+  /// 云端 Tab 顶部那一行。没有任务时为 null。
+  /// 进行中：`上传中 3/110 · 12%`（百分比按字节）；结束后：`已上传 110 首（含 110 份歌词）`
+  /// 或 `已上传 108 首，2 首失败`。
+  String? get uploadHeadline {
+    final tasks = uploadTasks;
+    if (tasks.isEmpty) return null;
+    final done = tasks.where((t) => t.state == UploadState.done).length;
+    final failed = tasks.where((t) => t.state == UploadState.failed).length;
+    if (isUploadQueueActive) {
+      final pct = (uploadTotalProgress * 100).floor();
+      return '上传中 $done/${tasks.length} · $pct%';
+    }
+    if (failed > 0) return '已上传 $done 首，$failed 首失败';
+    final lyrics = tasks.where((t) => t.lyricsUploaded).length;
+    return lyrics > 0 ? '已上传 $done 首（含 $lyrics 份歌词）' : '已上传 $done 首';
+  }
+
+  bool _uploadWasActive = false;
+  Timer? _uploadRefreshTimer;
+
+  void _onUploadChanged() {
+    final active = isUploadQueueActive;
+    if (_uploadWasActive && !active) {
+      _reportUploadFinished();
+      // 收尾再刷一次，把最后几首的真实曲目拿回来。
+      _scheduleServerRefresh(immediate: true);
+    }
+    _uploadWasActive = active;
+    notifyListeners();
+  }
+
+  /// 单首传成功：不立刻逐首刷列表（110 首会打 110 次 list），而是最多 2 秒刷一次。
+  /// 刷新回来之前那一条仍以「已上传」显示，列表里出现真实曲目后才藏 ——
+  /// 所以不会「闪一下消失又出现」。
+  void _onTrackUploaded(MusicTrack track) => _scheduleServerRefresh();
+
+  void _scheduleServerRefresh({bool immediate = false}) {
+    if (!immediate && _uploadRefreshTimer?.isActive == true) return;
+    _uploadRefreshTimer?.cancel();
+    _uploadRefreshTimer = Timer(
+      immediate ? Duration.zero : const Duration(seconds: 2),
+      () {
+        if (_refreshingLibrary) {
+          // 正在刷就晚一点再来，免得这次被跳过、最后几首一直停在「已上传」。
+          _scheduleServerRefresh(immediate: false);
+          return;
+        }
+        unawaited(refreshServerLibrary(silent: true));
+      },
+    );
+  }
+
+  /// 队列整体跑完时汇总一次（文案口径沿用上一批）。
+  void _reportUploadFinished() {
+    final tasks = uploadTasks;
+    final doneTasks = tasks.where((t) => t.state == UploadState.done).toList();
+    final failedTasks =
+        tasks.where((t) => t.state == UploadState.failed).toList();
+    final lyricsUploaded = doneTasks.where((t) => t.lyricsUploaded).length;
+    final lyricsFailed = doneTasks
+        .where((t) => t.lyricsError != null)
+        .map((t) => '${t.fileName}：${t.lyricsError}')
+        .toList();
+    // 汇总提示：「歌词没传」必须明说，不能只报「上传完成」—— 否则用户以为
+    // 歌词跟着上去了。没有同名 .lrc 的不在 lyricsFailed 里，不会被算进 K。
+    final parts = <String>[];
+    final n = doneTasks.length;
+    if (n > 0) {
+      if (lyricsFailed.isEmpty) {
+        parts.add(lyricsUploaded > 0
+            ? '已上传 $n 首（含 $lyricsUploaded 份歌词）'
+            : '已上传 $n 首');
+      } else {
+        parts.add('已上传 $n 首，其中 ${lyricsFailed.length} 首的歌词没传：'
+            '${_summarizeReasons(lyricsFailed)}');
+      }
+    }
+    if (failedTasks.isNotEmpty) {
+      parts.add('${failedTasks.length} 个文件上传失败：'
+          '${failedTasks.map((t) => t.fileName).join('、')}');
+    }
+    final msg = parts.join('；');
+    // 只有「音频真的没传上去」（result.failed 非空）才走 _error，让错误横幅也挂着，不是一闪而过的提示。
+    // 只有歌词没传（failed 为空、lyricsFailed 非空）走下面的 _lastActionMessage：歌词没传不影响听歌，
+    // 且用户可以用「批量导入歌词」补上，所以它是部分完成而不是失败。msg 里已写明「其中 K 首的歌词没传：原因」，
+    // 信息不丢；把正常的部分状态渲染成红色错误横幅，和把坏了报成好的是同一类失真。
+    // （2026-12-13 任务化后 result.failed 对应 failedTasks，口径不变。）
+    if (failedTasks.isNotEmpty) {
+      _error = msg;
+    } else if (msg.isNotEmpty) {
+      _lastActionMessage = msg;
     }
   }
 
@@ -2928,6 +3028,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     _devicesSub = null;
     // 下载服务是单例、活得比 provider 久：不摘监听的话旧 provider 会被它一直引用着。
     MusicDownloadService.instance.removeListener(_onDownloadChanged);
+    MusicUploadService.instance.removeListener(_onUploadChanged);
+    MusicUploadService.instance.onUploaded = null;
+    _uploadRefreshTimer?.cancel();
     if (MusicDownloadService.instance.onRefreshTicket == _refreshDownloadTicket) {
       MusicDownloadService.instance.onRefreshTicket = null;
     }

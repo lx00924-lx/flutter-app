@@ -43,6 +43,48 @@ class MusicApiService {
 
   String get _base => AppConfig.normalizedServerBaseUrl;
 
+  // ---------------------------------------------------------------- 上传走哪条路
+  //
+  // 为什么要有这段（2026-12-13 实测，10 MB 文件、同一台中继）：
+  //   http://127.0.0.1:3000          0.2 秒   45.4 MB/s
+  //   https://www.lx00924ai.top    151.9 秒    0.07 MB/s
+  // 中继可能就跑在同一台电脑上，绕公网隧道传 3.5 GB 要 15 小时；
+  // 而公网那条路每首几十 MB 会先撞上 dio 的 sendTimeout，一首都传不完。
+  //
+  // 但**不做运行时探测**：服务不能指望每个部署都在本机（fork 的用户把中继放在服务器上，
+  // 本机根本没有这个端口），探测等于猜，猜错会把文件传进另一个库。所以只认打包参数：
+  //   有 -> 走指定地址；没有 -> 与以前完全一致走 [_base]。
+  //
+  // 打包：flutter build windows --release --dart-define=UPLOAD_BASE_URL=http://127.0.0.1:3000
+  //
+  // 只对上传生效：列表 / 播放 / 歌词仍走 [_base]（播放票据是按公网地址签的）。
+  /// 上传专用的完整地址（打包期注入，空 = 不启用）。
+  ///
+  /// 为什么是完整 URL 而不是端口：打包时输入什么就用什么，代码不拼主机名 ——
+  /// 否则等于把 127.0.0.1 写死在代码里，只是端口可变。
+  /// 命名跟随项目已有的 SERVER_BASE_URL 一族（见 app_config.dart）。
+  ///
+  /// 打包示例：
+  ///   桌面本机中继：--dart-define=UPLOAD_BASE_URL=http://127.0.0.1:3000
+  ///   手机走局域网（将来）：--dart-define=UPLOAD_BASE_URL=http://192.168.2.101:3000
+  ///   不传：与以前完全一致，上传走 [_base]
+  static const String _uploadBaseUrl =
+      String.fromEnvironment('UPLOAD_BASE_URL');
+
+  /// 上传用的 base。没传参数 -> 公网 [_base]；传了 -> 就用那一整串。
+  String get uploadBase => _uploadBaseUrl.isEmpty ? _base : _uploadBaseUrl;
+
+  /// 本机直连专用的 Dio：**不过代理**。挂梯子的机器上把 127.0.0.1 也送进代理，
+  /// 要么连不上、要么又绕一圈，正好把加速吃掉。sendTimeout 放宽到 1 小时：
+  /// 单首 100+ MB 的 FLAC 在本机直连下秒传，但留足余量不让超时误杀。
+  final Dio _localDio = Dio(
+    BaseOptions(
+      connectTimeout: const Duration(seconds: 5),
+      receiveTimeout: const Duration(minutes: 5),
+      sendTimeout: const Duration(hours: 1),
+    ),
+  );
+
   Options _opts({required String userId, required String clientSessionId}) {
     return Options(headers: {
       'x-user-id': userId,
@@ -285,6 +327,77 @@ class MusicApiService {
       failed: failed,
       lyricsFailed: lyricsFailed,
       lyricsUploaded: lyricsUploaded,
+    );
+  }
+
+  /// 上传**单首**（上传队列用），带进度回调、可中断。
+  ///
+  /// 与上面的批量 [upload] 的区别：失败**抛出**带原因的异常（队列要把原因写到那一行上），
+  /// 取消时原样抛 [DioException]（队列据此标「已取消」）。
+  /// 歌词规则沿用上一批：没有同名 `.lrc` 不算失败；有但没传上去的，原因放在 lyricsError，
+  /// 音频照样算成功。
+  Future<({MusicTrack track, bool lyricsUploaded, String? lyricsError})>
+      uploadOne({
+    required String userId,
+    required String clientSessionId,
+    required String path,
+    required String fileName,
+    void Function(int sent, int total)? onProgress,
+    CancelToken? cancelToken,
+  }) async {
+    _ensureConfigured();
+    if (path.isEmpty || !File(path).existsSync()) {
+      throw Exception('本地文件不存在或读不到');
+    }
+    // 指定了 UPLOAD_BASE_URL 时不走 _dio（它可能带代理），用不过代理的 _localDio。
+    final useLocal = _uploadBaseUrl.isNotEmpty;
+    final base = uploadBase;
+    final dio = useLocal ? _localDio : _dio;
+    // 每首都打一行：排障时要能看出这一首到底走的哪条路，否则又变成猜。
+    debugPrint('[MusicUpload] $fileName 走 $base');
+    final form = FormData.fromMap({
+      'file': await MultipartFile.fromFile(path, filename: fileName),
+    });
+    final Response<Map<String, dynamic>> resp;
+    try {
+      resp = await dio.post<Map<String, dynamic>>(
+        '$base/api/music/upload',
+        data: form,
+        // 鉴权头沿用 _opts；sendTimeout 单独放宽到 1 小时：公网回落时
+        // 0.07 MB/s 下一首 40 MB 就要近 10 分钟，默认的 10 分钟会先把它掐死。
+        options: _opts(userId: userId, clientSessionId: clientSessionId)
+            .copyWith(sendTimeout: const Duration(hours: 1)),
+        onSendProgress: onProgress,
+        cancelToken: cancelToken,
+      );
+    } on DioException catch (e) {
+      if (CancelToken.isCancel(e)) rethrow;
+      final data = e.response?.data;
+      final code = e.response?.statusCode;
+      final msg = data is Map && data['error'] is String
+          ? data['error'] as String
+          : (code != null ? 'HTTP $code' : '网络错误（${e.type.name}）');
+      throw Exception(msg);
+    }
+    final raw = resp.data?['track'];
+    if (raw is! Map) throw Exception('服务器没有返回曲目信息');
+    final serverTrack =
+        MusicTrack.fromServerJson(Map<String, dynamic>.from(raw));
+    final lrcPath = findSidecarLrc(path);
+    if (lrcPath == null) {
+      return (track: serverTrack, lyricsUploaded: false, lyricsError: null);
+    }
+    // uploadLyricsFile 自己吞掉所有异常并返回原因，歌词失败不会让音频变成失败。
+    final reason = await uploadLyricsFile(
+      userId: userId,
+      clientSessionId: clientSessionId,
+      track: serverTrack,
+      lrcPath: lrcPath,
+    );
+    return (
+      track: serverTrack,
+      lyricsUploaded: reason == null,
+      lyricsError: reason,
     );
   }
 
