@@ -39,7 +39,7 @@ class SettingsProvider extends ChangeNotifier {
 
   /// 账号箱还没有设置时（新账号第一次登录）的起点：默认值 + 机器级字段 + 登录态。
   ///
-  /// ⚠️ 只继承 `customDataPath` / `harnessServiceUrl`（本机配置，不属于账号），
+  /// ⚠️ 只继承 `customDataPath` / `musicDownloadPath` / `harnessServiceUrl`（本机配置，不属于账号），
   /// 以及登录态那几个字段（丢了会掉登录）。**其余一律默认值** ——
   /// 头像、背景、启动图、API 卡片、模型列表都不该从上一个账号继承。
   static AppSettings _defaultsForCurrentAccount(AppSettings? auth) {
@@ -47,6 +47,7 @@ class SettingsProvider extends ChangeNotifier {
     if (auth == null) return base;
     base
       ..customDataPath = auth.customDataPath
+      ..musicDownloadPath = auth.musicDownloadPath
       ..harnessServiceUrl = auth.harnessServiceUrl
       ..isLoggedIn = auth.isLoggedIn
       ..loginAccount = auth.loginAccount
@@ -365,6 +366,17 @@ class SettingsProvider extends ChangeNotifier {
     final next = mb < 0 ? 0 : mb;
     if (_settings.musicCacheCapMb == next) return;
     _settings.musicCacheCapMb = next;
+    _save();
+  }
+
+  /// 云曲库下载目录。空串 = 回到平台默认位置。
+  ///
+  /// 只改设置、**不搬文件**：搬文件要有进度和失败重试，这一版设置页只展示路径，
+  /// 没有提供「改」的入口（见设置页 `_MusicStorageCard` 的注释）。
+  void setMusicDownloadPath(String path) {
+    final next = path.trim();
+    if (_settings.musicDownloadPath == next) return;
+    _settings.musicDownloadPath = next;
     _save();
   }
 
@@ -868,6 +880,7 @@ class SettingsProvider extends ChangeNotifier {
       );
       _settings = scopedSettings ?? (AppSettings()
         ..customDataPath = previousSettings.customDataPath
+        ..musicDownloadPath = previousSettings.musicDownloadPath
         ..harnessServiceUrl = previousSettings.harnessServiceUrl);
       _settings
         ..loginAccount = cleanAccount

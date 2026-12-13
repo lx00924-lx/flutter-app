@@ -15,9 +15,11 @@ import '../models/music_track.dart';
 import '../services/artwork_reader.dart';
 import '../services/desktop_lyrics_service.dart';
 import '../services/local_audio_server.dart';
+import '../services/local_track_index_service.dart';
 import '../services/lyrics_service.dart';
 import '../services/music_api_service.dart';
 import '../services/music_cache_service.dart';
+import '../services/music_download_service.dart';
 import '../services/music_library_service.dart';
 import '../services/music_notification_service.dart';
 import '../services/music_widget_service.dart';
@@ -42,6 +44,8 @@ class MusicPlayerProvider extends ChangeNotifier {
     _player.playerStateStream.listen(_onPlayerState);
     _player.positionStream.listen(_onPosition);
     _player.durationStream.listen(_onDuration);
+    // 下载进度由下载服务通知；在这里转发一次，界面就不用自己管监听的生命周期。
+    MusicDownloadService.instance.addListener(_onDownloadChanged);
   }
 
   final SettingsProvider _settings;
@@ -131,6 +135,11 @@ class MusicPlayerProvider extends ChangeNotifier {
   bool _handlingCompletion = false;
   String? _error;
 
+  /// 中性提示（一次性，「本地已有这首歌」这类）。**不要塞进 [_error]**：
+  /// 那个字段在音乐页会渲染成红底错误条（`_ErrorBanner`），而这不是错误 ——
+  /// 「已经达成目标却报成错」和「坏了却假装好的」是同一种失真，只是方向相反。
+  String? _notice;
+
   /// 当前曲目的歌词。**按曲目 id 缓存**，切歌时才重读文件 —— 播放页每帧
   /// 都 `watch` 这个 provider，每帧读盘会把 UI 卡死。
   Lyrics _lyrics = Lyrics.empty;
@@ -172,6 +181,13 @@ class MusicPlayerProvider extends ChangeNotifier {
   MusicRepeatMode get repeatMode => _repeatMode;
   bool get shuffle => _shuffle;
   String? get error => _error;
+
+  /// 取走一次性中性提示（取完就清空，避免下次进页面又弹一遍）。
+  String? takeNotice() {
+    final n = _notice;
+    _notice = null;
+    return n;
+  }
 
   /// 当前曲目的歌词（读不到就是 [Lyrics.empty]）。
   Lyrics get lyrics => _lyrics;
@@ -544,6 +560,20 @@ class MusicPlayerProvider extends ChangeNotifier {
     MusicNotificationService.instance.onStateSnapshot = _onEngineSnapshot;
     await MusicWidgetService.instance.init();
     await DesktopLyricsService.instance.init();
+    // 下载票据过期（TTL 6 小时）时的刷票回调：只在这里设一次，不在每次下载时重设。
+    MusicDownloadService.instance.onRefreshTicket = _refreshDownloadTicket;
+    // 把上次没下完的（.part.json）以「已暂停」列出来，不自动续下（所有者定的）。
+    // 不阻塞启动：扫目录在慢盘上可能要一会儿。
+    unawaited(() async {
+      try {
+        await MusicDownloadService.instance
+            .scanExisting(await _resolveDownloadDir());
+      } catch (e) {
+        debugPrint('[Music] 扫描未完成下载失败: $e');
+      }
+    }());
+    // 「本地已有」索引：不阻塞启动（扫盘在慢盘上可能要几秒）。
+    unawaited(_rebuildLocalIndex());
     // 恢复「上次在放的那首」，但**不自动播** —— 冷启动后应该是
     // 「停在它上面、按播放键才出声」，而不是清空成「暂无正在播放的音乐」。
     //
@@ -622,6 +652,13 @@ class MusicPlayerProvider extends ChangeNotifier {
     notifyListeners();
     try {
       final added = await _library.pickAudioFolder();
+      // 记下这个目录（去重在 saveFolders 里），并重建「本地已有」索引。
+      // 不看 added 是否为空：全是已导入的歌时，目录本身仍值得记。
+      final picked = _library.lastPickedFolder;
+      if (picked != null) {
+        await _library.addFolder(picked);
+        unawaited(_rebuildLocalIndex());
+      }
       if (added.isNotEmpty) {
         _tracks = _library.loadTracks();
         _lastImportCount = added.length;
@@ -711,6 +748,8 @@ class MusicPlayerProvider extends ChangeNotifier {
       final currentServerId = currentTrack?.serverId ?? '';
       await _library.saveServerTracks(remote);
       _tracks = _library.loadTracks();
+      // 曲库刷新成功后重建索引（正在跑时服务内部直接返回）。
+      unawaited(_rebuildLocalIndex());
       if (currentServerId.isNotEmpty) {
         final idx = _tracks.indexWhere((t) => t.serverId == currentServerId);
         // 当前这首在服务器上没了（别的设备删掉了）：保留索引指向新列表的同名位置
@@ -1299,6 +1338,156 @@ class MusicPlayerProvider extends ChangeNotifier {
     return result.path;
   }
 
+  // ---------------------------------------------------------------- 真下载（2026-12-13）
+  //
+  // 与上面的「拷缓存」不同：直接 HTTP 拉到下载目录，带进度、断点续传，
+  // **不需要先播放一遍**。下载本体在 MusicDownloadService，这里只负责接线。
+
+  /// 下载服务每次进度变化都会通知；在这里顺带安排一次索引重建，**节流 30 秒**。
+  ///
+  /// 用「30 秒后跑一次、期间不再排」的尾随定时器，而不是「距上次 ≥30 秒才跑」：
+  /// 后者在最后一次通知（下完那一刻）恰好落在 30 秒窗口内时会漏掉，
+  /// 刚下完的歌就认不出来。代价是下载进行中每 30 秒也会扫一次，扫盘只读 length，可接受。
+  void _onDownloadChanged() {
+    notifyListeners();
+    _indexRebuildTimer ??= Timer(const Duration(seconds: 30), () {
+      _indexRebuildTimer = null;
+      if (!_disposed) unawaited(_rebuildLocalIndex());
+    });
+  }
+
+  Timer? _indexRebuildTimer;
+
+  /// 这首歌当前的下载任务（没有任务 / 本地曲目返回 null）。
+  DownloadTask? downloadTaskOf(MusicTrack track) {
+    if (!track.isServer) return null;
+    return MusicDownloadService.instance.taskOf(_downloadIdOf(track));
+  }
+
+  /// 和下载服务里 `enqueue` 取任务键的写法必须一致，否则界面查不到自己的任务。
+  String _downloadIdOf(MusicTrack track) =>
+      track.serverId.isNotEmpty ? track.serverId : track.id;
+
+  /// 给设置页显示「下载目录」用；算法只有 [_resolveDownloadDir] 一份。
+  Future<String> resolveDownloadDir() => _resolveDownloadDir();
+
+  /// 重建「本地已有」索引：扫 {下载目录} ∪ {用户添加过的文件夹}，排除缓存目录。
+  ///
+  /// 不外抛：几个调用点都是 unawaited，异常只记日志。
+  Future<void> _rebuildLocalIndex() async {
+    try {
+      final cacheDir = (await _cache.directory()).path;
+      await LocalTrackIndexService.instance.rebuild(
+        folders: _library.loadFolders(),
+        downloadDir: await _resolveDownloadDir(),
+        excludeDir: cacheDir,
+      );
+    } catch (e) {
+      debugPrint('[Music] 重建本地索引失败: $e');
+    }
+  }
+
+  /// 下载目标目录：设置里的自定义值优先，否则用平台默认。
+  ///
+  /// - Windows：安装目录下的 `music`。安装器逐文件覆盖、不删这个目录，升级不丢；
+  ///   卸载会删，这是所有者接受的代价。
+  /// - Android：系统公共 Music 目录，和 `MusicCacheService.exportToMusicFolder`
+  ///   用的是同一个路径（那边是私有常量，引用不到，只能在这里写同一个值）。
+  ///   那边**没有**单独做权限判断，依赖 App 已有的 MANAGE_EXTERNAL_STORAGE；
+  ///   这里照它，不另起一套。没权限时由下载服务报「写入失败」。
+  ///
+  /// 自定义值会跟着设置上云（照 customDataPath 的做法），所以**必须**判断它是不是
+  /// 本平台的绝对路径：电脑上设的 `D:\\歌` 同步到手机上，不能拿去当目录用。
+  Future<String> _resolveDownloadDir() async {
+    final custom = _settings.settings.musicDownloadPath.trim();
+    if (custom.isNotEmpty && Directory(custom).isAbsolute) return custom;
+    if (!kIsWeb && Platform.isAndroid) return '/storage/emulated/0/Music';
+    final exeDir = File(Platform.resolvedExecutable).parent.path;
+    return '$exeDir${Platform.pathSeparator}music';
+  }
+
+  /// 下载一首云端歌。本地曲目本来就在磁盘上，直接忽略。
+  Future<void> downloadTrack(MusicTrack track) async {
+    if (!track.isServer) return;
+    // 本地已有同 size 的文件（用户自己放的 / 以前下过、可能改了名）→ 不再下第二份。
+    // ⚠️ 不入队、也不标成 done：列表上没有任务才是对的。
+    if (track.sizeBytes > 0 &&
+        LocalTrackIndexService.instance.has(track.sizeBytes)) {
+      // 中性提示，不是错误：目标状态（本地有这份文件）已经达成，只是没发生下载。
+      // UI 在下载动作结束后取一次（[takeNotice]）用 SnackBar 显示。
+      _notice = '本地已有这首歌，没有重复下载';
+      notifyListeners();
+      return;
+    }
+    var usable = track;
+    // 和 _buildSource 同一个道理：拿快过期的票据去下，只会换来一个 401 再刷一次。
+    if (!usable.ticketUsable) {
+      await refreshServerLibrary(silent: true);
+      final idx = _tracks.indexWhere((t) => t.serverId == track.serverId);
+      if (idx < 0) {
+        _error = '服务器曲库里已经没有这首歌了';
+        notifyListeners();
+        return;
+      }
+      usable = _tracks[idx];
+    }
+    final url = MusicApiService.instance.absoluteStreamUrl(usable);
+    if (url.isEmpty) {
+      _error = '这首歌没有下载地址';
+      notifyListeners();
+      return;
+    }
+    final dir = await _resolveDownloadDir();
+    await MusicDownloadService.instance
+        .enqueue(track: usable, url: url, targetDir: dir);
+  }
+
+  void pauseDownload(String serverId) =>
+      unawaited(MusicDownloadService.instance.pause(serverId));
+
+  /// 继续 / 重试。
+  ///
+  /// ⚠️ 曲库里还有这首时走 [downloadTrack] 重新入队，而不是直接 `resume`：
+  /// 启动时 `scanExisting` 恢复出来的任务 URL 是空串，直接 resume 会拿空 URL
+  /// 去请求、按普通网络错误退避重试 5 次后才失败，根本走不到刷票那条分支。
+  /// 重新入队用的是同一个文件名，`.part` 和 ETag 都还在，照样从断点接着下。
+  void resumeDownload(String serverId) {
+    final idx = _tracks.indexWhere((t) => t.serverId == serverId);
+    if (idx >= 0) {
+      unawaited(downloadTrack(_tracks[idx]));
+      return;
+    }
+    unawaited(MusicDownloadService.instance.resume(serverId));
+  }
+
+  Future<void> cancelDownload(String serverId) =>
+      MusicDownloadService.instance.cancel(serverId);
+
+  /// 刷票：重新拉一次曲库列表，从新列表里取这首的新地址；取不到返回 null。
+  ///
+  /// 刷新票据的唯一途径就是重新拉 list（服务端每次都会重签），这里只读结果，
+  /// **不**写回曲库 —— 后台下载不该悄悄改动正在显示的列表和当前索引。
+  Future<String?> _refreshDownloadTicket(String serverId) async {
+    final userId = _settings.settings.loginAccount.trim();
+    final sid = _settings.settings.clientSessionId.trim();
+    if (userId.isEmpty || sid.isEmpty) return null;
+    try {
+      final remote = await MusicApiService.instance.list(
+        userId: userId,
+        clientSessionId: sid,
+      );
+      for (final t in remote) {
+        if (t.serverId == serverId) {
+          final url = MusicApiService.instance.absoluteStreamUrl(t);
+          return url.isEmpty ? null : url;
+        }
+      }
+    } catch (e) {
+      debugPrint('[Music] 下载刷票失败: $e');
+    }
+    return null;
+  }
+
   // ---------------------------------------------------------------- 内部实现
 
   /// 按来源分派音频源。
@@ -1310,6 +1499,27 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 票据快过期时**先刷新列表再取新地址**：拿过期票据去播，播放器只会说
   /// "source error"，看不出是 403。
   Future<AudioSource> _buildSource(MusicTrack track) async {
+    // 云端曲目，但本地索引里有同 size 的文件 → 直接播本地，不走 LockCachingAudioSource。
+    // 效果：不产生缓存副本、不联网。
+    if (track.isServer && track.sizeBytes > 0) {
+      final index = LocalTrackIndexService.instance;
+      final localPath = index.pathOf(track.sizeBytes);
+      if (localPath != null) {
+        // 索引可能是几分钟前的：文件被删 / 移走了就去掉这条，回退到下面的原逻辑。
+        if (File(localPath).existsSync()) {
+          debugPrint('[Music] 用本地文件播：$localPath');
+          // Windows 照本地曲目那条走回环 http（原因见下方本地分支的注释）。
+          if (!kIsWeb && Platform.isWindows) {
+            final url = await LocalAudioServer.instance.urlFor(localPath);
+            return AudioSource.uri(Uri.parse(url), tag: track);
+          }
+          return AudioSource.file(localPath, tag: track);
+        }
+        debugPrint('[Music] 索引命中但文件已不在，回退流式：$localPath');
+        index.forget(track.sizeBytes);
+        unawaited(_rebuildLocalIndex());
+      }
+    }
     if (!track.isServer) {
       if (!track.exists) {
         throw StateError('文件不存在：${track.path}');
@@ -2455,6 +2665,7 @@ class MusicPlayerProvider extends ChangeNotifier {
     // ⚠️ 必须是**第一行**：下面几行都会触发异步收尾（hide / cancel / dispose），
     // 而它们的回调可能立刻就回到 notifyListeners。
     _disposed = true;
+    _indexRebuildTimer?.cancel();
     _playlistPushTimer?.cancel();
     _playlistPushTimer = null;
     _positionSaveTimer?.cancel();
@@ -2480,6 +2691,11 @@ class MusicPlayerProvider extends ChangeNotifier {
     _noisySub = null;
     unawaited(_devicesSub?.cancel());
     _devicesSub = null;
+    // 下载服务是单例、活得比 provider 久：不摘监听的话旧 provider 会被它一直引用着。
+    MusicDownloadService.instance.removeListener(_onDownloadChanged);
+    if (MusicDownloadService.instance.onRefreshTicket == _refreshDownloadTicket) {
+      MusicDownloadService.instance.onRefreshTicket = null;
+    }
     unawaited(_player.dispose());
     // 本地文件的回环服务跟着 provider 一起关。不关的话这条回环监听会一直挂着，
     // 而且下次进来还要重新建一遍 catalog。

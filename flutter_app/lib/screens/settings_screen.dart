@@ -9,6 +9,8 @@ import '../providers/settings_provider.dart';
 import '../providers/music_player_provider.dart';
 import '../services/sync_service.dart';
 import '../services/desktop_lyrics_service.dart';
+import '../services/music_cache_service.dart';
+import '../services/local_track_index_service.dart';
 import '../services/update_service.dart';
 import '../services/keep_alive_service.dart';
 import '../services/notification_service.dart';
@@ -31,6 +33,199 @@ import 'log_console_screen.dart';
 const bool kShowEngineSwitch = true;
 
 enum _SettingsLockUiState { acquiring, acquired, lockedByOther, unreachable }
+
+/// 音乐缓存大小 / 已下载大小 / 清理缓存 / 下载目录（2026-12-13）。
+///
+/// 「下载目录」这一版**只显示、不提供修改**：改目录必须把已下载的歌**移动**过去，
+/// 还要有进度、中断可重试（照 customDataPath 那套迁移），那需要一个移动服务，
+/// 不在这次允许改动的文件范围里。宁可先不给入口，也不给一个只改设置、
+/// 不搬文件的假开关（那样旧目录里的歌会从「已下载」里凭空消失）。
+class _MusicStorageCard extends StatefulWidget {
+  const _MusicStorageCard();
+
+  @override
+  State<_MusicStorageCard> createState() => _MusicStorageCardState();
+}
+
+class _MusicStorageCardState extends State<_MusicStorageCard> {
+  int? _cacheBytes;
+  int? _downloadedBytes;
+  String _downloadDir = '';
+  bool _clearing = false;
+
+  /// 算「已下载」时认的扩展名。`.part` 是没下完的，不算。
+  static const Set<String> _audioExts = {
+    '.mp3', '.flac', '.m4a', '.aac', '.ogg', '.opus', '.wav',
+  };
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_refresh());
+  }
+
+  Future<void> _refresh() async {
+    final player = context.read<MusicPlayerProvider>();
+    final dir = await player.resolveDownloadDir();
+    var cache = 0;
+    try {
+      cache = await MusicCacheService.instance.totalBytes();
+    } catch (e) {
+      debugPrint('[Settings] 统计音乐缓存失败: $e');
+    }
+    final downloaded = await _sumAudioBytes(dir);
+    if (!mounted) return;
+    setState(() {
+      _downloadDir = dir;
+      _cacheBytes = cache;
+      _downloadedBytes = downloaded;
+    });
+  }
+
+  /// 扫下载目录求和，**不用**下载任务记录 —— 以前下的歌不在任务列表里。
+  Future<int> _sumAudioBytes(String path) async {
+    var total = 0;
+    try {
+      final dir = Directory(path);
+      if (!await dir.exists()) return 0;
+      await for (final e in dir.list(followLinks: false)) {
+        if (e is! File) continue;
+        final p = e.path.toLowerCase();
+        final dot = p.lastIndexOf('.');
+        if (dot < 0 || !_audioExts.contains(p.substring(dot))) continue;
+        try {
+          total += await e.length();
+        } catch (_) {
+          // 统计途中文件被删：跳过，别让整次统计失败。
+        }
+      }
+    } catch (e) {
+      debugPrint('[Settings] 统计已下载音乐失败: $e');
+    }
+    return total;
+  }
+
+  String _mb(int? bytes) => bytes == null
+      ? '计算中…'
+      : '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+
+  /// 清理音乐缓存。
+  ///
+  /// 没用 `MusicCacheService.clearAll()`：它会把**正在播放那首**的缓存一起删掉，
+  /// 而 LockCachingAudioSource 正在往那个文件里写。这里在同一个缓存目录上
+  /// 逐个删，跳过当前曲目的缓存文件及其 `.part` / `.mime` 附带文件。
+  /// 下载目录完全不碰（它不在缓存目录里）。
+  Future<void> _clearCache() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('清理音乐缓存'),
+        content: Text('会删掉听过的歌留下的缓存（约 ${_mb(_cacheBytes)}），'
+            '下次播放要重新从服务器拉。\n\n不会删已下载的歌，也不会动正在播放的那首。'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('清理')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final player = context.read<MusicPlayerProvider>();
+    final current = player.currentTrack;
+    setState(() => _clearing = true);
+    var deleted = 0;
+    var failed = 0;
+    try {
+      final cache = MusicCacheService.instance;
+      final keep = (current != null && current.isServer)
+          ? (await cache.cacheFileFor(current)).path
+          : null;
+      final dir = await cache.directory();
+      if (await dir.exists()) {
+        await for (final e in dir.list(followLinks: false)) {
+          if (e is! File) continue;
+          if (keep != null && e.path.startsWith(keep)) continue;
+          try {
+            await e.delete();
+            deleted++;
+          } catch (err) {
+            // 不吞：删不掉要计数，否则提示「已清理」是假的。
+            failed++;
+            debugPrint('[Settings] 删除音乐缓存失败 ${e.path}: $err');
+          }
+        }
+      }
+    } catch (e) {
+      failed++;
+      debugPrint('[Settings] 清理音乐缓存失败: $e');
+    }
+    // 列表上的「已缓存」标记要跟着变，否则清完了还挂着。
+    await player.refreshCacheFlags();
+    await _refresh();
+    if (!mounted) return;
+    setState(() => _clearing = false);
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(
+        content: Text(failed == 0
+            ? '已清理 $deleted 个缓存文件'
+            : '已清理 $deleted 个，$failed 个删不掉（可能正被占用）'),
+      ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final custom =
+        context.watch<SettingsProvider>().settings.musicDownloadPath.trim();
+    return Card(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Column(
+        children: [
+          ListTile(
+            leading: const Icon(Icons.cached, color: Color(0xFF0284C7)),
+            title: const Text('音乐缓存'),
+            subtitle: Text(_mb(_cacheBytes)),
+            trailing: TextButton(
+              onPressed: _clearing ? null : _clearCache,
+              child: Text(_clearing ? '清理中…' : '清理缓存'),
+            ),
+          ),
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.download_done_outlined,
+                color: Color(0xFF0284C7)),
+            title: const Text('已下载音乐'),
+            subtitle: Text(_mb(_downloadedBytes)),
+          ),
+          const Divider(height: 1),
+          // 「已识别的本地文件」单独一行：认领来的外部文件不算「已下载」，
+          // 所以上面那行的口径（只统计下载目录）不动。
+          AnimatedBuilder(
+            animation: LocalTrackIndexService.instance,
+            builder: (context, _) => ListTile(
+              leading: const Icon(Icons.library_music_outlined,
+                  color: Color(0xFF0284C7)),
+              title: const Text('已识别的本地文件'),
+              subtitle:
+                  Text('${LocalTrackIndexService.instance.count} 首'),
+            ),
+          ),
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.folder_outlined,
+                color: Color(0xFF0284C7)),
+            title: Text(custom.isNotEmpty ? '下载目录（自定义）' : '下载目录（默认）'),
+            subtitle: SelectableText(
+                _downloadDir.isEmpty ? '计算中…' : _downloadDir),
+          ),
+        ],
+      ),
+    );
+  }
+}
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -378,6 +573,8 @@ class _SettingsScreenState extends State<SettingsScreen>
               MaterialPageRoute(builder: (_) => const StorageSettingsScreen()),
             ),
           ),
+          // 音乐的缓存与下载占用：和上面那张卡同属「存储」，所以紧跟着放。
+          const _MusicStorageCard(),
           const SizedBox(height: 16),
 
           // --- 音乐 ---

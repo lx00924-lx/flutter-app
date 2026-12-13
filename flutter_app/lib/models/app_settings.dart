@@ -233,6 +233,13 @@ class AppSettings {
   /// 淘汰按 LRU（最近播放过的留），见 `MusicCacheService.enforceCap`。
   int musicCacheCapMb;
 
+  /// 云曲库「真下载」的目标目录，空串 = 用平台默认位置。
+  ///
+  /// 默认位置由 `MusicPlayerProvider._resolveDownloadDir` 决定（Windows = 安装目录/music，
+  /// Android = 系统 Music 目录），这里只存用户的自定义值，不存算出来的默认值 ——
+  /// 否则换平台/重装到别的盘时会一直指着一个旧路径。
+  String musicDownloadPath;
+
   /// 音乐通知在锁屏上显不显示歌名。
   ///
   /// 默认显示（`VISIBILITY_PUBLIC`）；关掉走 `VISIBILITY_SECRET` —— 锁屏只显示
@@ -367,6 +374,7 @@ class AppSettings {
     this.customDataPath = '',
     this.showDebugFab = false,
     this.musicCacheCapMb = 512,
+    this.musicDownloadPath = '',
     this.musicShowOnLockScreen = true,
     this.musicWidgetLyric = false,
     this.musicNotificationArtwork = true,
@@ -457,6 +465,7 @@ class AppSettings {
       'customDataPath': customDataPath,
       'showDebugFab': showDebugFab,
       'musicCacheCapMb': musicCacheCapMb,
+      'musicDownloadPath': musicDownloadPath,
       'musicShowOnLockScreen': musicShowOnLockScreen,
       'musicWidgetLyric': musicWidgetLyric,
       'musicNotificationArtwork': musicNotificationArtwork,
@@ -619,6 +628,7 @@ class AppSettings {
       showDebugFab: map['showDebugFab'] as bool? ?? false,
       // 上限缺键时才用 512；0 是合法值（不限），不能用 `?? 512` 那种写法把 0 抹掉。
       musicCacheCapMb: (map['musicCacheCapMb'] as num?)?.toInt() ?? 512,
+      musicDownloadPath: map['musicDownloadPath']?.toString() ?? '',
       musicShowOnLockScreen: map['musicShowOnLockScreen'] as bool? ?? true,
       musicWidgetLyric: map['musicWidgetLyric'] as bool? ?? false,
       musicNotificationArtwork:

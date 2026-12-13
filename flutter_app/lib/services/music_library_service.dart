@@ -184,6 +184,55 @@ class MusicLibraryService {
     await _box?.put(_k(_playlistDirtyKey), dirty);
   }
 
+  // ------------------------------------------------------ 用户添加过的文件夹
+  //
+  // 给「本地已有」索引（LocalTrackIndexService）当扫描根用：只扫用户明确加过的
+  // 目录 + 下载目录，不去猜整机。
+  //
+  // ⚠️ **设备级，不带账号后缀**（2026-12-13 修）。原先照云端曲目写成 `_k()`，
+  // 但本地曲目本身就是设备级（`loadLocalTracks()` 读的是无后缀的 `_tracksKey`）——
+  // 两年不同口径的后果是：切到另一个账号后 `loadFolders()` 变空、扫描根只剩下载目录，
+  // 「已识别」归零，明明在的设备上那些歌一个也认不出来。本地文件属于这台机器，
+  // 不属于哪个账号，跟缓存目录同一个道理。
+
+  static const _foldersKey = 'folders';
+
+  List<String> loadFolders() {
+    final value = _box?.get(_foldersKey);
+    if (value is! List) return [];
+    return value
+        .map((e) => e.toString())
+        .where((s) => s.trim().isNotEmpty)
+        .toList();
+  }
+
+  /// 去重后落盘（按 [_normalize] 比较，`D:\歌` 与 `d:/歌` 算同一个）。
+  Future<void> saveFolders(List<String> folders) async {
+    await init();
+    final seen = <String>{};
+    final out = <String>[];
+    for (final f in folders) {
+      final t = f.trim();
+      if (t.isEmpty) continue;
+      if (seen.add(_normalize(t))) out.add(t);
+    }
+    await _box?.put(_foldersKey, out);
+  }
+
+  Future<void> addFolder(String path) => saveFolders([...loadFolders(), path]);
+
+  /// ⚠️ **只从文件夹列表里移除这一项**：不删任何曲目、不删磁盘上任何文件。
+  /// 已经导入曲库的歌照样在；影响的只是下次重建「本地已有」索引时不再扫这个目录。
+  Future<void> removeFolder(String path) async {
+    final n = _normalize(path.trim());
+    await saveFolders(
+        loadFolders().where((f) => _normalize(f) != n).toList());
+  }
+
+  /// 最近一次 [pickAudioFolder] 选中的目录（取消 / 没权限为 null）。
+  /// provider 拿它记进文件夹列表 —— pickAudioFolder 的返回值是曲目，带不出目录。
+  String? lastPickedFolder;
+
   Future<List<MusicTrack>> pickAudioFiles() async {
     // FilePicker 返回前后都可能触发异步回调；先确保 Hive 已打开，
     // 否则首次从聊天页导入时 loadTracks() 会读到空库。
@@ -228,6 +277,8 @@ class MusicLibraryService {
   ///
   /// 返回**新增的**那些（已存在同路径的会跳过，不会重复入库）。
   Future<List<MusicTrack>> pickAudioFolder() async {
+    // 先清掉：否则这次取消了，provider 会读到上一次的目录再记一遍。
+    lastPickedFolder = null;
     await init();
     final granted = await ensureAudioPermission();
     if (!granted) return const [];
@@ -236,6 +287,7 @@ class MusicLibraryService {
     // 且部分平台会返回 null。`getDirectoryPath` 语义更直接。
     final dir = await FilePicker.platform.getDirectoryPath();
     if (dir == null || dir.trim().isEmpty) return [];
+    lastPickedFolder = dir;
     return importFolder(dir);
   }
 

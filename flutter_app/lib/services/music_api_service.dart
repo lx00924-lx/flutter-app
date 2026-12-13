@@ -174,6 +174,30 @@ class MusicApiService {
         options: _opts(userId: userId, clientSessionId: clientSessionId),
       );
       return true;
+    } on DioException catch (e) {
+      // 404 = 服务器上本来就没有这首。对「删除」这个动作，目标状态已经达成，
+      // 所以算**成功**，不是失败。
+      //
+      // 为什么必须单独判（2026-12-13 实测）：服务端 `DELETE /api/music/:id` 查不到行时
+      // 返回 404 `{error:"曲目不存在"}`。客户端原来把**任何**非 2xx 都吞成 false，
+      // 于是「删一首早就不在服务器上的歌」会弹「删除服务器曲目失败」—— 假失败。
+      // 用户会因此重复点删除（当天就点了第二次）。
+      // 这跟他那条「坏的链路假装自己是好的比崩溃更糟」是同一个形状的反面：
+      // **已经好了的，不能报成坏了**。
+      // ⚠️ 只认 404 不够：**路由不存在**也是 404（中继版本对不上、baseURL 写错、
+      // 反代前缀配错时，Express 对未注册路径直接回 404，正文是 HTML 不是 JSON）。
+      // 那种情况下歌其实还在服务器上，如果当成「已删」就是**假成功** ——
+      // 本地记录删了、服务器还留着，正是我最该避免的形状。
+      // 服务端删除路由查不到行时回的是 JSON：`{error:"曲目不存在"}`（server.ts:6182），
+      // 所以用「状态码 + 正文里的 error 标记」双条件认定。
+      final data = e.response?.data;
+      final serverSaysGone = data is Map && data['error'] == '曲目不存在';
+      if (e.response?.statusCode == 404 && serverSaysGone) {
+        debugPrint('[MusicApi] 服务器上已无 $serverId（404 曲目不存在），按删除成功处理');
+        return true;
+      }
+      debugPrint('[MusicApi] 删除失败 $serverId: $e');
+      return false;
     } catch (e) {
       debugPrint('[MusicApi] 删除失败 $serverId: $e');
       return false;

@@ -7,6 +7,7 @@ import '../models/music_playlist.dart';
 import '../models/music_track.dart';
 import '../providers/music_player_provider.dart';
 import '../services/artwork_reader.dart';
+import '../services/music_download_service.dart';
 import '../widgets/lyrics_view.dart';
 
 // ⚠️ 2026-12-02：Hero 那条路**已经整个拆掉了**（迷你条和沉浸页两头的
@@ -814,17 +815,8 @@ class _MusicScreenState extends State<MusicScreen>
             // ⚠️ 点云端歌 = 队列是云端列表（用户：「点击云端的歌就放云端的」）。
             onTap: () => player.playTrack(item, queue: items, label: '云端'),
             onDelete: () => player.removeTrack(item),
-            onDownload: () async {
-              final saved = await player.downloadToMusicFolder(item);
-              if (!context.mounted) return;
-              ScaffoldMessenger.of(context)
-                ..clearSnackBars()
-                ..showSnackBar(SnackBar(
-                  content: Text(saved != null
-                      ? '已保存到 $saved'
-                      : (player.error ?? '下载失败')),
-                ));
-            },
+            // 真下载（2026-12-13）：直接入队，进度显示在这一行上，不再弹「已保存」。
+            onDownload: () => player.downloadTrack(item),
           ),
         );
       },
@@ -1260,6 +1252,9 @@ class _TrackTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final color = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
+    // 下载状态直接从 provider 读：它已转发下载服务的通知，这里不用自己挂监听。
+    final player = context.watch<MusicPlayerProvider>();
+    final task = player.downloadTaskOf(track);
     return Material(
       color: selected
           ? (isDark ? const Color(0xFF164E63) : const Color(0xFFE0F2FE))
@@ -1301,15 +1296,21 @@ class _TrackTile extends StatelessWidget {
                     style: TextStyle(fontSize: 10, color: color)),
               ),
             ],
+            // done / 无任务保持原样：已下载的歌不常驻「100%」标签。
+            if (task != null && task.state != DownloadState.done) ...[
+              const SizedBox(width: 6),
+              _DownloadStatus(task: task, color: color, player: player),
+            ],
           ],
         ),
         trailing: IconButton(
           tooltip: '更多',
           icon: const Icon(Icons.more_vert),
           onPressed: () async {
-            // 两个动作放一起：下载只在服务器曲目、且已缓存时有意义；
+            // 两个动作放一起：下载只在服务器曲目上有意义；
             // 本地文件本来就在磁盘上，不需要"下载"。
-            final canDownload = track.isServer && cached;
+            // （2026-12-13 起改为真下载，不再要求「已缓存」—— 原「先播放一遍才能下载」已删。）
+            final canDownload = track.isServer;
             final action = await showModalBottomSheet<String>(
               context: context,
               builder: (context) => SafeArea(
@@ -1319,16 +1320,16 @@ class _TrackTile extends StatelessWidget {
                     if (canDownload)
                       ListTile(
                         leading: const Icon(Icons.download_outlined),
-                        title: const Text('下载到音乐目录'),
+                        title: const Text('下载'),
                         subtitle: const Text('存一份永久副本，不受缓存上限约束'),
                         onTap: () => Navigator.pop(context, 'download'),
                       ),
-                    if (track.isServer && !cached)
-                      const ListTile(
-                        leading: Icon(Icons.cloud_download_outlined),
-                        title: Text('先播放一遍才能下载'),
-                        subtitle: Text('第一次播放会顺手缓存整首'),
-                        enabled: false,
+                    // 下载中/排队中可以取消（会删掉没下完的 .part）。
+                    if (task != null && task.state != DownloadState.done)
+                      ListTile(
+                        leading: const Icon(Icons.cancel_outlined),
+                        title: const Text('取消下载'),
+                        onTap: () => Navigator.pop(context, 'cancel'),
                       ),
                     ListTile(
                       leading: const Icon(Icons.remove_circle_outline),
@@ -1344,6 +1345,17 @@ class _TrackTile extends StatelessWidget {
             );
             if (action == 'download') {
               await onDownload();
+              // 「本地已有这首歌」这类中性提示走 SnackBar，不走红底错误条
+              // （provider 那边专门用 _notice 而不是 _error 就是为了这个）。
+              if (!context.mounted) return;
+              final notice = player.takeNotice();
+              if (notice != null) {
+                ScaffoldMessenger.of(context)
+                  ..clearSnackBars()
+                  ..showSnackBar(SnackBar(content: Text(notice)));
+              }
+            } else if (action == 'cancel' && task != null) {
+              await player.cancelDownload(task.serverId);
             } else if (action == 'remove') {
               onDelete();
             }
@@ -1352,6 +1364,80 @@ class _TrackTile extends StatelessWidget {
         onTap: onTap,
       ),
     );
+  }
+}
+
+/// 列表行上的下载状态（2026-12-13）。所有者说 UI 之后会重做，这里只求信息齐、
+/// 不挤掉行尾的「更多」按钮：放在副标题行里，宽度受限、文字可截断。
+class _DownloadStatus extends StatelessWidget {
+  const _DownloadStatus({
+    required this.task,
+    required this.color,
+    required this.player,
+  });
+
+  final DownloadTask task;
+  final Color color;
+  final MusicPlayerProvider player;
+
+  String get _pct => task.total > 0 ? '${(task.progress * 100).floor()}%' : '';
+
+  @override
+  Widget build(BuildContext context) {
+    final style = TextStyle(fontSize: 10, color: color);
+    Widget button(IconData icon, String tip, VoidCallback onTap) => InkWell(
+          onTap: onTap,
+          child: Tooltip(
+            message: tip,
+            child: Padding(
+              padding: const EdgeInsets.all(2),
+              child: Icon(icon, size: 16, color: color),
+            ),
+          ),
+        );
+
+    switch (task.state) {
+      case DownloadState.queued:
+        return Text('排队中', style: style);
+      case DownloadState.downloading:
+        return Row(mainAxisSize: MainAxisSize.min, children: [
+          SizedBox(
+            width: 12,
+            height: 12,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              // 总长未知时转圈，不编一个假的百分比。
+              value: task.total > 0 ? task.progress : null,
+              color: color,
+            ),
+          ),
+          const SizedBox(width: 4),
+          Text(_pct, style: style),
+          button(Icons.pause, '暂停', () => player.pauseDownload(task.serverId)),
+        ]);
+      case DownloadState.paused:
+        return Row(mainAxisSize: MainAxisSize.min, children: [
+          Text(_pct.isEmpty ? '已暂停' : '已暂停 · $_pct', style: style),
+          button(Icons.play_arrow, '继续',
+              () => player.resumeDownload(task.serverId)),
+        ]);
+      case DownloadState.failed:
+        return Row(mainAxisSize: MainAxisSize.min, children: [
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 110),
+            child: Text(
+              task.error ?? '下载失败',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: style.copyWith(color: Colors.redAccent),
+            ),
+          ),
+          button(Icons.refresh, '重试',
+              () => player.resumeDownload(task.serverId)),
+        ]);
+      case DownloadState.done:
+        return const SizedBox.shrink();
+    }
   }
 }
 
@@ -1815,17 +1901,8 @@ class _FolderSongsScreen extends StatelessWidget {
                     onTap: () => player.playTrack(item,
                         queue: items, label: '文件夹：$folder'),
                     onDelete: () => player.removeTrack(item),
-                    onDownload: () async {
-                      final saved = await player.downloadToMusicFolder(item);
-                      if (!context.mounted) return;
-                      ScaffoldMessenger.of(context)
-                        ..clearSnackBars()
-                        ..showSnackBar(SnackBar(
-                          content: Text(saved != null
-                              ? '已保存到 $saved'
-                              : (player.error ?? '下载失败')),
-                        ));
-                    },
+                    // 真下载（2026-12-13）：直接入队，进度显示在这一行上。
+                    onDownload: () => player.downloadTrack(item),
                   ),
                 );
               },
@@ -2406,17 +2483,8 @@ class _PlaylistDetailScreen extends StatelessWidget {
                         queue: items, label: '歌单：${playlist.name}'),
                     onDelete: () =>
                         player.removeTrackFromPlaylist(playlist.id, item.id),
-                    onDownload: () async {
-                      final saved = await player.downloadToMusicFolder(item);
-                      if (!context.mounted) return;
-                      ScaffoldMessenger.of(context)
-                        ..clearSnackBars()
-                        ..showSnackBar(SnackBar(
-                          content: Text(saved != null
-                              ? '已保存到 $saved'
-                              : (player.error ?? '下载失败')),
-                        ));
-                    },
+                    // 真下载（2026-12-13）：直接入队，进度显示在这一行上。
+                    onDownload: () => player.downloadTrack(item),
                   ),
                 );
               },
