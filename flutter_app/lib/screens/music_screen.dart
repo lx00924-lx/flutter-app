@@ -7,6 +7,7 @@ import '../models/music_playlist.dart';
 import '../models/music_track.dart';
 import '../providers/music_player_provider.dart';
 import '../services/artwork_reader.dart';
+import '../services/music_cover_cache.dart';
 import '../services/music_download_service.dart';
 import '../services/music_upload_service.dart';
 import '../widgets/lyrics_view.dart';
@@ -1307,6 +1308,114 @@ class _LyricsSheet extends StatelessWidget {
   }
 }
 
+/// 曲目行左侧的圆形头像（2026-12-14 新增）。
+///
+/// 只给云端曲目取封面：本地歌列表行原来就是图标，按「不改 UI」保持原样。
+/// 键是 serverId，取图回来时核对 serverId 没变才 setState —— 列表复用 State 时防串图。
+class _TrackAvatar extends StatefulWidget {
+  const _TrackAvatar({
+    required this.track,
+    required this.playing,
+    required this.color,
+  });
+
+  final MusicTrack track;
+  final bool playing;
+  final Color color;
+
+  @override
+  State<_TrackAvatar> createState() => _TrackAvatarState();
+}
+
+class _TrackAvatarState extends State<_TrackAvatar> {
+  Uint8List? _art;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _TrackAvatar old) {
+    super.didUpdateWidget(old);
+    if (old.track.serverId != widget.track.serverId ||
+        old.track.isServer != widget.track.isServer) {
+      _art = null;
+      _load();
+    }
+  }
+
+  void _load() {
+    final t = widget.track;
+    if (!t.isServer || t.serverId.isEmpty) return;
+    final want = t.serverId;
+    _art = MusicCoverCache.instance.peek(want);
+    MusicCoverCache.instance.get(t).then((art) {
+      if (!mounted || widget.track.serverId != want) return;
+      if (art == null || art.isEmpty) return;
+      setState(() => _art = art);
+    }).catchError((Object _) {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final art = _art;
+    final showArt = art != null && !widget.playing;
+    return CircleAvatar(
+      backgroundColor: widget.color.withOpacity(0.12),
+      backgroundImage: showArt ? MemoryImage(art) : null,
+      child: showArt
+          ? null
+          : Icon(
+              widget.playing ? Icons.equalizer : Icons.music_note_outlined,
+              color: widget.color,
+            ),
+    );
+  }
+}
+
+/// 歌单里「本地和云端都没有」的那一行（2026-12-14 所有者口径）。
+///
+/// 刻意复用 [_TrackTile] 的行结构（同一 Material 圆角底、ListTile 带 title+subtitle，
+/// 行高/字体一致），只整体降透明度；不加新图标/角标/按钮。
+/// 点击只弹提示：不跳转、不发网络请求、不尝试播放。
+class _MissingTrackTile extends StatelessWidget {
+  const _MissingTrackTile({required this.title});
+
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final color = isDark ? const Color(0xFF7DD3FC) : const Color(0xFF0284C7);
+    return Opacity(
+      opacity: 0.45,
+      child: Material(
+        color: isDark ? const Color(0xFF1E293B) : Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        child: ListTile(
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          leading: CircleAvatar(
+            backgroundColor: color.withValues(alpha: 0.12),
+            child: Icon(Icons.music_note_outlined, color: color),
+          ),
+          title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+          subtitle: const Text('暂无可播放来源',
+              maxLines: 1, overflow: TextOverflow.ellipsis),
+          onTap: () {
+            ScaffoldMessenger.of(context)
+              ..clearSnackBars()
+              ..showSnackBar(SnackBar(
+                  content: Text('「$title」本机和云端都没有这首歌的文件，暂时无法播放')));
+          },
+        ),
+      ),
+    );
+  }
+}
+
 class _TrackTile extends StatelessWidget {
   const _TrackTile({
     required this.track,
@@ -1340,11 +1449,9 @@ class _TrackTile extends StatelessWidget {
       borderRadius: BorderRadius.circular(16),
       child: ListTile(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        leading: CircleAvatar(
-          backgroundColor: color.withOpacity(0.12),
-          child: Icon(playing ? Icons.equalizer : Icons.music_note_outlined,
-              color: color),
-        ),
+        // 2026-12-14：云端曲目在原有圆形位里显示封面（尺寸/形状不变）；
+        // 正在播放时仍显示均衡器图标，没封面时保持原占位。
+        leading: _TrackAvatar(track: track, playing: playing, color: color),
         title: Text(track.title, maxLines: 1, overflow: TextOverflow.ellipsis),
         subtitle: Row(
           children: [
@@ -2329,9 +2436,13 @@ class _PlaylistCard extends StatelessWidget {
     // 封面那首歌的本地路径（云端歌没有本地文件 → 给图标占位）。
     final coverId = playlist.effectiveCoverTrackId;
     String coverPath = '';
+    MusicTrack? coverServerTrack;
     for (final t in player.tracks) {
-      if (t.id == coverId) {
+      // 2026-12-14：歌单里存的是 stableKey（`s:`/`h:`/`l:`），原来拿它比 `t.id`
+      // 永远对不上 —— 这就是「歌单行连本地歌都没封面」的根因。两种都认，兼容未迁移的老数据。
+      if (t.stableKey == coverId || t.id == coverId) {
         coverPath = t.isServer ? '' : t.path;
+        if (t.isServer) coverServerTrack = t;
         break;
       }
     }
@@ -2346,6 +2457,7 @@ class _PlaylistCard extends StatelessWidget {
           children: [
             _PlaylistCover(
               path: coverPath,
+              serverTrack: coverServerTrack,
               accent: accent,
               size: 116,
             ),
@@ -2358,7 +2470,8 @@ class _PlaylistCard extends StatelessWidget {
                   fontSize: 13, fontWeight: FontWeight.w600),
             ),
             Text(
-              '${playlist.length} 首',
+              // 2026-12-14：数能播的条数，不数 trackIds（见 playableCount 注释）。
+              '${player.playableCount(playlist)} 首',
               style: TextStyle(
                 fontSize: 11,
                 color: isDark ? Colors.white60 : Colors.black54,
@@ -2378,11 +2491,15 @@ class _PlaylistCard extends StatelessWidget {
 class _PlaylistCover extends StatefulWidget {
   const _PlaylistCover({
     required this.path,
+    this.serverTrack,
     required this.accent,
     required this.size,
   });
 
   final String path;
+
+  /// 封面那首是云端曲目时传进来，走 [MusicCoverCache]（2026-12-14）。
+  final MusicTrack? serverTrack;
   final Color accent;
   final double size;
 
@@ -2402,13 +2519,26 @@ class _PlaylistCoverState extends State<_PlaylistCover> {
   @override
   void didUpdateWidget(covariant _PlaylistCover old) {
     super.didUpdateWidget(old);
-    if (old.path != widget.path) {
+    if (old.path != widget.path ||
+        old.serverTrack?.serverId != widget.serverTrack?.serverId) {
       _art = null;
       _load();
     }
   }
 
   void _load() {
+    final st = widget.serverTrack;
+    if (st != null) {
+      final want = st.serverId;
+      _art = MusicCoverCache.instance.peek(want);
+      MusicCoverCache.instance.get(st).then((art) {
+        // 取图期间换了歌单封面就丢弃，防串图。
+        if (!mounted || widget.serverTrack?.serverId != want) return;
+        if (art == null || art.isEmpty) return;
+        setState(() => _art = art);
+      }).catchError((Object _) {});
+      return;
+    }
     final p = widget.path;
     if (p.isEmpty) return;
     // 丢到事件循环里读，别阻塞首帧。
@@ -2615,6 +2745,9 @@ class _PlaylistDetailScreen extends StatelessWidget {
     }
 
     final items = player.playlistTracks(playlist);
+    // 2026-12-14：本地和云端都没有的条目 → 灰行（排在能播的后面）。
+    // 行数 = items + missing，与卡片上的 playableCount 口径一致。
+    final missing = player.missingPlaylistTracks(playlist);
     final current = player.currentTrack;
 
     return Scaffold(
@@ -2680,7 +2813,8 @@ class _PlaylistDetailScreen extends StatelessWidget {
           ),
         ],
       ),
-      body: items.isEmpty
+      // 2026-12-14：只有能播的和灰行都没有时才显示空态；有灰行就把灰行画出来。
+      body: items.isEmpty && missing.isEmpty
           ? Center(
               child: Padding(
                 padding: const EdgeInsets.all(32),
@@ -2697,8 +2831,16 @@ class _PlaylistDetailScreen extends StatelessWidget {
             )
           : ListView.builder(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-              itemCount: items.length,
+              itemCount: items.length + missing.length,
               itemBuilder: (_, i) {
+                // 2026-12-14：能播的排前面，灰行排在后面。
+                if (i >= items.length) {
+                  final m = missing[i - items.length];
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: _MissingTrackTile(title: m.title),
+                  );
+                }
                 final item = items[i];
                 return Padding(
                   padding: const EdgeInsets.only(bottom: 8),
@@ -2847,9 +2989,9 @@ class _PlaylistDetailScreen extends StatelessWidget {
       builder: (ctx) => AlertDialog(
         title: const Text('删除歌单'),
         content: Text(
-          p.trackIds.isEmpty
+          player.playableCount(p) == 0
               ? '删除「${p.name}」？'
-              : '删除「${p.name}」？\n\n歌单里有 ${p.trackIds.length} 首歌，'
+              : '删除「${p.name}」？\n\n歌单里有 ${player.playableCount(p)} 首歌，'
                   '删除歌单不会删掉歌曲本身。',
         ),
         actions: [
@@ -3194,6 +3336,7 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                                 // 每页自己读自己的封面（读不到就退回
                                 // 当前播放的封面）—— 见 [_CoverArt] 的注释。
                                 path: t.isServer ? '' : t.path,
+                                serverTrack: t.isServer ? t : null,
                                 // ⚠️ **只有当前页**才拿保守底图。
                                 // 原来所有页都传 `player.artwork`，结果每页读不到
                                 // 封面时都退回"当前歌的封面" —— 用户看到的就是
@@ -3600,10 +3743,14 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
 class _CoverArt extends StatefulWidget {
   const _CoverArt({
     required this.path,
+    this.serverTrack,
     required this.fallback,
     required this.accent,
     this.coverKey,
   });
+
+  /// 云端曲目（没有本地文件）时传进来，从 [MusicCoverCache] 取（2026-12-14）。
+  final MusicTrack? serverTrack;
 
   /// 挂在方形封面（`AspectRatio`）上，给音乐页实测飞行终点。
   final GlobalKey? coverKey;
@@ -3632,13 +3779,26 @@ class _CoverArtState extends State<_CoverArt> {
   @override
   void didUpdateWidget(covariant _CoverArt old) {
     super.didUpdateWidget(old);
-    if (old.path != widget.path) {
+    if (old.path != widget.path ||
+        old.serverTrack?.serverId != widget.serverTrack?.serverId) {
       _art = null;
       _load();
     }
   }
 
   void _load() {
+    final st = widget.serverTrack;
+    if (st != null) {
+      final want = st.serverId;
+      _art = MusicCoverCache.instance.peek(want);
+      MusicCoverCache.instance.get(st).then((art) {
+        // 翻页/切歌后这页已换成别的歌：丢弃，防「封面和歌不是同一首」。
+        if (!mounted || widget.serverTrack?.serverId != want) return;
+        if (art == null || art.isEmpty) return;
+        setState(() => _art = art);
+      }).catchError((Object _) {});
+      return;
+    }
     final p = widget.path;
     if (p.isEmpty) return;
     // 丢到事件循环里读：`read()` 是同步的，首次要解析几百 KB 文件头。

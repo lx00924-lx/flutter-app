@@ -544,6 +544,13 @@ const getDb = (): DatabaseSync => {
     db.exec("ALTER TABLE music_tracks ADD COLUMN lyrics TEXT");
     console.log("[Music] music_tracks 已补 lyrics 列");
   }
+  // 老库补 cover_state 列（2026-12-14）。守卫理由同上。
+  // NULL = 还没尝试抠封面（历史曲目都是这个状态，首次请求封面时按需补）；
+  // 'ok' = 已抠出并落成 <id>.cover；'none' = 音频里确实没有内嵌图。
+  if (!musicCols.some((c) => c.name === "cover_state")) {
+    db.exec("ALTER TABLE music_tracks ADD COLUMN cover_state TEXT");
+    console.log("[Music] music_tracks 已补 cover_state 列");
+  }
   settingsDb = db;
   return db;
 };
@@ -5973,6 +5980,12 @@ async function startServer() {
       ).run(id, claimed, title, artist, album, durationMs, buf.length, mime, ext.slice(1), sha256, createdAt);
 
       console.log(`[Music] ${claimed} 上传《${title}》 ${(buf.length / 1048576).toFixed(2)} MB (${ext})`);
+      // 上传完顺手抠封面（异步，不拖慢上传响应；失败只影响封面，不影响上传结果）。
+      setImmediate(() => {
+        ensureMusicCover(claimed, id, ext.slice(1)).catch((e: any) =>
+          console.warn("[Music] 上传后抠封面失败:", e?.message ?? e),
+        );
+      });
       return res.json({
         ok: true,
         track: publicTrack(claimed, {
@@ -5983,6 +5996,217 @@ async function startServer() {
       cleanupTmp();
       console.error("[Music] 上传失败:", err?.message ?? err);
       res.status(500).json({ error: "上传失败" });
+    }
+  });
+
+  // ---------------------------------------------------------------- 封面（2026-12-14）
+  //
+  // 为什么在服务端抠而不是让客户端上传：已有 110 首历史曲目上传时没带封面，
+  // 而原文件不一定还在任何一台设备上 —— 只有服务器手里一定有音频本体。
+  // 新旧曲目走同一个提取器，一份逻辑。
+  //
+  // 只扫文件头 16 MB：内嵌图都在 ID3v2 / FLAC 元数据块里，在音频帧之前，
+  // 不需要把 100 MB 的 FLAC 整份读进内存。
+  const MUSIC_COVER_SCAN_BYTES = 16 * 1024 * 1024;
+
+  /** 按魔数认图片格式。不信 APIC/PICTURE 里自报的 mime（常见写成 "image/jpg" 或干脆是空）。 */
+  function sniffImageMime(b: Buffer): string | null {
+    if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+    if (b.length >= 8 && b.readUInt32BE(0) === 0x89504e47) return "image/png";
+    if (b.length >= 12 && b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP") return "image/webp";
+    if (b.length >= 6 && b.toString("latin1", 0, 3) === "GIF") return "image/gif";
+    return null;
+  }
+
+  function syncsafe32(b: Buffer, at: number): number {
+    return ((b[at] & 0x7f) << 21) | ((b[at + 1] & 0x7f) << 14) | ((b[at + 2] & 0x7f) << 7) | (b[at + 3] & 0x7f);
+  }
+
+  /**
+   * 从音频文件头里抠内嵌封面。支持 ID3v2.3/2.4 的 APIC 与 FLAC 的 PICTURE 块
+   * （云端曲库事实上只有 mp3 / flac）。抠不到返回 null，**不抛**。
+   * 所有偏移都做越界检查：坏文件宁可当「没封面」，也不能让中继崩。
+   */
+  function extractEmbeddedCover(buf: Buffer): Buffer | null {
+    try {
+      let flacStart = 0;
+      if (buf.length > 10 && buf.toString("latin1", 0, 3) === "ID3") {
+        const ver = buf[3];
+        const flags = buf[5];
+        const tagSize = syncsafe32(buf, 6);
+        const end = Math.min(buf.length, 10 + tagSize);
+        flacStart = 10 + tagSize + (flags & 0x10 ? 10 : 0);
+        let pos = 10;
+        if (flags & 0x40 && pos + 4 <= end) {
+          // 扩展头：v2.4 的 size 含自身（syncsafe），v2.3 不含自身（普通 32 位）
+          pos += ver >= 4 ? syncsafe32(buf, pos) : buf.readUInt32BE(pos) + 4;
+        }
+        while (ver >= 3 && pos + 10 <= end) {
+          const id = buf.toString("latin1", pos, pos + 4);
+          if (!/^[A-Z0-9]{4}$/.test(id)) break; // 进入 padding
+          const fsize = ver >= 4 ? syncsafe32(buf, pos + 4) : buf.readUInt32BE(pos + 4);
+          const body = pos + 10;
+          const bend = body + fsize;
+          if (fsize <= 0 || bend > end) break;
+          if (id === "APIC") {
+            const enc = buf[body];
+            let p = body + 1;
+            const mimeEnd = buf.indexOf(0, p);
+            if (mimeEnd < 0 || mimeEnd >= bend) break;
+            p = mimeEnd + 1 + 1; // 跳过 mime 结尾的 0 和 picture type
+            if (enc === 1 || enc === 2) {
+              while (p + 1 < bend && !(buf[p] === 0 && buf[p + 1] === 0)) p += 2;
+              p += 2;
+            } else {
+              while (p < bend && buf[p] !== 0) p++;
+              p += 1;
+            }
+            if (p < bend) {
+              const img = buf.subarray(p, bend);
+              if (sniffImageMime(img)) return Buffer.from(img);
+            }
+          }
+          pos = bend;
+        }
+      }
+      // FLAC（含「前面套了 ID3」的少数文件）
+      if (flacStart + 4 <= buf.length && buf.toString("latin1", flacStart, flacStart + 4) === "fLaC") {
+        let pos = flacStart + 4;
+        while (pos + 4 <= buf.length) {
+          const hdr = buf[pos];
+          const type = hdr & 0x7f;
+          const len = buf.readUIntBE(pos + 1, 3);
+          const body = pos + 4;
+          if (body + len > buf.length) break;
+          if (type === 6 && len >= 32) {
+            let p = body + 4; // picture type
+            const mimeLen = buf.readUInt32BE(p); p += 4 + mimeLen;
+            if (p + 4 > body + len) break;
+            const descLen = buf.readUInt32BE(p); p += 4 + descLen;
+            p += 16; // width/height/depth/colors
+            if (p + 4 > body + len) break;
+            const dataLen = buf.readUInt32BE(p); p += 4;
+            if (p + dataLen <= body + len && dataLen > 0) {
+              const img = buf.subarray(p, p + dataLen);
+              if (sniffImageMime(img)) return Buffer.from(img);
+            }
+          }
+          if (hdr & 0x80) break; // 最后一个元数据块
+          pos = body + len;
+        }
+      }
+    } catch {
+      // 坏文件：当没封面
+    }
+    return null;
+  }
+
+  /**
+   * 确保这首歌的封面已经抠出来落盘，返回 `<id>.cover` 的路径；没有封面返回 null。
+   *
+   * 历史曲目（cover_state 为 NULL）就靠这里**按需补**：客户端第一次请求封面时抠一次、
+   * 记下结果，之后直接读文件。所以 110 首老歌不需要单独跑迁移，
+   * 想一次补齐也可以调 `POST /api/music/covers/backfill`。
+   * ⚠️ 音频文件读不到时**不改状态**：文件补回来后还能再试，别把它永久判成「没封面」。
+   */
+  async function ensureMusicCover(userId: string, trackId: string, ext: string): Promise<string | null> {
+    const db = getDb();
+    const row = db
+      .prepare("SELECT cover_state FROM music_tracks WHERE id = ? AND user_id = ?")
+      .get(trackId, userId) as any;
+    if (!row) return null;
+    const coverPath = path.join(musicUserDir(userId), `${trackId}.cover`);
+    if (row.cover_state === "ok" && fsSync.existsSync(coverPath)) return coverPath;
+    if (row.cover_state === "none") return null;
+    if (!/^[a-z0-9]+$/i.test(ext)) return null;
+    const audioPath = path.join(musicUserDir(userId), `${trackId}.${ext}`);
+    let head: Buffer;
+    try {
+      const fh = await fs.open(audioPath, "r");
+      try {
+        const st = await fh.stat();
+        const n = Math.min(st.size, MUSIC_COVER_SCAN_BYTES);
+        head = Buffer.alloc(n);
+        await fh.read(head, 0, n, 0);
+      } finally {
+        await fh.close();
+      }
+    } catch {
+      return null;
+    }
+    const cover = extractEmbeddedCover(head);
+    if (!cover) {
+      db.prepare("UPDATE music_tracks SET cover_state = 'none' WHERE id = ? AND user_id = ?").run(trackId, userId);
+      return null;
+    }
+    // 先写临时名再改名：并发的两次请求不会让对方读到半截图片。
+    const tmp = `${coverPath}.${randomUUID()}.tmp`;
+    await fs.writeFile(tmp, cover);
+    await fs.rename(tmp, coverPath);
+    db.prepare("UPDATE music_tracks SET cover_state = 'ok' WHERE id = ? AND user_id = ?").run(trackId, userId);
+    return coverPath;
+  }
+
+  /**
+   * 取封面。鉴权与歌词接口一致（x-user-id + x-client-session-id），
+   * 不走播放票据：封面由 App 自己的 Dio 拉，能带头。
+   * 404 + `{error:"这首歌没有封面"}` 是「确实没有」，客户端据此记负缓存；
+   * 其它 404（路由不存在等）客户端不当成「没封面」。
+   */
+  app.get("/api/music/:id/cover", async (req: any, res: any) => {
+    const userId = String(req.query?.userId ?? req.headers["x-user-id"] ?? "").trim();
+    if (!userId) return res.status(401).json({ error: "缺少 userId" });
+    if (!(await verifyUserIdentity(req, res, userId, "读取封面"))) return;
+    const trackId = String(req.params.id || "").trim();
+    try {
+      const row = getDb()
+        .prepare("SELECT id, ext FROM music_tracks WHERE id = ? AND user_id = ?")
+        .get(trackId, userId) as any;
+      if (!row) return res.status(404).json({ error: "曲目不存在" });
+      const p = await ensureMusicCover(userId, row.id, String(row.ext || ""));
+      if (!p) return res.status(404).json({ error: "这首歌没有封面" });
+      const data = await fs.readFile(p);
+      const etag = `"cover-${row.id}-${data.length}"`;
+      res.setHeader("ETag", etag);
+      res.setHeader("Cache-Control", "private, max-age=86400");
+      if (String(req.headers["if-none-match"] || "") === etag) return res.status(304).end();
+      res.setHeader("Content-Type", sniffImageMime(data) || "application/octet-stream");
+      return res.send(data);
+    } catch (err: any) {
+      console.error("[Music] 读取封面失败:", err?.message ?? err);
+      return res.status(500).json({ error: "读取封面失败" });
+    }
+  });
+
+  /**
+   * 一次性把本账号所有「还没尝试过」的曲目封面补齐（cover_state 为 NULL 的）。
+   * 不调也行 —— GET 封面时会按需补；这个接口给想立刻全量补完的人用。
+   * 顺序执行、不并发：110 首 × 16 MB 头部读取，并发只会把中继的磁盘打满。
+   */
+  app.post("/api/music/covers/backfill", async (req: any, res: any) => {
+    const userId = String(req.body?.userId ?? req.headers["x-user-id"] ?? "").trim();
+    if (!userId) return res.status(401).json({ error: "缺少 userId" });
+    if (!(await verifyUserIdentity(req, res, userId, "补齐封面"))) return;
+    try {
+      const rows = getDb()
+        .prepare("SELECT id, ext FROM music_tracks WHERE user_id = ? AND cover_state IS NULL")
+        .all(userId) as any[];
+      let ok = 0;
+      let none = 0;
+      let failed = 0;
+      for (const r of rows) {
+        try {
+          const p = await ensureMusicCover(userId, r.id, String(r.ext || ""));
+          if (p) ok++; else none++;
+        } catch {
+          failed++;
+        }
+      }
+      console.log(`[Music] ${userId} 补封面：${rows.length} 首，有图 ${ok}、无图 ${none}、失败 ${failed}`);
+      return res.json({ ok: true, scanned: rows.length, withCover: ok, withoutCover: none, failed });
+    } catch (err: any) {
+      console.error("[Music] 补封面失败:", err?.message ?? err);
+      return res.status(500).json({ error: "补封面失败" });
     }
   });
 
@@ -6006,6 +6230,9 @@ async function startServer() {
       // 只回布尔、不回正文：列表每次刷新都拉，几百首带正文会变几 MB。
       // 客户端靠它决定要不要去 GET 歌词（false 就不发请求）。
       hasLyrics: !!(row.lyrics && row.lyrics.length > 0),
+      // 2026-12-14 新增：只有明确判过「没封面」才是 false；NULL（历史曲目还没抠）
+      // 也给 true，让客户端去请求一次 —— 历史曲目正是靠这一下按需补上封面。
+      hasCover: row.cover_state !== "none",
     };
   }
 
@@ -6016,7 +6243,7 @@ async function startServer() {
     try {
       const rows = getDb()
         .prepare(
-          `SELECT id, title, artist, album, duration_ms, size, mime, ext, sha256, created_at, lyrics
+          `SELECT id, title, artist, album, duration_ms, size, mime, ext, sha256, created_at, lyrics, cover_state
            FROM music_tracks WHERE user_id = ? ORDER BY created_at DESC`,
         )
         .all(userId) as any[];
@@ -6064,12 +6291,27 @@ async function startServer() {
     }
     try {
       const now = Date.now();
-      getDb()
-        .prepare(
+      // 2026-12-14 收紧：落库前去掉指向「本账号已不存在的云端曲目」的 `s:` 引用。
+      // 防的是：某台设备带着旧的本地副本（dirty）把已被删掉的歌的死链原样推回来。
+      // 只认 `s:`（服务端能判死活的那种）；`h:` / `l:` 是设备侧身份，服务端判不了，原样保留。
+      // 读「活曲目」与写歌单在同一事务里，和 DELETE /api/music/:id 的事务互斥。
+      // 返回形状不变（老客户端不感知）。
+      const db = getDb();
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const alive = new Set(
+          (db.prepare("SELECT id FROM music_tracks WHERE user_id = ?").all(userId) as any[]).map((r) => `s:${r.id}`),
+        );
+        const stored = prunePlaylistData(data, (k) => k.startsWith("s:") && !alive.has(k)) ?? data;
+        db.prepare(
           `INSERT INTO music_playlists (user_id, data, updated_at) VALUES (?, ?, ?)
            ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
-        )
-        .run(userId, data, now);
+        ).run(userId, stored, now);
+        db.exec("COMMIT");
+      } catch (txErr) {
+        try { db.exec("ROLLBACK"); } catch { /* 事务已结束 */ }
+        throw txErr;
+      }
       // 通知同账号的其它设备重新拉歌单（红心跨设备同步）；from 让发起端忽略自己。
       try {
         pushToUser(userId, "music_playlists_changed", {
@@ -6251,6 +6493,45 @@ async function startServer() {
     }
   });
 
+  /**
+   * 从一份歌单 JSON 里去掉满足 drop 的 key 的所有痕迹：trackIds / trackTitles / coverTrackId（2026-12-14）。
+   * 返回新串；没有任何改动、或数据不是预期形状时返回 null（调用方原样保留，不冒险重写）。
+   * 只动这三个字段，其它字段（name / createdAt / 未来新增的）原样保留。
+   */
+  function prunePlaylistData(raw: string, drop: (key: string) => boolean): string | null {
+    let list: any;
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(list)) return null;
+    let changed = false;
+    for (const p of list) {
+      if (!p || typeof p !== "object") continue;
+      if (Array.isArray(p.trackIds)) {
+        const kept = p.trackIds.filter((k: any) => !(typeof k === "string" && drop(k)));
+        if (kept.length !== p.trackIds.length) {
+          p.trackIds = kept;
+          changed = true;
+        }
+      }
+      if (p.trackTitles && typeof p.trackTitles === "object" && !Array.isArray(p.trackTitles)) {
+        for (const k of Object.keys(p.trackTitles)) {
+          if (drop(k)) {
+            delete p.trackTitles[k];
+            changed = true;
+          }
+        }
+      }
+      if (typeof p.coverTrackId === "string" && p.coverTrackId && drop(p.coverTrackId)) {
+        p.coverTrackId = "";
+        changed = true;
+      }
+    }
+    return changed ? JSON.stringify(list) : null;
+  }
+
   app.delete("/api/music/:id", async (req: any, res: any) => {
     const trackId = String(req.params.id || "").trim();
     const userId = String(req.query?.userId ?? req.headers["x-user-id"] ?? "").trim();
@@ -6263,13 +6544,49 @@ async function startServer() {
         .prepare("SELECT id, user_id, ext, title FROM music_tracks WHERE id = ? AND user_id = ?")
         .get(trackId, userId) as any;
       if (!row) return res.status(404).json({ error: "曲目不存在" });
-      db.prepare("DELETE FROM music_tracks WHERE id = ? AND user_id = ?").run(trackId, userId);
+      // 2026-12-14：删行与「清歌单里指向它的 s:<id>」放进同一个事务。
+      // node:sqlite 是同步 API，BEGIN IMMEDIATE…COMMIT 之间没有 await，
+      // 不会和同账号并发的 PUT /api/music/playlists 交错（PUT 也在事务里读写）。
+      // ⚠️ 只清 `s:<id>`、不清 `h:<sha256>`：h: 是内容身份，别的设备可能还有那份本地文件。
+      let playlistsPruned = false;
+      const prunedAt = Date.now();
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        db.prepare("DELETE FROM music_tracks WHERE id = ? AND user_id = ?").run(trackId, userId);
+        const pl = db.prepare("SELECT data FROM music_playlists WHERE user_id = ?").get(userId) as any;
+        if (pl && typeof pl.data === "string") {
+          const deadKey = `s:${row.id}`;
+          const next = prunePlaylistData(pl.data, (k) => k === deadKey);
+          if (next !== null) {
+            db.prepare("UPDATE music_playlists SET data = ?, updated_at = ? WHERE user_id = ?").run(next, prunedAt, userId);
+            playlistsPruned = true;
+          }
+        }
+        db.exec("COMMIT");
+      } catch (txErr) {
+        try { db.exec("ROLLBACK"); } catch { /* 事务已结束 */ }
+        throw txErr;
+      }
+      if (playlistsPruned) {
+        // 让同账号其它设备重新拉歌单；from 为空 = 所有设备都拉（发起删除的那台也要对齐）。
+        try {
+          pushToUser(userId, "music_playlists_changed", { updatedAt: prunedAt, from: "" });
+        } catch (pushErr: any) {
+          console.warn("[Music] 歌单变更推送失败:", pushErr?.message ?? pushErr);
+        }
+      }
       try {
         const ext = String(row.ext || "");
         if (/^[a-z0-9]+$/i.test(ext)) {
           fsSync.unlinkSync(path.join(musicUserDir(userId), `${row.id}.${ext}`));
         }
       } catch { /* 文件本来就不在 */ }
+      // 封面是**独立文件**（`<id>.cover`，见 ensureMusicCover），不是音频的一部分。
+      // 删歌不删它就会永久留成孤儿图（库里已无对应行，也没有任何清理入口）。
+      // ⚠️ 单独一层 try：封面本来就没抠出来时，不能因此让删除看起来失败。
+      try {
+        fsSync.unlinkSync(path.join(musicUserDir(userId), `${row.id}.cover`));
+      } catch { /* 没有封面文件 */ }
       console.log(`[Music] ${userId} 删除《${row.title ?? row.id}》`);
       res.json({ ok: true });
     } catch (err: any) {

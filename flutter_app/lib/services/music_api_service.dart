@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -165,6 +166,52 @@ class MusicApiService {
       }
       rethrow;
     }
+  }
+
+  /// 拉一首云端曲目的封面原图字节（2026-12-14）。
+  ///
+  /// 返回 null 只代表**服务器明确说没封面**（404 + `这首歌没有封面`）；
+  /// 网络错误、路由不存在等一律抛出 —— 调用方据此决定「记负缓存」还是「下次再试」，
+  /// 不能把断网伪装成「这首歌没封面」，否则恢复网络后也永远不会再去取。
+  Future<Uint8List?> fetchCover({
+    required String userId,
+    required String clientSessionId,
+    required String serverId,
+  }) async {
+    _ensureConfigured();
+    try {
+      final resp = await _dio.get<List<int>>(
+        '$_base/api/music/$serverId/cover',
+        queryParameters: {'userId': userId},
+        options: _opts(userId: userId, clientSessionId: clientSessionId)
+            .copyWith(responseType: ResponseType.bytes),
+      );
+      final data = resp.data;
+      if (data == null || data.isEmpty) return null;
+      return Uint8List.fromList(data);
+    } on DioException catch (e) {
+      // bytes 模式下错误正文也是字节，要自己解一次才能认出 error 标记。
+      final raw = e.response?.data;
+      var body = '';
+      if (raw is List<int>) body = String.fromCharCodes(raw);
+      if (raw is String) body = raw;
+      if (e.response?.statusCode == 404 &&
+          (body.contains('这首歌没有封面') || _utf8Contains(raw, '这首歌没有封面'))) {
+        return null;
+      }
+      rethrow;
+    }
+  }
+
+  static bool _utf8Contains(Object? raw, String needle) {
+    if (raw is List<int>) {
+      try {
+        return utf8.decode(raw, allowMalformed: true).contains(needle);
+      } catch (_) {
+        return false;
+      }
+    }
+    return raw is String && raw.contains(needle);
   }
 
   /// 把歌词存到服务器（跟曲目同一行，换设备还在）。

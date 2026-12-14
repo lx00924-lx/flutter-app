@@ -107,6 +107,27 @@ class MusicPlaylist {
     );
   }
 
+  /// 一次性去掉一组 key 的**所有痕迹**：条目、标题快照、封面指向（2026-12-14）。
+  ///
+  /// 为什么不复用 [withoutTrack]：它在 key 不在 [trackIds] 里时原样返回，
+  /// 于是「条目早没了、但 trackTitles / coverTrackId 还留着」的残渣永远清不掉。
+  /// 删歌要的是「不留残渣」，所以三处都查。什么都没命中时原样返回（不改 updatedAt，
+  /// 免得白白触发一次推送）。
+  MusicPlaylist withoutKeys(Set<String> keys) {
+    if (keys.isEmpty) return this;
+    final hitIds = trackIds.any(keys.contains);
+    final hitTitles = trackTitles.keys.any(keys.contains);
+    final hitCover = coverTrackId.isNotEmpty && keys.contains(coverTrackId);
+    if (!hitIds && !hitTitles && !hitCover) return this;
+    return copyWith(
+      trackIds: trackIds.where((k) => !keys.contains(k)).toList(),
+      trackTitles: Map<String, String>.fromEntries(
+          trackTitles.entries.where((e) => !keys.contains(e.key))),
+      coverTrackId: hitCover ? '' : coverTrackId,
+      updatedAt: DateTime.now(),
+    );
+  }
+
   Map<String, dynamic> toMap() => {
         'id': id,
         'name': name,

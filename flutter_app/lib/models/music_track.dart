@@ -47,6 +47,11 @@ class MusicTrack {
   final int sizeBytes;
   final Duration? duration;
 
+  /// 服务器曲目：服务端是否可能有封面（2026-12-14）。
+  /// 只有服务端明确判过「没有内嵌图」才是 false；本地曲目恒为 true（本地走读文件）。
+  /// 默认 true：老缓存里没有这个字段，宁可多请求一次，也不能把有图的歌当成没图。
+  final bool hasCover;
+
   const MusicTrack({
     required this.id,
     this.source = MusicSource.local,
@@ -62,6 +67,7 @@ class MusicTrack {
     this.mime = '',
     this.sizeBytes = 0,
     this.duration,
+    this.hasCover = true,
   });
 
   bool get isServer => source == MusicSource.server;
@@ -151,6 +157,7 @@ class MusicTrack {
       mime: mime,
       sizeBytes: sizeBytes,
       duration: duration ?? this.duration,
+      hasCover: hasCover,
     );
   }
 
@@ -169,6 +176,7 @@ class MusicTrack {
         'mime': mime,
         'sizeBytes': sizeBytes,
         'durationMs': duration?.inMilliseconds ?? 0,
+        'hasCover': hasCover,
       };
 
   factory MusicTrack.fromMap(Map<dynamic, dynamic> map) {
@@ -199,6 +207,7 @@ class MusicTrack {
       mime: map['mime']?.toString() ?? '',
       sizeBytes: size,
       duration: durationMs > 0 ? Duration(milliseconds: durationMs) : null,
+      hasCover: map['hasCover'] != false,
     );
   }
 
@@ -228,6 +237,8 @@ class MusicTrack {
       mime: json['mime']?.toString() ?? '',
       sizeBytes: (json['size'] as num?)?.toInt() ?? 0,
       duration: durationMs > 0 ? Duration(milliseconds: durationMs) : null,
+      // 老中继不回这个字段 → 按 true 处理（会去请求一次，拿到 404 再记负缓存）。
+      hasCover: json['hasCover'] != false,
     );
   }
 }

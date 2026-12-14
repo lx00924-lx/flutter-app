@@ -13,6 +13,7 @@ import 'package:uuid/uuid.dart';
 import '../models/music_playlist.dart';
 import '../models/music_track.dart';
 import '../services/artwork_reader.dart';
+import '../services/music_cover_cache.dart';
 import '../services/desktop_lyrics_service.dart';
 import '../services/local_audio_server.dart';
 import '../services/local_track_index_service.dart';
@@ -566,6 +567,14 @@ class MusicPlayerProvider extends ChangeNotifier {
     await DesktopLyricsService.instance.init();
     // 下载票据过期（TTL 6 小时）时的刷票回调：只在这里设一次，不在每次下载时重设。
     MusicDownloadService.instance.onRefreshTicket = _refreshDownloadTicket;
+    // 云端封面缓存要带身份头取图（2026-12-14）。用闭包每次现读：切账号后自动换身份，
+    // 不在这里抄一份快照（抄了就会拿旧账号去请求，404/403 还会被误当成「没封面」）。
+    MusicCoverCache.instance.credentials = () {
+      final u = _settings.settings.loginAccount.trim();
+      final s = _settings.settings.clientSessionId.trim();
+      if (u.isEmpty || s.isEmpty) return null;
+      return (userId: u, clientSessionId: s);
+    };
     // 把上次没下完的（.part.json）以「已暂停」列出来，不自动续下（所有者定的）。
     // 不阻塞启动：扫目录在慢盘上可能要一会儿。
     unawaited(() async {
@@ -1069,6 +1078,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     }
     await _library.removeTrack(track);
     _tracks = _library.loadTracks();
+    // 2026-12-14：删歌不清歌单引用 = 死链（现象 C / A 的来源）。服务端 DELETE 也会清一遍，
+    // 这里本机也清：否则本机带 dirty 标记时会把死链原样推回去。
+    await _purgeTrackFromPlaylists(track);
     notifyListeners();
     _syncNotification();
   }
@@ -2829,8 +2841,20 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// ⚠️ 会判「抠完时还是不是这首歌」—— 抠图期间用户可能已经切歌了，
   /// 那时把旧封面推到通知栏就是错的（通知显示 A 的封面、实际在放 B）。
   Future<void> _loadArtwork(MusicTrack track) async {
-    if (track.isServer || track.path.trim().isEmpty) {
-      // 服务器曲目没有本地文件可读内嵌图，直接清掉旧封面。
+    if (track.isServer) {
+      // 2026-12-14：云端曲目的封面改从 MusicCoverCache 取（中继抠图 + 本机落盘）。
+      // 切歌判断与本地分支一致：取图期间切走了就丢弃，否则会出现「封面是 A、在放 B」。
+      final bytes = await MusicCoverCache.instance.get(track);
+      if (currentTrack?.id != track.id) return;
+      _artworkCache = bytes;
+      _artworkFor = track.id;
+      notifyListeners();
+      _syncNotification(force: true);
+      return;
+    }
+    if (track.path.trim().isEmpty) {
+      // 本地曲目路径为空（异常数据）没有文件可读内嵌图，直接清掉旧封面。
+      // （原注释写的是「服务器曲目没有本地文件…」—— 服务器曲目已改走上面的分支，就地修正。）
       _artworkCache = null;
       _artworkFor = track.id;
       notifyListeners();
@@ -3260,16 +3284,81 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 不过滤的话「点歌单播放」会拿到死链，第一条就播不出来。
   ///
   /// 同时索引 `id`：2026-12-06 之前的旧歌单存的是本地 uuid，读的时候要能对上。
+  ///
+  /// 2026-12-14：同一首歌在一个歌单里可能同时以 `h:` 和 `s:` 两种 key 出现
+  /// （A 本地红心一次、B 云端红心一次），这里按曲目去重 —— 否则一首歌显示两行、计数也多算。
   List<MusicTrack> playlistTracks(MusicPlaylist playlist) {
+    final byKey = _playlistKeyIndex();
+    final seen = <String>{};
+    final out = <MusicTrack>[];
+    for (final k in playlist.trackIds) {
+      final t = byKey[k];
+      if (t == null || !seen.add(t.id)) continue;
+      out.add(t);
+    }
+    return out;
+  }
+
+  /// 歌单卡片 / 删除确认里显示的「N 首」（2026-12-14）。
+  ///
+  /// ⚠️ 必须等于详情页**实际渲染的行数** = 能播的 [playlistTracks] + 灰行 [missingPlaylistTracks]。
+  /// （此前口径是「只数能播的」，2026-12-14 补充说明改为「数字 = 眼睛看到的行数」，就地修正。）
+  /// 别改回 `playlist.length`（= `trackIds.length`）：重复 key（同一首以 h:/s: 各记一次）
+  /// 会让卡片数字比行数多 —— 这正是 2026-12-14 真机现象 A 的那类口径打架。
+  int playableCount(MusicPlaylist playlist) =>
+      playlistTracks(playlist).length + missingPlaylistTracks(playlist).length;
+
+  /// 歌单 key → 本机能播的曲目（2026-12-14）。
+  ///
+  /// 除了 stableKey / id，还把**带 sha256 的曲目**（含云端曲目）挂到 `h:<sha256>` 上：
+  /// A 本地导入的歌在歌单里存的是 `h:`，B 上只有它的云端副本（stableKey 是 `s:`），
+  /// 不这样映射就会显示成灰条 —— 这是现象 B 的根因。所有者口径：云端有就直接放云端。
+  ///
+  /// 先填 stableKey 再 `putIfAbsent` 填 `h:`：本机有同一份本地文件时，`h:` 归本地那首
+  /// （本地曲目的 stableKey 本来就是 `h:`），云端副本只在本机没有时兜底。
+  Map<String, MusicTrack> _playlistKeyIndex() {
     final byKey = <String, MusicTrack>{};
     for (final t in _tracks) {
       byKey[t.stableKey] = t;
       byKey[t.id] = t;
     }
-    return playlist.trackIds
-        .map((k) => byKey[k])
-        .whereType<MusicTrack>()
-        .toList();
+    for (final t in _tracks) {
+      if (t.sha256.isNotEmpty) byKey.putIfAbsent('h:${t.sha256}', () => t);
+    }
+    return byKey;
+  }
+
+  /// 一首歌在歌单里可能被记成的所有 key（2026-12-14）。
+  /// 判红心、移出歌单都要看全，否则「通过 h: 匹配上的云端曲目」点红心取消会静默无效。
+  Set<String> _keysOf(MusicTrack t) => {
+        t.stableKey,
+        t.id,
+        if (t.sha256.isNotEmpty) 'h:${t.sha256}',
+        if (t.serverId.isNotEmpty) 's:${t.serverId}',
+      };
+
+  /// 删歌后把指向它的引用从所有歌单里清掉（条目 + 标题快照 + 封面指向）。
+  ///
+  /// 只清「指向这一份」的 key：云端曲目清 `s:<serverId>`，本地曲目清 `l:<id>`，
+  /// 以及本机 id。**刻意不清 `h:<sha256>`**：那是「内容」的身份，别的设备上可能还有
+  /// 这份本地文件，清了会把另一台设备的红心一起抹掉。本机若因此没有任何来源，
+  /// 它就是真灰条（符合「灰 = 真的没有来源」口径）。
+  Future<void> _purgeTrackFromPlaylists(MusicTrack track) async {
+    final dead = <String>{
+      track.id,
+      if (track.isServer && track.serverId.isNotEmpty) 's:${track.serverId}',
+      if (!track.isServer) 'l:${track.id}',
+    };
+    var changed = false;
+    final next = <MusicPlaylist>[];
+    for (final p in _playlists) {
+      final q = p.withoutKeys(dead);
+      if (!identical(q, p)) changed = true;
+      next.add(q);
+    }
+    if (!changed) return;
+    _playlists = next;
+    await _persistPlaylists();
   }
 
   /// 歌单里**本机没有**的条目（另一台设备上的本地文件）。
@@ -3283,11 +3372,15 @@ class MusicPlayerProvider extends ChangeNotifier {
       byKey[t.stableKey] = t;
       byKey[t.id] = t;
     }
+    // 2026-12-14：与 playlistTracks 共用同一张索引（含 h: → 云端副本），
+    // 两边口径不一致就会出现「既显示灰条、又能在列表里播」的情况。
+    byKey.addAll(_playlistKeyIndex());
     final out = <({String key, String title})>[];
     for (final k in playlist.trackIds) {
       if (byKey.containsKey(k)) continue;
       final title = playlist.trackTitles[k] ?? '';
-      out.add((key: k, title: title.isEmpty ? '另一台设备上的文件' : title));
+      // 2026-12-14：没有快照时用中性文案 —— 「本地和云端都没有」不一定是在另一台设备上。
+      out.add((key: k, title: title.isEmpty ? '未知歌曲' : title));
     }
     return out;
   }
@@ -3407,6 +3500,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     // 否则「移除」在旧歌单上会静默无效（点了没反应）。
     if (t != null) p = p.withoutTrack(t.stableKey);
     p = p.withoutTrack(trackId);
+    // 2026-12-14：条目可能是以 `h:<sha256>` 匹配上的云端副本（stableKey 是 `s:`），
+    // 上面两次都删不掉它 —— 把这首歌所有可能的 key 一起清。
+    if (t != null) p = p.withoutKeys(_keysOf(t));
     final list = [..._playlists];
     list[idx] = p;
     _playlists = list;
@@ -3451,8 +3547,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     final fav = favoritesPlaylist;
     if (fav == null) return false;
     // 旧歌单存的是 uuid，新歌单存的是 stableKey —— 两个都认。
-    return fav.trackIds.contains(track.stableKey) ||
-        fav.trackIds.contains(track.id);
+    // 2026-12-14：再加上 h:/s: 两种跨端 key（见 [_keysOf]），否则 B 上通过 h: 播放的云端副本红心不亮。
+    final keys = _keysOf(track);
+    return fav.trackIds.any(keys.contains);
   }
 
   /// **保证「我喜欢的音乐」存在**，返回它。

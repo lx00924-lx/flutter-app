@@ -573,6 +573,35 @@ class MusicDownloadService extends ChangeNotifier {
       _setTask(id, (t) => t.copyWith(total: serverTotal));
     }
 
+    // ── 续传防拼错的两道闸（2026-12-14）──────────────────────────────────
+    // ① 206 回来的 ETag 必须和本地记录的一致。If-Range 本来就该保证这点，
+    //    但中间有反代/CDN 时不能只信服务器 —— 宁可重下，不可拼错。
+    // ② `.part` 比服务器总长还大：残片肯定不属于这份文件。
+    // 别顺手删掉：这两条是「不允许为了续传拼出坏文件」那条硬要求的落点。
+    if (isPartial && received > 0) {
+      final remoteTag = newEtag?.trim();
+      final etagMismatch = remoteTag != null && remoteTag.isNotEmpty && remoteTag != etag;
+      final oversize = serverTotal > 0 && received > serverTotal;
+      if (etagMismatch || oversize) {
+        await _drain(resp);
+        await _safeDelete(part);
+        await _safeDelete(meta);
+        throw _DownloadFail(
+          etagMismatch ? '服务端文件已变化（ETag 不一致），已清空重下' : '本地残片超出文件大小，已清空重下',
+          retryable: true,
+        );
+      }
+    }
+
+    // ── 开写之前先落元数据（2026-12-14 修「暂停→继续从 0% 重来」）────────
+    // 根因：原来 `.part.json` 只在写盘循环**正常读完之后**才写（下面那次 _writeMeta）。
+    // 暂停 / 断网 / 切后台被杀都会在循环里中途抛出，走不到那一行 →
+    // 磁盘上只有 `.part` 没有 `.part.json` → 下次进来 etag == null →
+    // 「有 .part 但没有 ETag」那条规则把残片删掉从头下。
+    // 现在在拿到响应头（ETag/总长已知）后立刻落一次，中途怎么断都有 ETag 可对。
+    // ⚠️ 别挪到循环后面去：挪回去就是原来那个 bug。
+    await _writeMeta(meta, id, job, newEtag, serverTotal, received);
+
     // ── 写盘 ─────────────────────────────────────────────────────
     final sink = part.openWrite(
       mode: (isPartial && received > 0) ? FileMode.append : FileMode.write,
