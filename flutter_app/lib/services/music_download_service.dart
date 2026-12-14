@@ -310,8 +310,18 @@ class MusicDownloadService extends ChangeNotifier {
 
   void _pump() {
     if (_disposed) return;
-    while (_running.length < maxConcurrent && _queue.isNotEmpty) {
-      final id = _queue.removeAt(0);
+    var i = 0;
+    while (_running.length < maxConcurrent && i < _queue.length) {
+      final id = _queue[i];
+      // 2026-12-14：同一首的上一路（刚被暂停）还没退出 —— 它的 sink 还没 close，
+      // `.part` 长度不可信。此时开新一路会读到偏小的长度、甚至 FileMode.write 清零，
+      // 两路同写还会拼坏文件（「暂停→立刻继续回到 0%」的根因）。
+      // 先留在队列里，等旧那一路的 finally 里再 _pump 一次。别删这段。
+      if (_running.containsKey(id)) {
+        i++;
+        continue;
+      }
+      _queue.removeAt(i);
       final job = _jobs[id];
       if (job == null) continue;
       final token = CancelToken();
@@ -331,7 +341,10 @@ class MusicDownloadService extends ChangeNotifier {
       if (_pauseRequested.remove(id) == true) {
         _setTask(id, (t) => t.copyWith(state: DownloadState.paused));
       } else if (e is _PausedSignal) {
-        _setTask(id, (t) => t.copyWith(state: DownloadState.paused));
+        // 暂停后已被 resume 重新排队：别把新一路的 queued 盖回 paused（2026-12-14）。
+        if (!_queue.contains(id)) {
+          _setTask(id, (t) => t.copyWith(state: DownloadState.paused));
+        }
       } else if (e is _AlreadyComplete) {
         // 磁盘上已经有一份同名的完整文件（上次下过、任务记录丢了）。
         // 这不是失败 —— 目标状态已经达成，标成 done 就好，别让用户看到红字。
@@ -348,7 +361,8 @@ class MusicDownloadService extends ChangeNotifier {
         _setTask(id, (t) => t.copyWith(state: DownloadState.failed, error: msg));
       }
     } finally {
-      _running.remove(id);
+      // 只移除自己这一路的 token：同一首可能已被 resume 排了新一路（2026-12-14）。
+      if (identical(_running[id], token)) _running.remove(id);
       // 暂停时正在跑的那一路腾出来后，队列里还有别的活就继续推。
       _pump();
     }

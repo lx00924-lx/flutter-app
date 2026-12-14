@@ -1360,7 +1360,14 @@ class _TrackAvatarState extends State<_TrackAvatar> {
 
   @override
   Widget build(BuildContext context) {
-    final art = _art;
+    // 2026-12-14：首次取图失败（未登录 / 断网）后 _art 一直为 null、也不会重取；
+    // 这里每次 build 再窥一眼内存缓存（只读、不发网络，键是 serverId 不会串图），
+    // 别处（沉浸页）取到后列表行随下一次重建就能显示。
+    final t = widget.track;
+    final art = _art ??
+        (t.isServer && t.serverId.isNotEmpty
+            ? MusicCoverCache.instance.peek(t.serverId)
+            : null);
     final showArt = art != null && !widget.playing;
     return CircleAvatar(
       backgroundColor: widget.color.withOpacity(0.12),

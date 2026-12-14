@@ -2787,7 +2787,17 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 和 [_artworkBytes] 是同一份数据，但**不受 `musicNotificationArtwork`
   /// 开关影响** —— 那个开关管的是「通知栏要不要显示封面」，
   /// 而 App 内的播放器界面本来就该显示封面。
-  Uint8List? get artwork => _artworkBytes;
+  ///
+  /// 2026-12-14：云端曲目在 provider 还没取到时，退回 [MusicCoverCache] 的内存缓存
+  /// （键是 serverId，同一首永远同一张，不会串图）。这样沉浸页取到图后，
+  /// 迷你条 / 飞行封面在下一帧就能拿到同一张。
+  Uint8List? get artwork {
+    final own = _artworkBytes;
+    if (own != null) return own;
+    final t = currentTrack;
+    if (t == null || !t.isServer || t.serverId.isEmpty) return null;
+    return MusicCoverCache.instance.peek(t.serverId);
+  }
 
   /// 曲目按文件夹分组。key = 文件夹名，value = 那个文件夹里的曲目。
   ///
@@ -2846,6 +2856,13 @@ class MusicPlayerProvider extends ChangeNotifier {
       // 切歌判断与本地分支一致：取图期间切走了就丢弃，否则会出现「封面是 A、在放 B」。
       final bytes = await MusicCoverCache.instance.get(track);
       if (currentTrack?.id != track.id) return;
+      // 2026-12-14：拿到 null 时**不记 _artworkFor**。null 可能只是「还没登录 / 断网」，
+      // 记了之后快照路径看到 _artworkFor == id 就永远不再取 —— 迷你条和飞行封面
+      // 一直空白就是这么来的。真没封面的歌在 MusicCoverCache 内存里有负缓存，重取不发网络。
+      if (bytes == null) {
+        notifyListeners();
+        return;
+      }
       _artworkCache = bytes;
       _artworkFor = track.id;
       notifyListeners();
