@@ -29,7 +29,23 @@ class MusicCoverCache {
 
   /// 当前登录身份。由 `MusicPlayerProvider` 注入（本文件拿不到设置），
   /// 返回 null = 还没登录，此时不发请求、也不记负缓存。
-  ({String userId, String clientSessionId})? Function()? credentials;
+  ///
+  /// 2026-12-15：改成 setter —— 注入时顺带 bump [credentialsRevision]。
+  /// 冷启动时列表行比 provider.init() 注入凭据更早建好，第一次 [get] 拿到 null
+  /// 且不记缓存（对的），但之前没人再触发重取 —— 列表封面要等点播一首才出来。
+  ({String userId, String clientSessionId})? Function()? _credentials;
+  ({String userId, String clientSessionId})? Function()? get credentials =>
+      _credentials;
+  set credentials(({String userId, String clientSessionId})? Function()? v) {
+    _credentials = v;
+    notifyCredentialsChanged();
+  }
+
+  /// 身份可能变了（注入 / 登录 / 换账号）时 +1。还没拿到图的界面监听它重取一次；
+  /// 已缓存的走内存/磁盘，不重复联网。
+  final ValueNotifier<int> credentialsRevision = ValueNotifier<int>(0);
+
+  void notifyCredentialsChanged() => credentialsRevision.value++;
 
   /// 内存 LRU。value 为 null = 已确认没封面。
   final Map<String, Uint8List?> _mem = <String, Uint8List?>{};

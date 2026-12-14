@@ -133,6 +133,15 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 加载中用户又点了别的歌：先记下来，等当前这次结束自动切过去。
   int? _pendingIndex;
 
+  /// 2026-12-15：切歌代号。每次 `_playIndex` 真正开始加载就 +1；
+  /// 旧调用的 await 回来发现代号变了，就什么都不做（不 stop、不报错、不改 _busy）——
+  /// 否则上一首超时/失败回来会把刚切过去的歌停掉或盖回去。
+  int _loadGen = 0;
+
+  /// `_busy` 是不是「正在加载曲目」占着的（区别于曲库导入/刷新等占用）。
+  /// 只有加载曲目时允许新点击直接接管；其他占用仍走 `_pendingIndex` 排队。
+  bool _loadingTrack = false;
+
   /// 原生交棒回来时 Dart 正在加载（冷启动的典型情况）：先记下，等这次加载结束再 seek + play。
   /// 直接调 `_playIndex` 会被当成 `_pendingIndex` 排队，从 0 重新加载一遍。
   ({int index, Duration position})? _pendingHandoff;
@@ -1758,7 +1767,8 @@ class MusicPlayerProvider extends ChangeNotifier {
   ///
   /// 票据快过期时**先刷新列表再取新地址**：拿过期票据去播，播放器只会说
   /// "source error"，看不出是 403。
-  Future<AudioSource> _buildSource(MusicTrack track) async {
+  /// [gen]（2026-12-15）：调用方的切歌代号；刷票后只有仍是最新一轮才改 `_currentIndex`。
+  Future<AudioSource> _buildSource(MusicTrack track, {int? gen}) async {
     // 云端曲目，但本地索引里有同 size 的文件 → 直接播本地，不走 LockCachingAudioSource。
     // 效果：不产生缓存副本、不联网。
     if (track.isServer && track.sizeBytes > 0) {
@@ -1807,7 +1817,8 @@ class MusicPlayerProvider extends ChangeNotifier {
       final idx = _tracks.indexWhere((t) => t.serverId == track.serverId);
       if (idx < 0) throw StateError('服务器曲库里已经没有这首歌了');
       usable = _tracks[idx];
-      _currentIndex = idx;
+      // 2026-12-15：刷票期间用户已切走就别改 _currentIndex，否则把当前曲目拽回这首。
+      if (gen == null || gen == _loadGen) _currentIndex = idx;
     }
     final url = MusicApiService.instance.absoluteStreamUrl(usable);
     if (url.isEmpty) throw StateError('这首歌没有播放地址');
@@ -1863,7 +1874,11 @@ class MusicPlayerProvider extends ChangeNotifier {
       await _playIndexOnEngine(index);
       return;
     }
-    if (_busy) {
+    // 2026-12-15：`_busy` 若是「上一首还在加载」占着的，不再排队等它超时 ——
+    // 用户报「网络问题歌曲没加载出来的时候切不了歌」。直接接管：新的 setAudioSource
+    // 会打断 just_audio 里上一次加载，旧调用回来时靠 [_loadGen] 丢弃。
+    // 下面这段排队逻辑现在只对曲库导入/刷新等非切歌占用生效。
+    if (_busy && !_loadingTrack) {
       // 不再静默丢弃，也不只是打日志：**记下来等这次结束再切**。
       //
       // 2026-12-06 用户反馈：本地文件加载失败时，30 秒超时期间点哪首都
@@ -1873,6 +1888,8 @@ class MusicPlayerProvider extends ChangeNotifier {
       debugPrint('[Music][WARN] 上一次加载还没结束（_busy=true），把这次切歌记成待处理：$index');
       return;
     }
+    final gen = ++_loadGen;
+    _loadingTrack = true;
     _busy = true;
     _clearError();
     _currentIndex = index;
@@ -1911,10 +1928,12 @@ class MusicPlayerProvider extends ChangeNotifier {
         notifyListeners();
         unawaited(_loadLyrics(track));
       }
-      final source = await _buildSource(track).timeout(
+      final source = await _buildSource(track, gen: gen).timeout(
         loadTimeout,
         onTimeout: () => throw TimeoutException('解析音源超时（${loadTimeout.inSeconds} 秒）'),
       );
+      // 2026-12-15：等待期间用户已切到别的歌 —— 这一轮作废，别拿旧音源去 setAudioSource。
+      if (gen != _loadGen) return;
       // `useLazyPreparation: false` 不设 —— 默认行为就是"设源即开始缓冲"，
       // 我们要的就是立刻能听到，而不是等下一帧。
       //
@@ -1926,6 +1945,7 @@ class MusicPlayerProvider extends ChangeNotifier {
         onTimeout: () => throw TimeoutException(
             '加载音频超时（${loadTimeout.inSeconds} 秒），可能是网络问题或文件读不到'),
       );
+      if (gen != _loadGen) return;
       step = '设置音量';
       await _player.setVolume(_volume);
       // ⚠️ 2026-12-03：**必须在 play() 之前 seek**，否则会先从头出声再跳，
@@ -1957,6 +1977,8 @@ class MusicPlayerProvider extends ChangeNotifier {
       // `[Music][WARN] 上一次加载还没结束（_busy=true）`，持续 10 秒，
       // 而 30 秒的 `_loadTimeout` **一次都没触发** —— 因为卡住的不是加载，
       // 是这一行。上一轮给 `setAudioSource` 加超时没修到根上。
+      // 2026-12-15：设音量/seek 期间被接管也一样作废，别替新歌按 play。
+      if (gen != _loadGen) return;
       step = '开始播放';
       unawaited(_player.play().catchError((Object e) {
         _setPlaybackError(e, step: step);
@@ -1977,6 +1999,12 @@ class MusicPlayerProvider extends ChangeNotifier {
         unawaited(_refreshCacheFlagsLater());
       }
     } catch (e) {
+      // 2026-12-15：被新一次切歌接管的旧调用（含 just_audio 的「Loading interrupted」
+      // 和迟到的 30 秒超时）—— 绝不能 stop / 报错，否则会把刚切过去的歌停掉。
+      if (gen != _loadGen) {
+        debugPrint('[Music] 旧的加载已被新切歌接管，丢弃：$e');
+        return;
+      }
       // 切歌失败：界面已经把新歌画出来了（`_currentIndex` 在上面就改了），
       // 播放器里却可能还挂着上一首的音源。只报错不收尾的话，按播放键放出来
       // 的是**旧歌** —— 「界面是新歌、响的是旧歌」，正是最难查的那种错误。
@@ -1986,19 +2014,24 @@ class MusicPlayerProvider extends ChangeNotifier {
       await _stopInternal();
       _setPlaybackError(e, step: step);
     } finally {
-      _busy = false;
-      final pending = _pendingIndex;
-      _pendingIndex = null;
-      final handoff = _pendingHandoff;
-      _pendingHandoff = null;
-      notifyListeners();
-      _syncNotification(force: true);
-      // 等待期间用户点过别的歌：这一轮已经结束（成功/失败/超时），切过去。
-      // 用户的点击优先于交棒 —— 人已经明确选了别的歌，不该被拉回原生那首。
-      if (pending != null) {
-        unawaited(_playIndex(pending));
-      } else if (handoff != null) {
-        unawaited(_applyHandoffIndex(handoff.index, handoff.position));
+      // 2026-12-15：只有最新一轮收尾；被接管的旧调用不碰 _busy / pending ——
+      // 那些状态已经归新一轮所有，旧的复位会让新一轮加载中途被当成「空闲」。
+      if (gen == _loadGen) {
+        _loadingTrack = false;
+        _busy = false;
+        final pending = _pendingIndex;
+        _pendingIndex = null;
+        final handoff = _pendingHandoff;
+        _pendingHandoff = null;
+        notifyListeners();
+        _syncNotification(force: true);
+        // 等待期间用户点过别的歌：这一轮已经结束（成功/失败/超时），切过去。
+        // 用户的点击优先于交棒 —— 人已经明确选了别的歌，不该被拉回原生那首。
+        if (pending != null) {
+          unawaited(_playIndex(pending));
+        } else if (handoff != null) {
+          unawaited(_applyHandoffIndex(handoff.index, handoff.position));
+        }
       }
     }
   }
@@ -2948,6 +2981,8 @@ class MusicPlayerProvider extends ChangeNotifier {
       await _player.stop();
     } catch (_) {}
     _account = acc;
+    // 2026-12-15：身份变了，让还没拿到封面的列表行重取一次（凭据闭包每次现读设置）。
+    MusicCoverCache.instance.notifyCredentialsChanged();
     _queue = const [];
     _queueLabel = '';
     _position = Duration.zero;

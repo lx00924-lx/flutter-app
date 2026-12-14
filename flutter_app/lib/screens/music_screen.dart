@@ -1333,7 +1333,21 @@ class _TrackAvatarState extends State<_TrackAvatar> {
   @override
   void initState() {
     super.initState();
+    // 2026-12-15：凭据晚于列表行注入时，首取拿到 null 后要能重取（见 credentialsRevision）。
+    MusicCoverCache.instance.credentialsRevision.addListener(_onCredentials);
     _load();
+  }
+
+  @override
+  void dispose() {
+    MusicCoverCache.instance.credentialsRevision.removeListener(_onCredentials);
+    super.dispose();
+  }
+
+  void _onCredentials() {
+    // 已有图就不动；没图的再走一次 get（有负缓存/磁盘缓存时不联网）。
+    if (!mounted || _art != null) return;
+    setState(_load);
   }
 
   @override
@@ -2520,7 +2534,20 @@ class _PlaylistCoverState extends State<_PlaylistCover> {
   @override
   void initState() {
     super.initState();
+    // 2026-12-15：同 _TrackAvatar —— 凭据晚注入时首取为 null，收到通知再取一次。
+    MusicCoverCache.instance.credentialsRevision.addListener(_onCredentials);
     _load();
+  }
+
+  @override
+  void dispose() {
+    MusicCoverCache.instance.credentialsRevision.removeListener(_onCredentials);
+    super.dispose();
+  }
+
+  void _onCredentials() {
+    if (!mounted || _art != null || widget.serverTrack == null) return;
+    setState(_load);
   }
 
   @override
@@ -3780,7 +3807,20 @@ class _CoverArtState extends State<_CoverArt> {
   @override
   void initState() {
     super.initState();
+    // 2026-12-15：同 _TrackAvatar —— 凭据晚注入时首取为 null，收到通知再取一次。
+    MusicCoverCache.instance.credentialsRevision.addListener(_onCredentials);
     _load();
+  }
+
+  @override
+  void dispose() {
+    MusicCoverCache.instance.credentialsRevision.removeListener(_onCredentials);
+    super.dispose();
+  }
+
+  void _onCredentials() {
+    if (!mounted || _art != null || widget.serverTrack == null) return;
+    setState(_load);
   }
 
   @override
