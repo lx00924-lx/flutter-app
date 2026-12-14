@@ -182,11 +182,21 @@ class MusicDownloadService extends ChangeNotifier {
 
     final job = _Job(track: track, url: url, targetDir: targetDir);
     _jobs[id] = job;
+    // 2026-12-14：「继续」也走这里重新入队（见 provider 的 resumeDownload）。
+    // 原来这里新建任务不带 received → 界面立刻掉回 0%，要等第一块数据到了才爬回来
+    // （网慢时停几十秒）。暂停/失败过的任务沿用旧的 received/total 只是**显示**用，
+    // 真正的断点仍以 _downloadOnce 里读到的 `.part` 长度为准（那里会再校正一次）。
+    final carry = (existing != null && existing.state != DownloadState.done)
+        ? existing
+        : null;
     _tasks[id] = DownloadTask(
       serverId: id,
       title: track.title.isEmpty ? track.id : track.title,
       state: DownloadState.queued,
-      total: track.sizeBytes > 0 ? track.sizeBytes : 0,
+      received: carry?.received ?? 0,
+      total: track.sizeBytes > 0
+          ? track.sizeBytes
+          : (carry != null && carry.total > 0 ? carry.total : 0),
     );
     if (!_queue.contains(id)) _queue.add(id);
     _notifyNow();
@@ -468,6 +478,11 @@ class MusicDownloadService extends ChangeNotifier {
       received = 0;
       knownTotal = 0;
     }
+
+    // 2026-12-14：拿磁盘上的真实断点立刻校正一次界面进度，不等第一块数据。
+    // 网慢时第一块可能几十秒才到，这期间界面要显示的是「从哪接着下」，而不是 0%。
+    // 残片被判废（上面 / 下面 200、416 等分支）时 received 会是 0，也如实显示。
+    _setTask(id, (t) => t.copyWith(received: received));
 
     final total = knownTotal > 0
         ? knownTotal
