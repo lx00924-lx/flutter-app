@@ -1281,10 +1281,14 @@ class _LyricsSheet extends StatelessWidget {
                       : () async {
                           final ok = await player.removeLyrics();
                           if (!parentContext.mounted) return;
+                          // 失败时把具体原因念出来（服务器删失败 / 写盘失败），
+                          // 不要一律「删除失败」—— 用户分不清是网络还是别的（2026-12-15）。
                           ScaffoldMessenger.of(parentContext)
                             ..clearSnackBars()
                             ..showSnackBar(SnackBar(
-                              content: Text(ok ? '已删除歌词' : '删除失败'),
+                              content: Text(ok
+                                  ? '已删除歌词'
+                                  : (player.error ?? '删除失败')),
                             ));
                         },
                 ),

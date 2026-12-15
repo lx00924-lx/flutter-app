@@ -202,18 +202,30 @@ class LyricsService {
   }
 
   /// 清掉某首歌的歌词（「删除歌词」按钮用）。
+  ///
+  /// 云端曲目有两份本地缓存：新的 `lyrics_<serverId>.lrc` 和旧版按 sha256 命名的
+  /// `<key>.lrc`，而 [loadFor] 在找不到新命名那份时会**回退读旧版**。
+  /// 只删新命名那份，删完再读歌词又冒出来 —— 和「只删本地不删服务器」是同一种假成功
+  /// （2026-12-15 一起修）。
   Future<bool> removeFor(MusicTrack track) async {
     final path = await _sidecarPathFor(track);
     if (path == null) return false;
-    try {
-      final f = File(path);
-      if (await f.exists()) await f.delete();
-      _cache.remove(track.id);
-      return true;
-    } catch (e) {
-      debugPrint('[lyrics] 删除失败 $path: $e');
-      return false;
+    final targets = <String>[path];
+    final legacy = await _legacyServerCachePath(track);
+    if (legacy != null && legacy != path) targets.add(legacy);
+    var ok = true;
+    for (final p in targets) {
+      try {
+        final f = File(p);
+        if (await f.exists()) await f.delete();
+      } catch (e) {
+        debugPrint('[lyrics] 删除失败 $p: $e');
+        ok = false;
+      }
     }
+    // 缓存条目无论文件删没删干净都要丢：留着它，界面就会继续显示已删掉的歌词。
+    _cache.remove(track.id);
+    return ok;
   }
 
   /// 把一段 `.lrc` 字节解成文本（上传前的编码检查也走这里）。

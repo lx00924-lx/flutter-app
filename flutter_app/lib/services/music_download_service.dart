@@ -170,9 +170,33 @@ class MusicDownloadService extends ChangeNotifier {
   }) async {
     final id = track.serverId.isNotEmpty ? track.serverId : track.id;
 
+    // 2026-12-15：入队开头先清掉「上次请求过暂停」的标记。
+    // 不清的话它会被**新一路**的 catch 读到（_runOne 里 `_pauseRequested.remove(id)`）：
+    // 暂停 → 继续 → 新一路自己失败（断网 / 写盘满），界面上却报「已暂停」，
+    // 真实原因被吞掉（#92 的第二个坑）。
+    final pausedBefore = _pauseRequested.remove(id) == true;
+
     // 已经在跑或排队了：不重复入队（连点两下不该开两路）。
     final existing = _tasks[id];
-    if (existing != null && existing.isActive) return;
+    if (existing != null && existing.isActive) {
+      // 暂停后立刻点「继续」：旧那一路还没退（要等它的 finally 才让出 `_running`），
+      // 这时直接 return 会把这次「继续」整个吞掉 —— 界面点了没反应、得再点一次（#92）。
+      // 已请求过暂停的就地改回 queued、留在队列里，由 _pump 里那段
+      // `_running.containsKey(id) → 先跳过` 等旧那一路退出后接手。
+      if (pausedBefore) {
+        // 用这次调用带来的新票据：暂停可能停了几分钟，旧 url 上的票也许已经过期。
+        final job = _jobs[id];
+        if (job != null) job.url = url;
+        _setTask(
+          id,
+          (t) => t.copyWith(state: DownloadState.queued, clearError: true),
+        );
+        if (!_queue.contains(id)) _queue.add(id);
+        _notifyNow();
+        _pump();
+      }
+      return;
+    }
     // 已下载完成且文件还在：直接返回，别覆盖用户已有的文件。
     if (existing != null && existing.state == DownloadState.done) {
       final job = _jobs[id];

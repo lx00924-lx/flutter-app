@@ -2470,9 +2470,40 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   /// 删掉当前曲目的歌词。
+  ///
+  /// 云端曲目要连**服务器那一份**一起删（2026-12-15 修 #90 遗留㈡）：只删本地缓存的话，
+  /// 下一次拉列表 `hasLyrics` 仍是 true，一刷新 / 换设备歌词就又被拉回来 ——
+  /// 用户以为删了，其实只删掉了这台机器上的一份。
+  ///
+  /// 服务器删失败就整件事算失败（本地也不动），不制造「本地没了、云端还在」的半截状态：
+  /// 那种状态下次刷新会自动「恢复」歌词，比直接报错更难理解。
   Future<bool> removeLyrics() async {
     final track = currentTrack;
     if (track == null) return false;
+    if (track.isServer && track.serverId.isNotEmpty) {
+      final userId = _settings.settings.loginAccount.trim();
+      final sid = _settings.settings.clientSessionId.trim();
+      if (userId.isEmpty || sid.isEmpty) {
+        _error = '还没登录，删不掉服务器上的歌词';
+        notifyListeners();
+        return false;
+      }
+      try {
+        await MusicApiService.instance.deleteLyrics(
+          userId: userId,
+          clientSessionId: sid,
+          serverId: track.serverId,
+        );
+      } catch (e) {
+        _error = '删除服务器上的歌词失败：${e.toString().replaceFirst('Exception: ', '')}';
+        debugPrint('[Music] deleteLyrics 失败 ${track.serverId}: $e');
+        notifyListeners();
+        return false;
+      }
+    }
+    // 服务端那份已经删掉（或无云端责任）才动本地：这里的 _error 清空是给界面提示用的，
+    // 免得删本地失败时把上一次无关的报错当成原因念出来。
+    _error = null;
     final ok = await LyricsService.instance.removeFor(track);
     if (ok && _lyricsTrackId == track.id) {
       _lyrics = Lyrics.empty;
