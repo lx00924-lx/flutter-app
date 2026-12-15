@@ -255,11 +255,12 @@ class MusicApiService {
     _serverIdsWithLyrics.remove(serverId);
   }
 
-  /// 拉服务端那份歌单（可能为空）。
+  /// 拉服务端那份权威歌单（可能为空）。
   ///
   /// 返回原始 JSON 字符串而不是解析好的对象：解析交给 provider —— 它才知道
-  /// 当前曲库里有哪些曲目、哪些 key 是本机没有的。
-  Future<({String? data, int updatedAt})> loadPlaylists({
+  /// 当前曲库里有哪些曲目、哪些 key 是本机没有的。`rev` 是服务端版本号，
+  /// 用来丢弃乱序到达的旧响应（2026-12-16 服务器管理）。
+  Future<({String? data, int updatedAt, int rev})> loadPlaylists({
     required String userId,
     required String clientSessionId,
   }) async {
@@ -270,25 +271,52 @@ class MusicApiService {
       options: _opts(userId: userId, clientSessionId: clientSessionId),
     );
     final data = resp.data;
-    if (data == null) return (data: null, updatedAt: 0);
+    if (data == null) return (data: null, updatedAt: 0, rev: 0);
     final raw = data['data']?.toString();
     return (
       data: (raw == null || raw.isEmpty) ? null : raw,
       updatedAt: int.tryParse(data['updatedAt']?.toString() ?? '') ?? 0,
+      rev: (data['rev'] as num?)?.toInt() ?? 0,
     );
   }
 
-  /// 整份覆盖服务端歌单（跨端同步用）。
-  Future<void> savePlaylists({
+  /// 向服务器发**一条**歌单操作（2026-12-16 起服务器是唯一权威）。
+  ///
+  /// [op] 必须带 `type`（favorite / playlist_create / playlist_rename /
+  /// playlist_cover / playlist_add_track / playlist_remove_track / playlist_delete /
+  /// purge_track / bootstrap）及该操作自己的字段；`opId` 单独由这里放进 body，
+  /// 服务端用它做幂等去重。
+  ///
+  /// 返回操作后的权威状态。**网络失败会原样抛出** —— 调用方必须明确告诉用户
+  /// 「连不上服务器，暂时不能改」，不能先改本地假装成功（离线不允许操作）。
+  Future<({int rev, int updatedAt, String? data, bool duplicate})> applyPlaylistOp({
     required String userId,
     required String clientSessionId,
-    required String data,
+    required String opId,
+    required Map<String, dynamic> op,
   }) async {
     _ensureConfigured();
-    await _dio.put<Map<String, dynamic>>(
-      '$_base/api/music/playlists',
-      data: {'userId': userId, 'data': data},
-      options: _opts(userId: userId, clientSessionId: clientSessionId),
+    // 这条是用户点一下就要立刻有回音的小请求：把超时压到 12 秒，
+    // 别让离线时默认的 30 秒/5 分钟把「点红心」拖成没反应。
+    final opts = _opts(userId: userId, clientSessionId: clientSessionId).copyWith(
+      sendTimeout: const Duration(seconds: 12),
+      receiveTimeout: const Duration(seconds: 12),
+    );
+    final resp = await _dio.post<Map<String, dynamic>>(
+      '$_base/api/music/playlists/op',
+      data: {...op, 'userId': userId, 'opId': opId},
+      options: opts,
+    );
+    final data = resp.data;
+    if (data == null || data['ok'] != true) {
+      throw StateError('服务器没有返回歌单结果');
+    }
+    final raw = data['data']?.toString();
+    return (
+      rev: (data['rev'] as num?)?.toInt() ?? 0,
+      updatedAt: (data['updatedAt'] as num?)?.toInt() ?? 0,
+      data: (raw == null || raw.isEmpty) ? null : raw,
+      duplicate: data['duplicate'] == true,
     );
   }
 
@@ -630,4 +658,29 @@ class MusicApiService {
     );
     return result?.files ?? const [];
   }
+}
+
+/// 把歌单操作的异常翻成给用户看的一句人话（2026-12-16）。
+///
+/// 新增歌单 / 改名 / 换封面 / 加歌 / 移歌 / 删歌单 / 点红心 —— 全部要求服务器
+/// 在线且成功才算数。连不上时**必须**明确说「需要联网才能修改」，不能让界面
+/// 看起来像操作成功了（旧版的假成功进货法）。
+String describeMusicPlaylistFailure(Object error, {required String action}) {
+  if (error is DioException) {
+    final status = error.response?.statusCode;
+    final data = error.response?.data;
+    var serverMsg = '';
+    if (data is Map && data['error'] != null) serverMsg = data['error'].toString().trim();
+    if (status != null && status >= 400 && status < 500) {
+      if (status == 401 || status == 403) {
+        return serverMsg.isNotEmpty ? serverMsg : '登录状态已失效，暂时不能$action';
+      }
+      return serverMsg.isNotEmpty ? '${action}失败：$serverMsg' : '${action}失败（HTTP $status）';
+    }
+    if (status != null) {
+      return '服务器暂时出错（HTTP $status），$action失败，请稍后重试';
+    }
+    return '连不上服务器，暂时不能$action — 歌单和红心需要联网后才能修改';
+  }
+  return '${action}失败：$error';
 }

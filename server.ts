@@ -523,19 +523,34 @@ const getDb = (): DatabaseSync => {
     CREATE INDEX IF NOT EXISTS idx_music_user ON music_tracks(user_id, created_at);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_music_user_sha ON music_tracks(user_id, sha256);
 
-    -- 歌单/红心的跨端同步（2026-12-06）。
+    -- 歌单/红心的跨端权威数据（2026-12-16 起改为服务器管理操作）。
     --
-    -- 存整份歌单 JSON（一份就是全部歌单），不是以单个歌单为行：
-    -- 合并策略是「整份覆盖」，按歌单拆行反而要处理"哪个歌单被删了"、
-    -- 需要墓碑，而单人两设备不值得那个复杂度。
-    -- updated_at 用**服务端接收时间**（不信客户端时钟 —— 这台机器上
-    -- 出现过系统时间快 8 小时，用客户端时间会让"新的"永远赢）。
+    -- data 仍是整份歌单 JSON（一份就是全部歌单），但**只能由服务端在事务里
+    -- 按 op 读-改-写**，不再接受客户端整份覆盖（旧的 PUT 返回 410）。
+    -- rev 每次落库 +1；updated_at 用服务端接收时间（不信客户端时钟）。
     CREATE TABLE IF NOT EXISTS music_playlists (
       user_id    TEXT PRIMARY KEY,
       data       TEXT NOT NULL,
-      updated_at INTEGER NOT NULL
+      updated_at INTEGER NOT NULL,
+      rev        INTEGER NOT NULL DEFAULT 0
+    );
+    -- 已应用的操作 id（幂等）：同一条操作因响应丢失被重发时不再执行第二遍，
+    -- 否则「先重新点赞、再被另一台取消」这类顺序会被迟到的重试打乱。
+    CREATE TABLE IF NOT EXISTS music_playlist_ops (
+      user_id    TEXT NOT NULL,
+      op_id      TEXT NOT NULL,
+      rev        INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (user_id, op_id)
     );
   `);
+  // 老库补 rev 列（2026-12-16）。守卫理由同下面的 lyrics / cover_state：
+  // SQLite 没有 ADD COLUMN IF NOT EXISTS，已有的老库不能重复 ALTER。
+  const playlistCols = db.prepare("PRAGMA table_info(music_playlists)").all() as Array<{ name: string }>;
+  if (!playlistCols.some((c) => c.name === "rev")) {
+    db.exec("ALTER TABLE music_playlists ADD COLUMN rev INTEGER NOT NULL DEFAULT 0");
+    console.log("[Music] music_playlists 已补 rev 列");
+  }
   // 老库补 lyrics 列。⚠️ SQLite 没有 `ADD COLUMN IF NOT EXISTS`，无条件 ALTER 会在
   // 第二次启动时报 duplicate column name —— 这里在启动路径上，报错 = 中继起不来。
   // 所以必须先查 PRAGMA，确认没有这一列才加。老数据保持 NULL（= 无歌词），不回填。
@@ -6255,75 +6270,403 @@ async function startServer() {
   });
 
   /**
-   * 歌单/红心跨端同步（2026-12-06）。
+   * 歌单/红心：服务器是唯一权威（2026-12-16 所有者拍板）。
    *
-   * GET → 拿服务端那份（可能为空）；PUT → 整份覆盖，返回服务端接收时间。
+   * 客户端不再把本地整份歌单 PUT 上来（旧 PUT 从这里起返回 410），只能发
+   * 「一次操作」：新建 / 改名 / 换封面 / 加歌 / 移歌 / 删歌单 / 红心 liked=true|false /
+   * 首次 bootstrap。服务端在 SQLite 事务里对权威 JSON 做读-改-写，成功后 rev+1，
+   * 并给同账号其它设备发 `music_playlists_changed`。
    *
-   * 为什么是整份覆盖而不是按歌单合并：单人两设备，同时改同一个歌单的概率很低；
-   * 按条合并要维护墓碑和时钟，收益不值。后写赢 —— 丢了另一边的改动，用户
-   * 下次自己会发现（歌单不是核心数据，不会丢消息/设置）。
+   * 为什么这样：旧的「整份覆盖 + 客户端 dirty bool」在两端都改过时必然丢一边；
+   * 操作由服务器串行应用后，不同歌的改动互不覆盖；同一首被两端同时改，
+   * 以**服务器收到操作的先后**为准（不依赖客户端时钟 —— 这台机器上出现过差 8 小时）。
+   * 每条操作带 opId 并记日志：响应丢了重发同一条不会再执行第二遍。
+   * 新客户端**不允许离线改歌单 / 点红心**：请求失败就提示并保持原样。
    */
+  class MusicPlaylistOpError extends Error {
+    status: number;
+    constructor(status: number, message: string) {
+      super(message);
+      this.status = status;
+    }
+  }
+
+  const MUSIC_FAV_PLAYLIST_ID = "sys:favorites";
+  const MUSIC_FAV_PLAYLIST_NAME = "我喜欢的音乐";
+
+  /** 从歌单里去掉 dead 里的 key（trackIds / trackTitles / coverTrackId 三处一起）。返回是否有改动。 */
+  function removeKeysFromPlaylist(p: any, dead: Set<string>): boolean {
+    let hit = false;
+    if (Array.isArray(p.trackIds)) {
+      const kept = p.trackIds.filter((k: any) => !(typeof k === "string" && dead.has(k)));
+      if (kept.length !== p.trackIds.length) {
+        p.trackIds = kept;
+        hit = true;
+      }
+    }
+    if (p.trackTitles && typeof p.trackTitles === "object" && !Array.isArray(p.trackTitles)) {
+      for (const k of Object.keys(p.trackTitles)) {
+        if (dead.has(k)) {
+          delete p.trackTitles[k];
+          hit = true;
+        }
+      }
+    }
+    if (typeof p.coverTrackId === "string" && dead.has(p.coverTrackId)) {
+      p.coverTrackId = "";
+      hit = true;
+    }
+    return hit;
+  }
+
+  /**
+   * 应用一条歌单操作。**必须在 BEGIN IMMEDIATE 事务内调用**；抛错时由调用方 ROLLBACK。
+   * 返回 {rev, updatedAt, data, changed, duplicate}；data 是操作后的权威 JSON 串。
+   */
+  function applyMusicPlaylistOp(
+    db: any,
+    userId: string,
+    opId: string,
+    body: any,
+  ): { rev: number; updatedAt: number; data: string; changed: boolean; duplicate: boolean } {
+    const row = db
+      .prepare("SELECT data, updated_at, rev FROM music_playlists WHERE user_id = ?")
+      .get(userId) as any;
+    // 幂等：同一条 op 已经落过库 → 直接回当前权威状态，不再执行。
+    const seen = db
+      .prepare("SELECT rev FROM music_playlist_ops WHERE user_id = ? AND op_id = ?")
+      .get(userId, opId) as any;
+    if (seen) {
+      return {
+        rev: Number(row?.rev ?? 0),
+        updatedAt: Number(row?.updated_at ?? 0),
+        data: row ? String(row.data) : "[]",
+        changed: false,
+        duplicate: true,
+      };
+    }
+    let playlists: any[] = [];
+    if (row) {
+      let parsed: any;
+      try {
+        parsed = JSON.parse(String(row.data ?? ""));
+      } catch {
+        parsed = null;
+      }
+      if (!Array.isArray(parsed)) throw new MusicPlaylistOpError(500, "歌单数据损坏，暂时无法修改");
+      playlists = parsed;
+    }
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const clean = (v: any, max: number): string =>
+      typeof v === "string" ? v.trim().slice(0, max) : "";
+    const find = (id: string): any => playlists.find((p: any) => p && typeof p === "object" && p.id === id);
+    let changed = false;
+    const ensureFavorites = (): any => {
+      let f = find(MUSIC_FAV_PLAYLIST_ID);
+      if (!f) {
+        f = {
+          id: MUSIC_FAV_PLAYLIST_ID,
+          name: MUSIC_FAV_PLAYLIST_NAME,
+          trackIds: [],
+          trackTitles: {},
+          coverTrackId: "",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        playlists.push(f);
+        changed = true;
+      }
+      if (!Array.isArray(f.trackIds)) f.trackIds = [];
+      if (!f.trackTitles || typeof f.trackTitles !== "object" || Array.isArray(f.trackTitles)) f.trackTitles = {};
+      if (typeof f.coverTrackId !== "string") f.coverTrackId = "";
+      return f;
+    };
+    const type = clean(body?.type, 40);
+
+    if (type === "bootstrap") {
+      // 只在服务器还没有这个账号的歌单行时，用发起端缓存初始化一次（新部署/新账号）。
+      // 已有行一律以服务器为准，后来者拿到的是权威状态。
+      if (row) {
+        return {
+          rev: Number(row.rev ?? 0),
+          updatedAt: Number(row.updated_at ?? 0),
+          data: String(row.data),
+          changed: false,
+          duplicate: true,
+        };
+      }
+      let incoming: any;
+      try {
+        incoming = JSON.parse(typeof body?.data === "string" ? body.data : "");
+      } catch {
+        throw new MusicPlaylistOpError(400, "初始歌单数据格式不对");
+      }
+      if (!Array.isArray(incoming)) throw new MusicPlaylistOpError(400, "初始歌单数据格式不对");
+      if (incoming.length > 200) throw new MusicPlaylistOpError(400, "歌单数量过多");
+      const seenIds = new Set<string>();
+      for (const raw of incoming) {
+        if (!raw || typeof raw !== "object") continue;
+        const id = clean(raw.id, 120);
+        if (!id || seenIds.has(id)) continue;
+        seenIds.add(id);
+        const name = clean(raw.name, 60) || "未命名歌单";
+        const ids: string[] = [];
+        if (Array.isArray(raw.trackIds)) {
+          for (const k of raw.trackIds) {
+            if (ids.length >= 5000) break;
+            const key = clean(k, 320);
+            if (key && key !== "null" && !ids.includes(key)) ids.push(key);
+          }
+        }
+        const titles: Record<string, string> = {};
+        if (raw.trackTitles && typeof raw.trackTitles === "object" && !Array.isArray(raw.trackTitles)) {
+          for (const k of ids) {
+            const t = clean(raw.trackTitles[k], 300);
+            if (t) titles[k] = t;
+          }
+        }
+        const cover = clean(raw.coverTrackId, 320);
+        playlists.push({
+          id,
+          name,
+          trackIds: ids,
+          trackTitles: titles,
+          coverTrackId: ids.includes(cover) ? cover : "",
+          createdAt: clean(raw.createdAt, 64) || nowIso,
+          updatedAt: clean(raw.updatedAt, 64) || nowIso,
+        });
+      }
+      changed = true;
+    } else if (type === "favorite") {
+      const liked = body?.liked === true;
+      const primary = clean(body?.key, 320);
+      const keys = Array.isArray(body?.keys)
+        ? body.keys.map((k: any) => clean(k, 320)).filter((k: string) => k.length > 0)
+        : [];
+      if (liked) {
+        if (!primary) throw new MusicPlaylistOpError(400, "缺少歌曲 key");
+        const f = ensureFavorites();
+        let favChanged = false;
+        if (!f.trackIds.includes(primary)) {
+          f.trackIds.push(primary);
+          favChanged = true;
+        }
+        const title = clean(body?.title, 300);
+        if (title && f.trackTitles[primary] !== title) {
+          f.trackTitles[primary] = title;
+          favChanged = true;
+        }
+        if (favChanged) {
+          f.updatedAt = nowIso;
+          changed = true;
+        }
+      } else {
+        const f = find(MUSIC_FAV_PLAYLIST_ID);
+        const dead = new Set<string>(keys.length > 0 ? keys : primary ? [primary] : []);
+        if (f && dead.size > 0 && removeKeysFromPlaylist(f, dead)) {
+          f.updatedAt = nowIso;
+          changed = true;
+        }
+      }
+    } else if (type === "playlist_create") {
+      const id = clean(body?.id, 120);
+      if (!id) throw new MusicPlaylistOpError(400, "缺少歌单 id");
+      if (id === MUSIC_FAV_PLAYLIST_ID) throw new MusicPlaylistOpError(400, "这个歌单 id 是保留的");
+      if (find(id)) throw new MusicPlaylistOpError(409, "歌单已存在，请刷新后重试");
+      const name = clean(body?.name, 60);
+      if (!name) throw new MusicPlaylistOpError(400, "歌单名称不能为空");
+      if (!Array.isArray(body?.trackIds)) throw new MusicPlaylistOpError(400, "歌单不能为空");
+      const ids: string[] = [];
+      for (const k of body.trackIds) {
+        if (ids.length >= 5000) throw new MusicPlaylistOpError(400, "歌单曲目过多");
+        const key = clean(k, 320);
+        if (key && key !== "null" && !ids.includes(key)) ids.push(key);
+      }
+      if (ids.length === 0) throw new MusicPlaylistOpError(400, "歌单不能为空");
+      const titles: Record<string, string> = {};
+      if (body?.trackTitles && typeof body.trackTitles === "object" && !Array.isArray(body.trackTitles)) {
+        for (const k of ids) {
+          const t = clean(body.trackTitles[k], 300);
+          if (t) titles[k] = t;
+        }
+      }
+      const cover = clean(body?.coverTrackId, 320);
+      playlists.unshift({
+        id,
+        name,
+        trackIds: ids,
+        trackTitles: titles,
+        coverTrackId: ids.includes(cover) ? cover : "",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      changed = true;
+    } else if (type === "playlist_rename") {
+      const id = clean(body?.id, 120);
+      const name = clean(body?.name, 60);
+      if (!name) throw new MusicPlaylistOpError(400, "歌单名称不能为空");
+      const p = id === MUSIC_FAV_PLAYLIST_ID ? ensureFavorites() : find(id);
+      if (!p) throw new MusicPlaylistOpError(404, "歌单不存在，请刷新后重试");
+      if (p.name !== name) {
+        p.name = name;
+        p.updatedAt = nowIso;
+        changed = true;
+      }
+    } else if (type === "playlist_cover") {
+      const id = clean(body?.id, 120);
+      const p = id === MUSIC_FAV_PLAYLIST_ID ? ensureFavorites() : find(id);
+      if (!p) throw new MusicPlaylistOpError(404, "歌单不存在，请刷新后重试");
+      const cover = clean(body?.coverTrackId, 320);
+      if (cover && !p.trackIds.includes(cover)) throw new MusicPlaylistOpError(400, "封面歌曲不在这个歌单里");
+      if (p.coverTrackId !== cover) {
+        p.coverTrackId = cover;
+        p.updatedAt = nowIso;
+        changed = true;
+      }
+    } else if (type === "playlist_add_track") {
+      const id = clean(body?.playlistId, 120);
+      const key = clean(body?.key, 320);
+      if (!key) throw new MusicPlaylistOpError(400, "缺少歌曲 key");
+      const p = id === MUSIC_FAV_PLAYLIST_ID ? ensureFavorites() : find(id);
+      if (!p) throw new MusicPlaylistOpError(404, "歌单不存在，请刷新后重试");
+      if (!p.trackIds.includes(key)) {
+        if (p.trackIds.length >= 5000) throw new MusicPlaylistOpError(400, "歌单曲目过多");
+        p.trackIds.push(key);
+        const title = clean(body?.title, 300);
+        if (title) p.trackTitles[key] = title;
+        p.updatedAt = nowIso;
+        changed = true;
+      }
+    } else if (type === "playlist_remove_track") {
+      const id = clean(body?.playlistId, 120);
+      const p = find(id);
+      if (!p) throw new MusicPlaylistOpError(404, "歌单不存在，请刷新后重试");
+      const dead = new Set<string>(
+        Array.isArray(body?.keys)
+          ? body.keys.map((k: any) => clean(k, 320)).filter((k: string) => k.length > 0)
+          : [clean(body?.key, 320)].filter((k: string) => k.length > 0),
+      );
+      if (dead.size === 0) throw new MusicPlaylistOpError(400, "缺少要移除的歌曲 key");
+      if (removeKeysFromPlaylist(p, dead)) {
+        p.updatedAt = nowIso;
+        changed = true;
+      }
+    } else if (type === "playlist_delete") {
+      const id = clean(body?.id, 120);
+      if (id === MUSIC_FAV_PLAYLIST_ID) throw new MusicPlaylistOpError(403, "「我喜欢的音乐」不能删除");
+      const before = playlists.length;
+      playlists = playlists.filter((p: any) => !(p && typeof p === "object" && p.id === id));
+      if (playlists.length !== before) changed = true;
+    } else if (type === "purge_track") {
+      // 删本地曲目后：服务端没有对应的 DELETE /api/music/:id，这里把它的本机 key 从所有歌单清掉。
+      const dead = new Set<string>(
+        Array.isArray(body?.keys)
+          ? body.keys.map((k: any) => clean(k, 320)).filter((k: string) => k.length > 0)
+          : [],
+      );
+      if (dead.size === 0) throw new MusicPlaylistOpError(400, "缺少要清理的歌曲 key");
+      for (const p of playlists) {
+        if (p && typeof p === "object" && removeKeysFromPlaylist(p, dead)) {
+          p.updatedAt = nowIso;
+          changed = true;
+        }
+      }
+    } else {
+      throw new MusicPlaylistOpError(400, "未知的歌单操作");
+    }
+
+    if (!changed) {
+      return {
+        rev: Number(row?.rev ?? 0),
+        updatedAt: Number(row?.updated_at ?? 0),
+        data: row ? String(row.data) : JSON.stringify(playlists),
+        changed: false,
+        duplicate: false,
+      };
+    }
+    const nextRev = Number(row?.rev ?? 0) + 1;
+    const nextData = JSON.stringify(playlists);
+    db.prepare(
+      `INSERT INTO music_playlists (user_id, data, updated_at, rev) VALUES (?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at, rev = excluded.rev`,
+    ).run(userId, nextData, now, nextRev);
+    db.prepare(
+      "INSERT OR REPLACE INTO music_playlist_ops (user_id, op_id, rev, created_at) VALUES (?, ?, ?, ?)",
+    ).run(userId, opId, nextRev, now);
+    // op 日志只用于重试去重，留 30 天足够（超过之后重发同一条早已是陈旧请求）。
+    db.prepare("DELETE FROM music_playlist_ops WHERE user_id = ? AND created_at < ?").run(
+      userId,
+      now - 30 * 24 * 60 * 60 * 1000,
+    );
+    return { rev: nextRev, updatedAt: now, data: nextData, changed: true, duplicate: false };
+  }
+
   app.get("/api/music/playlists", async (req: any, res: any) => {
     const userId = String(req.query?.userId ?? req.headers["x-user-id"] ?? "").trim();
     if (!userId) return res.status(401).json({ error: "缺少 userId" });
     if (!(await verifyUserIdentity(req, res, userId, "读取歌单"))) return;
     try {
       const row = getDb()
-        .prepare("SELECT data, updated_at FROM music_playlists WHERE user_id = ?")
+        .prepare("SELECT data, updated_at, rev FROM music_playlists WHERE user_id = ?")
         .get(userId) as any;
-      if (!row) return res.json({ ok: true, data: null, updatedAt: 0 });
-      res.json({ ok: true, data: row.data, updatedAt: row.updated_at });
+      if (!row) return res.json({ ok: true, data: null, updatedAt: 0, rev: 0 });
+      res.json({ ok: true, data: row.data, updatedAt: row.updated_at, rev: Number(row.rev ?? 0) });
     } catch (err: any) {
       console.error("[Music] 歌单读取失败:", err?.message ?? err);
       res.status(500).json({ error: "读取歌单失败" });
     }
   });
 
-  app.put("/api/music/playlists", async (req: any, res: any) => {
+  // 旧的整份覆盖入口：服务器管理后必须关掉，否则旧包一推就把服务器权威结果盖回去。
+  app.put("/api/music/playlists", async (_req: any, res: any) => {
+    res.status(410).json({
+      error: "歌单同步已改为服务器管理，请更新 LxAI 后再改歌单或红心",
+      code: "PLAYLIST_OPS_REQUIRED",
+    });
+  });
+
+  app.post("/api/music/playlists/op", async (req: any, res: any) => {
     const userId = String(req.body?.userId ?? req.headers["x-user-id"] ?? "").trim();
     if (!userId) return res.status(401).json({ error: "缺少 userId" });
-    if (!(await verifyUserIdentity(req, res, userId, "保存歌单"))) return;
-    const data = typeof req.body?.data === "string" ? req.body.data : "";
-    if (!data) return res.status(400).json({ error: "缺少歌单数据" });
-    // 上限：一份歌单 JSON 通常几 KB，防的是被当成上传通道塞大文件。
-    if (data.length > 512 * 1024) {
-      return res.status(413).json({ error: "歌单数据过大" });
-    }
+    if (!(await verifyUserIdentity(req, res, userId, "修改歌单"))) return;
+    const opId = String(req.body?.opId ?? "").trim();
+    if (!opId || opId.length > 96) return res.status(400).json({ error: "缺少操作编号 opId" });
+    const clientSid = String(req.headers["x-client-session-id"] ?? "").trim();
     try {
-      const now = Date.now();
-      // 2026-12-14 收紧：落库前去掉指向「本账号已不存在的云端曲目」的 `s:` 引用。
-      // 防的是：某台设备带着旧的本地副本（dirty）把已被删掉的歌的死链原样推回来。
-      // 只认 `s:`（服务端能判死活的那种）；`h:` / `l:` 是设备侧身份，服务端判不了，原样保留。
-      // 读「活曲目」与写歌单在同一事务里，和 DELETE /api/music/:id 的事务互斥。
-      // 返回形状不变（老客户端不感知）。
       const db = getDb();
+      let out: ReturnType<typeof applyMusicPlaylistOp>;
       db.exec("BEGIN IMMEDIATE");
       try {
-        const alive = new Set(
-          (db.prepare("SELECT id FROM music_tracks WHERE user_id = ?").all(userId) as any[]).map((r) => `s:${r.id}`),
-        );
-        const stored = prunePlaylistData(data, (k) => k.startsWith("s:") && !alive.has(k)) ?? data;
-        db.prepare(
-          `INSERT INTO music_playlists (user_id, data, updated_at) VALUES (?, ?, ?)
-           ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
-        ).run(userId, stored, now);
+        out = applyMusicPlaylistOp(db, userId, opId, req.body ?? {});
         db.exec("COMMIT");
       } catch (txErr) {
         try { db.exec("ROLLBACK"); } catch { /* 事务已结束 */ }
         throw txErr;
       }
-      // 通知同账号的其它设备重新拉歌单（红心跨设备同步）；from 让发起端忽略自己。
-      try {
-        pushToUser(userId, "music_playlists_changed", {
-          updatedAt: now,
-          from: String(req.headers["x-client-session-id"] ?? ""),
-        });
-      } catch (pushErr: any) {
-        console.warn("[Music] 歌单变更推送失败:", pushErr?.message ?? pushErr);
+      if (out.changed) {
+        try {
+          pushToUser(userId, "music_playlists_changed", {
+            updatedAt: out.updatedAt,
+            rev: out.rev,
+            from: clientSid,
+          });
+        } catch (pushErr: any) {
+          console.warn("[Music] 歌单变更推送失败:", pushErr?.message ?? pushErr);
+        }
       }
-      res.json({ ok: true, updatedAt: now });
+      res.json({
+        ok: true,
+        rev: out.rev,
+        updatedAt: out.updatedAt,
+        data: out.data,
+        duplicate: out.duplicate,
+      });
     } catch (err: any) {
-      console.error("[Music] 歌单保存失败:", err?.message ?? err);
+      if (err instanceof MusicPlaylistOpError) {
+        return res.status(err.status).json({ error: err.message });
+      }
+      console.error("[Music] 歌单操作失败:", err?.message ?? err);
       res.status(500).json({ error: "保存歌单失败" });
     }
   });
@@ -6549,16 +6892,23 @@ async function startServer() {
       // 不会和同账号并发的 PUT /api/music/playlists 交错（PUT 也在事务里读写）。
       // ⚠️ 只清 `s:<id>`、不清 `h:<sha256>`：h: 是内容身份，别的设备可能还有那份本地文件。
       let playlistsPruned = false;
+      let prunedRev = 0;
       const prunedAt = Date.now();
       db.exec("BEGIN IMMEDIATE");
       try {
         db.prepare("DELETE FROM music_tracks WHERE id = ? AND user_id = ?").run(trackId, userId);
-        const pl = db.prepare("SELECT data FROM music_playlists WHERE user_id = ?").get(userId) as any;
+        const pl = db.prepare("SELECT data, rev FROM music_playlists WHERE user_id = ?").get(userId) as any;
         if (pl && typeof pl.data === "string") {
           const deadKey = `s:${row.id}`;
           const next = prunePlaylistData(pl.data, (k) => k === deadKey);
           if (next !== null) {
-            db.prepare("UPDATE music_playlists SET data = ?, updated_at = ? WHERE user_id = ?").run(next, prunedAt, userId);
+            prunedRev = Number(pl.rev ?? 0) + 1;
+            db.prepare("UPDATE music_playlists SET data = ?, updated_at = ?, rev = ? WHERE user_id = ?").run(
+              next,
+              prunedAt,
+              prunedRev,
+              userId,
+            );
             playlistsPruned = true;
           }
         }
@@ -6570,7 +6920,7 @@ async function startServer() {
       if (playlistsPruned) {
         // 让同账号其它设备重新拉歌单；from 为空 = 所有设备都拉（发起删除的那台也要对齐）。
         try {
-          pushToUser(userId, "music_playlists_changed", { updatedAt: prunedAt, from: "" });
+          pushToUser(userId, "music_playlists_changed", { updatedAt: prunedAt, rev: prunedRev, from: "" });
         } catch (pushErr: any) {
           console.warn("[Music] 歌单变更推送失败:", pushErr?.message ?? pushErr);
         }

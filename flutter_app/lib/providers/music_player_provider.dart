@@ -157,6 +157,11 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 「已经达成目标却报成错」和「坏了却假装好的」是同一种失真，只是方向相反。
   String? _notice;
 
+  /// 歌单 / 红心操作没做成时给用户的一句话（一次性，不混进 [_notice]）。
+  /// 2026-12-16 起歌单与红心由服务器管理：**不允许离线改**，被拦住时必须
+  /// 明确说「连不上服务器 / 需要联网」，不能像旧版那样先改本地再静默补推。
+  String? _playlistNotice;
+
   /// 当前曲目的歌词。**按曲目 id 缓存**，切歌时才重读文件 —— 播放页每帧
   /// 都 `watch` 这个 provider，每帧读盘会把 UI 卡死。
   Lyrics _lyrics = Lyrics.empty;
@@ -203,6 +208,13 @@ class MusicPlayerProvider extends ChangeNotifier {
   String? takeNotice() {
     final n = _notice;
     _notice = null;
+    return n;
+  }
+
+  /// 取走「上次歌单操作失败」的提示；没有失败过了就返回 null。
+  String? takePlaylistNotice() {
+    final n = _playlistNotice;
+    _playlistNotice = null;
     return n;
   }
 
@@ -3053,7 +3065,8 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 停播会回调 `_saveProgress`，顺序反了就会把旧账号的进度写进新账号的键。
   Future<void> _switchAccount(String acc) async {
     final gen = ++_accountGen;
-    _playlistPushTimer?.cancel();
+    _playlistRev = 0;
+    _playlistNotice = null;
     _currentIndex = -1;
     try {
       await _player.stop();
@@ -3155,8 +3168,6 @@ class MusicPlayerProvider extends ChangeNotifier {
     // 而它们的回调可能立刻就回到 notifyListeners。
     _disposed = true;
     _indexRebuildTimer?.cancel();
-    _playlistPushTimer?.cancel();
-    _playlistPushTimer = null;
     _positionSaveTimer?.cancel();
     _positionSaveTimer = null;
     _positionSaveTrackId = null;
@@ -3206,9 +3217,6 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   List<MusicPlaylist> _playlists = [];
 
-  /// 歌单上云的防抖定时器（连续改名/加歌只推最后一次）。
-  Timer? _playlistPushTimer;
-
   // 强停后小组件续播：播放中每秒把位置报给原生存储；退到后台再补一次。
   // 强停不走任何回调，原生只能用最后一次写入的值。
   Timer? _positionSaveTimer;
@@ -3254,46 +3262,87 @@ class MusicPlayerProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 只把当前歌单写进本机缓存（离线查看用）。**不发服务器**：
+  /// 2026-12-16 起所有歌单/红心改动都要先经服务器操作成功（见 [_sendPlaylistOp]）。
+  /// 别再往这里加 dirty / 定时推送 —— 旧的「本地先改、以后补推」就是离线操作。
   Future<void> _persistPlaylists() async {
     await _library.savePlaylists(_playlists);
-    // 标记「本地有未推送改动」：App 重启后靠它决定是推本地还是拉云端。
-    await _library.setPlaylistDirty(true);
-    _schedulePlaylistPush();
     notifyListeners();
   }
 
-  /// 歌单推送的防抖：连续操作（改名、加歌、排序）只推最后一次。
-  void _schedulePlaylistPush() {
-    _playlistPushTimer?.cancel();
-    _playlistPushTimer = Timer(const Duration(milliseconds: 1200), () {
-      unawaited(_pushPlaylists());
-    });
+  /// 最近一次采纳的服务器歌单版本号；比它旧（或相等覆盖）的响应都不采纳。
+  int _playlistRev = 0;
+
+  /// 采纳服务器返回的权威歌单 JSON。`rev` 比当前小的一律丢弃 ——
+  /// 拉取 / 操作响应 / 推送后重拉可能并发，旧响应不能把新状态盖回去。
+  Future<void> _adoptPlaylists(String raw, int rev) async {
+    if (rev < _playlistRev) return;
+    final decoded = jsonDecode(raw);
+    if (decoded is! List) return;
+    final parsed = <MusicPlaylist>[];
+    for (final item in decoded) {
+      if (item is Map) {
+        final p = MusicPlaylist.fromMap(item);
+        if (p != null) parsed.add(p);
+      }
+    }
+    _playlistRev = rev;
+    _playlists = parsed;
+    // 「我喜欢的音乐」是常驻入口：服务器清单里还没有它时，本机补一个空占位
+    // **只写本机缓存**（不是服务器改动）。第一次点红心 / 改名时，服务器操作
+    // 会顺手把它建出来。别在这里发操作 —— 会出现启动就写服务器的循环。
+    await ensureFavoritesPlaylist();
+    await _library.savePlaylists(_playlists);
+    notifyListeners();
   }
 
-  Future<void> _pushPlaylists() async {
+  /// 发一条歌单操作并采纳服务器返回的权威结果。
+  ///
+  /// 成功 → true；失败 → [_playlistNotice] 写明原因，返回 false，**本地一个字节都不改**。
+  /// 不允许离线改歌单 / 红心（所有者 2026-12-16 拍板）：所以这里没有本地兜底、
+  /// 没有「稍后重推」。网络不通时旧状态保留，由 UI 把提示给用户。
+  Future<bool> _sendPlaylistOp(
+    String type,
+    Map<String, dynamic> fields, {
+    required String action,
+  }) async {
     final s = _settings.settings;
     final userId = s.loginAccount.trim();
     final sid = s.clientSessionId.trim();
-    if (userId.isEmpty || sid.isEmpty) return;
+    _playlistNotice = null;
+    if (userId.isEmpty || sid.isEmpty) {
+      _playlistNotice = '请先登录，再$action';
+      notifyListeners();
+      return false;
+    }
+    final gen = _accountGen;
     try {
-      final data = jsonEncode(_playlists.map((p) => p.toMap()).toList());
-      await MusicApiService.instance.savePlaylists(
+      final res = await MusicApiService.instance.applyPlaylistOp(
         userId: userId,
         clientSessionId: sid,
-        data: data,
+        opId: const Uuid().v4(),
+        op: {'type': type, ...fields},
       );
-      await _library.setPlaylistDirty(false);
+      if (gen != _accountGen) return false;
+      final raw = res.data;
+      if (raw == null) {
+        _playlistNotice = '${action}失败：服务器没有返回歌单数据';
+        notifyListeners();
+        return false;
+      }
+      await _adoptPlaylists(raw, res.rev);
+      debugPrint('[Music] 歌单操作已生效：$type rev=${res.rev} duplicate=${res.duplicate}');
+      return true;
     } catch (e) {
-      // 推失败就留着 dirty 标记，下次本地改动 / 重启时再推。
-      debugPrint('[Music] 歌单推送失败: $e');
+      if (gen != _accountGen) return false;
+      _playlistNotice = describeMusicPlaylistFailure(e, action: action);
+      debugPrint('[Music] 歌单操作失败（$type）：$e');
+      notifyListeners();
+      return false;
     }
   }
 
-  /// 启动时对齐歌单。
-  ///
-  /// 规则只有一条：**本地有未推送改动就以本地为准推上去，否则用云端覆盖本地**。
-  /// 这样「上次推失败」不会被云端旧数据盖掉，正常情况又能拿到另一台设备的改动。
-  /// 另一台设备改了歌单（推送）或推送通道重连。
+  /// 另一台设备改了歌单（推送）或推送通道重连 → 重新拉服务器权威版本。
   void _onRemotePlaylistsChanged() {
     if (!_initialized) return;
     unawaited(_syncPlaylistsFromServer());
@@ -3302,6 +3351,8 @@ class MusicPlayerProvider extends ChangeNotifier {
   bool _syncingPlaylists = false;
   bool _playlistsSyncAgain = false;
 
+  /// 拉服务器权威歌单。拉不到（离线）时**保留本机缓存只供查看**；
+  /// 任何修改入口都会重新请求服务器，连不上就提示并保持原样。
   Future<void> _syncPlaylistsFromServer() async {
     // 防重入：同步中又来推送，记一笔，结束后补跑一次。
     if (_syncingPlaylists) {
@@ -3315,39 +3366,32 @@ class MusicPlayerProvider extends ChangeNotifier {
     final gen = _accountGen;
     _syncingPlaylists = true;
     try {
-      if (_library.playlistDirty) {
-        await _pushPlaylists();
-        return;
-      }
       final remote = await MusicApiService.instance.loadPlaylists(
         userId: userId,
         clientSessionId: sid,
       );
+      if (gen != _accountGen) return;
       final raw = remote.data;
       if (raw == null) {
-        // 云端还没有：把本地这份推上去（首次同步）。
-        await _pushPlaylists();
-        return;
+        // 服务器上还没有这个账号的歌单行（新部署 / 新账号）：用本机缓存初始化一次。
+        // bootstrap 只认第一个到达的；已有行时服务端原样返回权威状态，不会覆盖。
+        final seeded = await MusicApiService.instance.applyPlaylistOp(
+          userId: userId,
+          clientSessionId: sid,
+          opId: const Uuid().v4(),
+          op: {
+            'type': 'bootstrap',
+            'data': jsonEncode(_playlists.map((p) => p.toMap()).toList()),
+          },
+        );
+        if (gen != _accountGen) return;
+        if (seeded.data != null) await _adoptPlaylists(seeded.data!, seeded.rev);
+      } else {
+        await _adoptPlaylists(raw, remote.rev);
       }
-      // 拉取途中切了账号：这份不是当前账号的，丢掉。
-      if (gen != _accountGen) return;
-      final decoded = jsonDecode(raw);
-      if (decoded is! List) return;
-      final parsed = <MusicPlaylist>[];
-      for (final item in decoded) {
-        if (item is Map) {
-          final p = MusicPlaylist.fromMap(item);
-          if (p != null) parsed.add(p);
-        }
-      }
-      _playlists = parsed;
-      await _library.savePlaylists(_playlists);
-      // 云端可能还没有「我喜欢的音乐」（旧数据 / 另一端没建过），补一个。
-      await ensureFavoritesPlaylist();
-      notifyListeners();
-      debugPrint('[Music] 歌单已从云端对齐（${_playlists.length} 个）');
+      debugPrint('[Music] 歌单已从服务器对齐（${_playlists.length} 个，rev=$_playlistRev）');
     } catch (e) {
-      debugPrint('[Music] 歌单拉取失败: $e');
+      debugPrint('[Music] 歌单拉取失败（保留本机缓存）：$e');
     } finally {
       _syncingPlaylists = false;
       if (_playlistsSyncAgain) {
@@ -3480,16 +3524,34 @@ class MusicPlayerProvider extends ChangeNotifier {
       if (track.isServer && track.serverId.isNotEmpty) 's:${track.serverId}',
       if (!track.isServer) 'l:${track.id}',
     };
-    var changed = false;
-    final next = <MusicPlaylist>[];
-    for (final p in _playlists) {
-      final q = p.withoutKeys(dead);
-      if (!identical(q, p)) changed = true;
-      next.add(q);
+    if (track.isServer) {
+      // 云端曲目：DELETE /api/music/:id 已在同一事务里由服务器清掉 s:<id> 并 rev+1，
+      // 这里只是把本机缓存对齐（即使是另一台设备删的，推送后重拉也会得到同样结果）。
+      var changed = false;
+      final next = <MusicPlaylist>[];
+      for (final p in _playlists) {
+        final q = p.withoutKeys(dead);
+        if (!identical(q, p)) changed = true;
+        next.add(q);
+      }
+      if (!changed) return;
+      _playlists = next;
+      await _persistPlaylists();
+      return;
     }
-    if (!changed) return;
-    _playlists = next;
-    await _persistPlaylists();
+    // 本地曲目：没有服务器 DELETE 可依赖，清理歌单引用要走歌单操作、在线才生效。
+    // 离线时**不改本地**（歌单缓存保持与服务器一致；本机删歌后它自然显示为灰行），
+    // 不能先删缓存假装成功。后台发、不阻塞本地删歌；结果由 _sendPlaylistOp 采纳。
+    final referenced = _playlists.any((p) =>
+        p.trackIds.any(dead.contains) ||
+        p.trackTitles.keys.any(dead.contains) ||
+        dead.contains(p.coverTrackId));
+    if (!referenced) return;
+    unawaited(_sendPlaylistOp(
+      'purge_track',
+      {'keys': dead.toList()},
+      action: '清理歌单里的本地曲目',
+    ));
   }
 
   /// 歌单里**本机没有**的条目（另一台设备上的本地文件）。
@@ -3551,6 +3613,10 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// [trackIds] 为空时**直接返回 null，不创建** —— 用户明确要求
   /// 「没有内容不允许点击确认」。这里也挡一道，别让空歌单进库
   /// （UI 挡住是一层，数据层再挡一层，否则别处调进来还是会漏）。
+  ///
+  /// 2026-12-16 起服务器管理：先把 key / 标题算好，发 `playlist_create`，
+  /// 服务器成功落库后采纳它返回的权威歌单。失败返回 null，原因在
+  /// [takePlaylistNotice]（UI 必须把「连不上服务器」和「歌单为空」分开说）。
   Future<MusicPlaylist?> createPlaylist({
     required String name,
     required List<String> trackIds,
@@ -3570,82 +3636,78 @@ class MusicPlayerProvider extends ChangeNotifier {
     if (cleanName.isEmpty || ids.isEmpty) return null;
     final coverKey =
         coverTrackId.isEmpty ? '' : await stableKeyOf(coverTrackId);
-
-    final now = DateTime.now();
-    final playlist = MusicPlaylist(
-      id: const Uuid().v4(),
-      name: cleanName,
-      trackIds: ids,
-      trackTitles: titles,
-      coverTrackId: coverKey,
-      createdAt: now,
-      updatedAt: now,
+    final id = const Uuid().v4();
+    final ok = await _sendPlaylistOp(
+      'playlist_create',
+      {
+        'id': id,
+        'name': cleanName,
+        'trackIds': ids,
+        'trackTitles': titles,
+        'coverTrackId': coverKey,
+      },
+      action: '新建歌单',
     );
-    _playlists = [playlist, ..._playlists];
-    await _persistPlaylists();
-    return playlist;
+    return ok ? playlistById(id) : null;
   }
 
-  Future<void> renamePlaylist(String id, String name) async {
+  Future<bool> renamePlaylist(String id, String name) async {
     final clean = name.trim();
-    if (clean.isEmpty) return;
+    if (clean.isEmpty) return false;
     final idx = _playlists.indexWhere((p) => p.id == id);
-    if (idx < 0) return;
-    final list = [..._playlists];
-    list[idx] = list[idx].copyWith(name: clean, updatedAt: DateTime.now());
-    _playlists = list;
-    await _persistPlaylists();
+    if (idx < 0) return false;
+    return _sendPlaylistOp('playlist_rename', {'id': id, 'name': clean}, action: '修改歌单名称');
   }
 
   /// 指定用哪首歌的封面（传空串 = 回到「自动取第一首」）。
-  Future<void> setPlaylistCover(String id, String trackId) async {
+  ///
+  /// 2026-12-16：入参是曲目本机 id；存进歌单的必须是跨端 `stableKey`
+  /// （以前直接存本机随机 id，`effectiveCoverTrackId` 用 trackIds.contains 判永远不中）。
+  Future<bool> setPlaylistCover(String id, String trackId) async {
     final idx = _playlists.indexWhere((p) => p.id == id);
-    if (idx < 0) return;
-    final list = [..._playlists];
-    list[idx] = list[idx].copyWith(
-      coverTrackId: trackId,
-      updatedAt: DateTime.now(),
+    if (idx < 0) return false;
+    final key = trackId.trim().isEmpty ? '' : await stableKeyOf(trackId);
+    return _sendPlaylistOp(
+      'playlist_cover',
+      {'id': id, 'coverTrackId': key},
+      action: '修改歌单封面',
     );
-    _playlists = list;
-    await _persistPlaylists();
   }
 
-  Future<void> addTrackToPlaylist(String playlistId, String trackId) async {
+  Future<bool> addTrackToPlaylist(String playlistId, String trackId) async {
     final idx = _playlists.indexWhere((p) => p.id == playlistId);
-    if (idx < 0) return;
+    if (idx < 0) return false;
     final key = await stableKeyOf(trackId);
     final title = _trackById(trackId)?.title ?? '';
-    final list = [..._playlists];
-    list[idx] = list[idx].withTrack(key, title: title);
-    _playlists = list;
-    await _persistPlaylists();
+    return _sendPlaylistOp(
+      'playlist_add_track',
+      {'playlistId': playlistId, 'key': key, 'title': title},
+      action: '加入歌单',
+    );
   }
 
-  Future<void> removeTrackFromPlaylist(
+  Future<bool> removeTrackFromPlaylist(
       String playlistId, String trackId) async {
     final idx = _playlists.indexWhere((p) => p.id == playlistId);
-    if (idx < 0) return;
+    if (idx < 0) return false;
     final t = _trackById(trackId);
-    var p = _playlists[idx];
     // 新歌单存的是跨端 key，旧歌单存的是 uuid —— 两个都要试，
-    // 否则「移除」在旧歌单上会静默无效（点了没反应）。
-    if (t != null) p = p.withoutTrack(t.stableKey);
-    p = p.withoutTrack(trackId);
-    // 2026-12-14：条目可能是以 `h:<sha256>` 匹配上的云端副本（stableKey 是 `s:`），
-    // 上面两次都删不掉它 —— 把这首歌所有可能的 key 一起清。
-    if (t != null) p = p.withoutKeys(_keysOf(t));
-    final list = [..._playlists];
-    list[idx] = p;
-    _playlists = list;
-    await _persistPlaylists();
+    // 否则「移除」在旧歌单上会静默无效（点了没反应）。条目也可能是以
+    // `h:<sha256>` 匹配上的云端副本（stableKey 是 `s:`）—— 把这首歌所有可能的
+    // key 一起交给服务器清（2026-12-14）；2026-12-16 起由服务器执行。
+    final keys = <String>{trackId, if (t != null) ..._keysOf(t)};
+    return _sendPlaylistOp(
+      'playlist_remove_track',
+      {'playlistId': playlistId, 'keys': keys.toList()},
+      action: '从歌单移除歌曲',
+    );
   }
 
-  Future<void> deletePlaylist(String id) async {
+  Future<bool> deletePlaylist(String id) async {
     // ⚠️ 2026-12-02：「我喜欢的音乐」**不允许删除**（用户明确要求）。
     // 它不是普通歌单 —— 红心按钮直接往里写，删掉了红心就没地方落了。
-    if (id == kFavoritesPlaylistId) return;
-    _playlists = _playlists.where((p) => p.id != id).toList();
-    await _persistPlaylists();
+    if (id == kFavoritesPlaylistId) return false;
+    return _sendPlaylistOp('playlist_delete', {'id': id}, action: '删除歌单');
   }
 
   // ------------------------------------------------------- 我喜欢的音乐
@@ -3714,17 +3776,30 @@ class MusicPlayerProvider extends ChangeNotifier {
   ///
   /// ⚠️ 不移除也不报错的那种"静默假成功"这里刻意避免：
   /// 拿不到当前曲目时直接返回 false（没收藏），UI 上红心也就不会亮。
+  ///
+  /// 2026-12-16：红心归服务器管理，**先发喜欢的明确目标态再采纳结果**；
+  /// 失败（离线等）本地不变，返回原状态，并写 [takePlaylistNotice]。
+  /// 发的是 liked=true/false，不是「反转」—— 网络重试同一条不会点反。
   Future<bool> toggleFavorite([MusicTrack? track]) async {
     final t = track ?? currentTrack;
     if (t == null) return false;
-    await ensureFavoritesPlaylist();
-    final on = !isFavorite(t);
-    if (on) {
-      await addTrackToPlaylist(kFavoritesPlaylistId, t.id);
-    } else {
-      await removeTrackFromPlaylist(kFavoritesPlaylistId, t.id);
-    }
-    return on;
+    final wasFav = isFavorite(t);
+    // 本地曲目若还没算过 sha256，这一步会顺手算并更新 _tracks（只读本地文件）。
+    final primary = await stableKeyOf(t.id);
+    final cur = _trackById(t.id) ?? t;
+    final keys = _keysOf(cur).toList();
+    final ok = await _sendPlaylistOp(
+      'favorite',
+      {
+        'liked': !wasFav,
+        'key': primary,
+        'keys': keys,
+        'title': cur.title,
+      },
+      action: wasFav ? '取消红心' : '点红心',
+    );
+    if (!ok) return wasFav;
+    return isFavorite(_trackById(t.id) ?? t);
   }
 
   /// 点歌单播放：**设队列 → 从第一首开始**。

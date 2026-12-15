@@ -12,6 +12,23 @@ import '../services/music_download_service.dart';
 import '../services/music_upload_service.dart';
 import '../widgets/lyrics_view.dart';
 
+/// 歌单/红心操作失败（多是离线）时把原因明确弹给用户（2026-12-16）。
+///
+/// 服务器管理的操作**只在成功后改界面**；失败时控件保持原样，这里负责补一句
+/// 「连不上服务器，暂时不能…」—— 不许静默无反应，也不许假装成功。
+/// 长提示留足阅读时间（10 秒）。
+void _showPlaylistNoticeIfAny(
+    BuildContext context, MusicPlayerProvider player) {
+  final notice = player.takePlaylistNotice();
+  if (notice == null) return;
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(
+      content: Text(notice),
+      duration: const Duration(seconds: 10),
+    ));
+}
+
 // ⚠️ 2026-12-02：Hero 那条路**已经整个拆掉了**（迷你条和沉浸页两头的
 // Hero 都删了）。原因是它和「跟手浮层」这套机制打架 —— 见下：
 //
@@ -2150,6 +2167,16 @@ class _MiniPlayer extends StatelessWidget {
                         ? () async {
                             await player.toggleFavorite();
                             if (!context.mounted) return;
+                            final failure = player.takePlaylistNotice();
+                            if (failure != null) {
+                              ScaffoldMessenger.of(context)
+                                ..hideCurrentSnackBar()
+                                ..showSnackBar(SnackBar(
+                                  content: Text(failure),
+                                  duration: const Duration(seconds: 10),
+                                ));
+                              return;
+                            }
                             // 「点了红心之后进入我喜欢的音乐」—— 只做提示，
                             // **不跳页**。跳页会把他从正在听的界面拽走，
                             // 而他点红心的本意通常是"记一下这首"。
@@ -2676,10 +2703,15 @@ class _CreatePlaylistScreenState extends State<_CreatePlaylistScreen> {
     if (!mounted) return;
     setState(() => _saving = false);
     if (created == null) {
-      // 走到这里说明数据层也拒了（理论上 UI 已经挡住）。
+      // 空内容/空名字（理论上 UI 已经挡住），或服务器操作失败（离线等）。
+      // 后者必须把真实原因说出来，不能一律报「歌单不能为空」。
+      final failure = player.takePlaylistNotice();
       ScaffoldMessenger.of(context)
         ..clearSnackBars()
-        ..showSnackBar(const SnackBar(content: Text('歌单不能为空')));
+        ..showSnackBar(SnackBar(
+          content: Text(failure ?? '歌单不能为空'),
+          duration: Duration(seconds: failure != null ? 10 : 2),
+        ));
       return;
     }
     Navigator.pop(context, created);
@@ -2913,8 +2945,13 @@ class _PlaylistDetailScreen extends StatelessWidget {
                     // 点歌单里的某首 → 队列是整个歌单（和「播放全部」一致）。
                     onTap: () => player.playTrack(item,
                         queue: items, label: '歌单：${playlist.name}'),
-                    onDelete: () =>
-                        player.removeTrackFromPlaylist(playlist.id, item.id),
+                    onDelete: () async {
+                      final removed = await player.removeTrackFromPlaylist(
+                          playlist.id, item.id);
+                      if (!removed && context.mounted) {
+                        _showPlaylistNoticeIfAny(context, player);
+                      }
+                    },
                     // 真下载（2026-12-13）：直接入队，进度显示在这一行上。
                     onDownload: () => player.downloadTrack(item),
                   ),
@@ -2969,7 +3006,11 @@ class _PlaylistDetailScreen extends StatelessWidget {
                   itemCount: items.length,
                   itemBuilder: (_, i) {
                     final t = items[i];
-                    final selected = t.id == p.effectiveCoverTrackId;
+                    // coverTrackId 存的是跨端 stableKey（2026-12-16 起）；
+                    // 老数据可能是本机 id，两种都认。空 = 自动取第一首。
+                    final selected = p.coverTrackId.isNotEmpty
+                        ? (t.stableKey == p.coverTrackId || t.id == p.coverTrackId)
+                        : t.stableKey == p.effectiveCoverTrackId;
                     return ListTile(
                       leading: Icon(
                         selected
@@ -2993,7 +3034,8 @@ class _PlaylistDetailScreen extends StatelessWidget {
       },
     );
     if (picked == null || !context.mounted) return;
-    await player.setPlaylistCover(p.id, picked);
+    final ok = await player.setPlaylistCover(p.id, picked);
+    if (!ok && context.mounted) _showPlaylistNoticeIfAny(context, player);
   }
 
   /// 底稿上那句「现在是 X」的措辞 —— 让用户知道当前按哪首算，
@@ -3004,7 +3046,7 @@ class _PlaylistDetailScreen extends StatelessWidget {
       return '自动（${first.title}）';
     }
     for (final t in items) {
-      if (t.id == p.coverTrackId) return t.title;
+      if (t.id == p.coverTrackId || t.stableKey == p.coverTrackId) return t.title;
     }
     return '自动（${items.first.title}）';
   }
@@ -3032,7 +3074,9 @@ class _PlaylistDetailScreen extends StatelessWidget {
     );
     ctrl.dispose();
     if (name == null || !context.mounted) return;
-    await context.read<MusicPlayerProvider>().renamePlaylist(p.id, name);
+    final player = context.read<MusicPlayerProvider>();
+    final ok = await player.renamePlaylist(p.id, name);
+    if (!ok && context.mounted) _showPlaylistNoticeIfAny(context, player);
   }
 
   /// 删歌单：先确认，删完退回歌单列表。
@@ -3065,7 +3109,11 @@ class _PlaylistDetailScreen extends StatelessWidget {
       ),
     );
     if (ok != true) return;
-    await player.deletePlaylist(p.id);
+    final deleted = await player.deletePlaylist(p.id);
+    if (!deleted) {
+      if (context.mounted) _showPlaylistNoticeIfAny(context, player);
+      return;
+    }
     if (!context.mounted) return;
     // 删的是当前这个页面的歌单 —— 留着会变成「这个歌单已经不在了」的空壳页。
     Navigator.of(context).pop();
@@ -3746,6 +3794,16 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                 : () async {
                     await player.toggleFavorite();
                     if (!mounted) return;
+                    final failure = player.takePlaylistNotice();
+                    if (failure != null) {
+                      ScaffoldMessenger.of(context)
+                        ..hideCurrentSnackBar()
+                        ..showSnackBar(SnackBar(
+                          content: Text(failure),
+                          duration: const Duration(seconds: 10),
+                        ));
+                      return;
+                    }
                     final name = player.favoritesPlaylist?.name ??
                         MusicPlayerProvider.kFavoritesPlaylistName;
                     ScaffoldMessenger.of(context)
