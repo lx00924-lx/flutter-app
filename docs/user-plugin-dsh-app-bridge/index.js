@@ -289,17 +289,34 @@ export function apply(ctx) {
 
   //#region 数据读取
 
-  /** 读模型目录（带短缓存）。 */
+  /**
+   * 读模型目录（带短缓存）。
+   *
+   * 2026-12-15（DSH 0.3.0 升级后修）：0.3.0 把模型目录从
+   * `sessionController.modelCatalog()` 搬到了 settings-controller 的
+   * `modelController.catalog()`（Remote 命名空间 models）。旧方法在 0.3.0 里
+   * 已经没有了 —— 以前这里 throw 被 catch，目录恒空 → App 模型下拉没有任何模型，
+   * 切「思考深度」时 providerOf() 也解析不出 provider，宿主 selectModel 回
+   * 400 "Select an available model before sending a message."。
+   * 优先走 0.3.0 的 modelController，保留旧方法兜底（0.2.x 还能用）。
+   */
   async function catalog() {
     const now = Date.now()
     if (catalogCache !== undefined && now - catalogCache.at < CATALOG_TTL_MS) return catalogCache.value
-    if (sessions() === undefined) return { groups: [], failures: [], default: undefined }
     try {
-      const value = await sessions().modelCatalog()
+      const modelController = ctx.get('modelController')
+      let value
+      if (typeof modelController?.catalog === 'function') {
+        value = await modelController.catalog()
+      } else if (sessions() !== undefined && typeof sessions().modelCatalog === 'function') {
+        value = await sessions().modelCatalog()
+      } else {
+        return { groups: [], failures: [], default: undefined }
+      }
       catalogCache = { at: now, value }
       return value
     } catch (error) {
-      ctx.logger?.warn?.(`[app-bridge] modelCatalog 读取失败: ${String(error?.message ?? error)}`)
+      ctx.logger?.warn?.(`[app-bridge] 模型目录读取失败: ${String(error?.message ?? error)}`)
       return { groups: [], failures: [], default: undefined }
     }
   }
