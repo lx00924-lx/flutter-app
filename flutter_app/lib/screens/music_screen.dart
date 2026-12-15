@@ -860,6 +860,7 @@ class _MusicScreenState extends State<MusicScreen>
             track: item,
             selected: item.id == current?.id,
             playing: item.id == current?.id && player.isPlaying,
+            downloaded: player.isDownloaded(item),
             cached: player.isCached(item),
             // ⚠️ 点云端歌 = 队列是云端列表（用户：「点击云端的歌就放云端的」）。
             onTap: () => player.playTrack(item, queue: items, label: '云端'),
@@ -1441,6 +1442,26 @@ class _MissingTrackTile extends StatelessWidget {
   }
 }
 
+/// 曲目行上的小标签（「已下载」/「已缓存」共用同一套字号和底色）。
+class _TrackTag extends StatelessWidget {
+  const _TrackTag({required this.text, required this.color});
+
+  final String text;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Text(text, style: TextStyle(fontSize: 10, color: color)),
+    );
+  }
+}
+
 class _TrackTile extends StatelessWidget {
   const _TrackTile({
     required this.track,
@@ -1448,6 +1469,7 @@ class _TrackTile extends StatelessWidget {
     required this.playing,
     required this.onTap,
     required this.onDelete,
+    required this.downloaded,
     required this.cached,
     required this.onDownload,
   });
@@ -1455,6 +1477,7 @@ class _TrackTile extends StatelessWidget {
   final MusicTrack track;
   final bool selected;
   final bool playing;
+  final bool downloaded;
   final bool cached;
   final VoidCallback onTap;
   final VoidCallback onDelete;
@@ -1493,18 +1516,16 @@ class _TrackTile extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
+            // 标签顺序固定：已下载 → 已缓存（2026-12-16 #93）。两者可同时在。
+            // 都接在 Expanded 歌手区后面：整簇靠右对齐；掉一个时只是歌手区自然变宽，
+            // 剩下的标签仍贴最右，不会被挤到中间，上面的标题也不动。
+            if (downloaded) ...[
+              const SizedBox(width: 6),
+              _TrackTag(text: '已下载', color: color),
+            ],
             if (cached) ...[
               const SizedBox(width: 6),
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                decoration: BoxDecoration(
-                  color: color.withOpacity(0.12),
-                  borderRadius: BorderRadius.circular(4),
-                ),
-                child: Text('已缓存',
-                    style: TextStyle(fontSize: 10, color: color)),
-              ),
+              _TrackTag(text: '已缓存', color: color),
             ],
             // done / 无任务保持原样：已下载的歌不常驻「100%」标签。
             if (task != null && task.state != DownloadState.done) ...[
@@ -2255,6 +2276,7 @@ class _FolderSongsScreen extends StatelessWidget {
                     track: item,
                     selected: item.id == current?.id,
                     playing: item.id == current?.id && player.isPlaying,
+                    downloaded: player.isDownloaded(item),
                     cached: player.isCached(item),
                     // ⚠️ 带上这个文件夹的队列：点了文件夹里的歌，
                     // 「下一首」该接这个文件夹的，不是整个曲库的。
@@ -2886,6 +2908,7 @@ class _PlaylistDetailScreen extends StatelessWidget {
                     track: item,
                     selected: item.id == current?.id,
                     playing: item.id == current?.id && player.isPlaying,
+                    downloaded: player.isDownloaded(item),
                     cached: player.isCached(item),
                     // 点歌单里的某首 → 队列是整个歌单（和「播放全部」一致）。
                     onTap: () => player.playTrack(item,

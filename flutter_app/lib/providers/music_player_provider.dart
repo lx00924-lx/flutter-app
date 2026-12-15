@@ -48,6 +48,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     _player.durationStream.listen(_onDuration);
     // 下载进度由下载服务通知；在这里转发一次，界面就不用自己管监听的生命周期。
     MusicDownloadService.instance.addListener(_onDownloadChanged);
+    // 本地索引重建完成要重绘「已下载」标签：之前只有设置页在听它，
+    // 列表不知道索引什么时候扫完（2026-12-16 #93）。
+    LocalTrackIndexService.instance.addListener(_onLocalIndexChanged);
     // 上传队列同理：在这里转发，界面只 watch 这个 provider。
     MusicUploadService.instance.addListener(_onUploadChanged);
     MusicUploadService.instance.onUploaded = _onTrackUploaded;
@@ -1570,6 +1573,23 @@ class MusicPlayerProvider extends ChangeNotifier {
   bool isCached(MusicTrack track) =>
       track.isServer && _cachedKeys.contains(_cache.keyOf(track));
 
+  /// 云端曲目是否已在本地有一份完整文件（「已下载」标签，2026-12-16 #93）。
+  ///
+  /// 两个来源任一成立：
+  ///  1. [LocalTrackIndexService] 里存在同字节数的文件 —— 用户自己放的、以前下过的、
+  ///     下完改过名的都算（索引只认字节数，不认文件名）；缓存目录已排除，不会把
+  ///     「听过一次留下的流缓存」误报成已下载；
+  ///  2. 本次会话刚下完的任务（`done`）—— 索引重建有节流和扫盘延迟，不能等它
+  ///     才让标签出现。重启后任务表是空的，两种口径自然合回索引这一份真相。
+  ///
+  /// 本地曲目本身就在磁盘上，不打这个标签（它和「已缓存」都只属于云端行）。
+  bool isDownloaded(MusicTrack track) {
+    if (!track.isServer || track.sizeBytes <= 0) return false;
+    if (LocalTrackIndexService.instance.has(track.sizeBytes)) return true;
+    final task = MusicDownloadService.instance.taskOf(_downloadIdOf(track));
+    return task != null && task.state == DownloadState.done;
+  }
+
   /// 重扫缓存目录，更新 [cachedKeys]。Windows 上恒为空（那边不缓存）。
   Future<void> refreshCacheFlags() async {
     if (!kIsWeb && Platform.isWindows) return;
@@ -1617,8 +1637,27 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 用「30 秒后跑一次、期间不再排」的尾随定时器，而不是「距上次 ≥30 秒才跑」：
   /// 后者在最后一次通知（下完那一刻）恰好落在 30 秒窗口内时会漏掉，
   /// 刚下完的歌就认不出来。代价是下载进行中每 30 秒也会扫一次，扫盘只读 length，可接受。
+  ///
+  /// 2026-12-16（#93）：**刚下完**那一笔不能再等 30 秒，否则「已下载」标签迟到半分钟，
+  /// 用户会以为没生效。看到新的 `done` 任务就改排 150ms 后重建；进行中的进度仍按 30 秒。
   void _onDownloadChanged() {
     notifyListeners();
+    final doneIds = MusicDownloadService.instance.tasks
+        .where((t) => t.state == DownloadState.done)
+        .map((t) => t.serverId)
+        .toSet();
+    _indexDoneSeen.removeWhere((id) => !doneIds.contains(id));
+    final freshDone = doneIds.difference(_indexDoneSeen);
+    if (freshDone.isNotEmpty) {
+      _indexDoneSeen.addAll(freshDone);
+      // 可能已经排着一个 30 秒的尾随定时器（下载中设的）—— 换成马上跑。
+      _indexRebuildTimer?.cancel();
+      _indexRebuildTimer = Timer(const Duration(milliseconds: 150), () {
+        _indexRebuildTimer = null;
+        if (!_disposed) unawaited(_rebuildLocalIndex());
+      });
+      return;
+    }
     _indexRebuildTimer ??= Timer(const Duration(seconds: 30), () {
       _indexRebuildTimer = null;
       if (!_disposed) unawaited(_rebuildLocalIndex());
@@ -1626,6 +1665,14 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   Timer? _indexRebuildTimer;
+
+  /// 已经为哪些下载任务安排过「下完立刻重建索引」，避免同一条反复触发。
+  final Set<String> _indexDoneSeen = <String>{};
+
+  /// 「本地已有」索引重建完成 → 重绘列表，让「已下载」标签跟着出现 / 消失。
+  void _onLocalIndexChanged() {
+    notifyListeners();
+  }
 
   /// 这首歌当前的下载任务（没有任务 / 本地曲目返回 null）。
   DownloadTask? downloadTaskOf(MusicTrack track) {
@@ -3135,6 +3182,7 @@ class MusicPlayerProvider extends ChangeNotifier {
     _devicesSub = null;
     // 下载服务是单例、活得比 provider 久：不摘监听的话旧 provider 会被它一直引用着。
     MusicDownloadService.instance.removeListener(_onDownloadChanged);
+    LocalTrackIndexService.instance.removeListener(_onLocalIndexChanged);
     MusicUploadService.instance.removeListener(_onUploadChanged);
     MusicUploadService.instance.onUploaded = null;
     _uploadRefreshTimer?.cancel();
