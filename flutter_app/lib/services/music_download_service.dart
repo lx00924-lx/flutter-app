@@ -1013,7 +1013,8 @@ class _DownloadFail implements Exception {
 // 1. **谁提供 URL**：`MusicApiService.instance.absoluteStreamUrl(track)`（带票据）。
 //    并把 `onRefreshTicket` 指向「重新拉 list、从新列表里找这条、返回新 URL」。
 // 2. **谁决定 targetDir**：设置里的 `musicDownloadPath`（空则用默认：
-//    Windows = 安装目录/music，Android = 系统 Music 目录）。
+//    Windows = 系统「音乐」目录/LxAI（Known Folder，2026-12-16 晚改），
+//    Android = 系统 Music 目录/lx）。
 // 3. **谁建监听**：`MusicPlayerProvider` 里 `addListener` 转发一次即可，
 //    或 UI 直接用 `AnimatedBuilder(animation: MusicDownloadService.instance)`。
 // ---------------------------------------------------------------------------

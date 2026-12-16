@@ -25,6 +25,7 @@ import '../services/music_library_service.dart';
 import '../services/music_notification_service.dart';
 import '../services/music_upload_service.dart';
 import '../services/music_widget_service.dart';
+import '../services/windows_known_folder_service.dart';
 import '../services/windows_music_hotkey_service.dart';
 import 'settings_provider.dart';
 
@@ -1712,8 +1713,20 @@ class MusicPlayerProvider extends ChangeNotifier {
   Future<void> _rebuildLocalIndex() async {
     try {
       final cacheDir = (await _cache.directory()).path;
+      final folders = List<String>.from(_library.loadFolders());
+      // Android：整个系统「音乐」目录都算本地已有（用户手动拷进去的也认），
+      // 下载子目录 `Music/lx` 在它里面（2026-12-16 晚）。Windows 只扫下载目录
+      // 和用户添加的文件夹 —— 系统「音乐」目录是用户的私人曲库，不该整棵认领。
+      if (!kIsWeb && Platform.isAndroid) {
+        const musicRoot = '/storage/emulated/0/Music';
+        final hasRoot = folders.any((f) =>
+            f.trim().replaceAll('\\', '/').toLowerCase().replaceAll(
+                RegExp(r'/+$'), '') ==
+            musicRoot.toLowerCase());
+        if (!hasRoot) folders.insert(0, musicRoot);
+      }
       await LocalTrackIndexService.instance.rebuild(
-        folders: _library.loadFolders(),
+        folders: folders,
         downloadDir: await _resolveDownloadDir(),
         excludeDir: cacheDir,
       );
@@ -1724,19 +1737,33 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   /// 下载目标目录：设置里的自定义值优先，否则用平台默认。
   ///
-  /// - Windows：安装目录下的 `music`。安装器逐文件覆盖、不删这个目录，升级不丢；
-  ///   卸载会删，这是所有者接受的代价。
-  /// - Android：系统公共 Music 目录，和 `MusicCacheService.exportToMusicFolder`
-  ///   用的是同一个路径（那边是私有常量，引用不到，只能在这里写同一个值）。
-  ///   那边**没有**单独做权限判断，依赖 App 已有的 MANAGE_EXTERNAL_STORAGE；
-  ///   这里照它，不另起一套。没权限时由下载服务报「写入失败」。
+  /// - Windows：系统「音乐」目录下的 `LxAI`（`FOLDERID_Music\LxAI`，2026-12-16 晚
+  ///   所有者拍板）。**不能**用 `%USERPROFILE%\Music` 拼 —— 用户可能在「属性 →
+  ///   位置」里把音乐目录重定向到别的盘；这里经 [WindowsKnownFolderService] 向
+  ///   runner 要 `SHGetKnownFolderPath(FOLDERID_Music)` 的真实路径。取不到（旧
+  ///   exe / 通道缺失）才回落到安装目录下的 `music`，并记日志。
+  ///   卸载器默认保留这个目录；只有用户勾选「同时删除下载的音乐」才会删。
+  /// - Android：系统公共 Music 目录下的 `lx` 子目录（和 Windows 的 `LxAI` 对齐）。
+  ///   扫描「本地已有」时另外扫**整个** Music 目录（见 [_rebuildLocalIndex]），
+  ///   所以以前下在 Music 根目录的歌照样认。
+  ///   写入**没有**单独做权限判断，依赖 App 已有的 MANAGE_EXTERNAL_STORAGE；
+  ///   没权限时由下载服务报「写入失败」。
   ///
   /// 自定义值会跟着设置上云（照 customDataPath 的做法），所以**必须**判断它是不是
   /// 本平台的绝对路径：电脑上设的 `D:\\歌` 同步到手机上，不能拿去当目录用。
   Future<String> _resolveDownloadDir() async {
     final custom = _settings.settings.musicDownloadPath.trim();
     if (custom.isNotEmpty && Directory(custom).isAbsolute) return custom;
-    if (!kIsWeb && Platform.isAndroid) return '/storage/emulated/0/Music';
+    if (!kIsWeb && Platform.isAndroid) return '/storage/emulated/0/Music/lx';
+    if (!kIsWeb && Platform.isWindows) {
+      final music = await WindowsKnownFolderService.instance.getMusicDirectory();
+      if (music != null && music.isNotEmpty) {
+        // Known Folder 一般不带末尾分隔符，保险起见先去一下再加。
+        final base = music.replaceAll(RegExp(r'[\\/]+$'), '');
+        return '$base${Platform.pathSeparator}LxAI';
+      }
+      debugPrint('[Music] 拿不到系统「音乐」目录，回落到安装目录下的 music');
+    }
     final exeDir = File(Platform.resolvedExecutable).parent.path;
     return '$exeDir${Platform.pathSeparator}music';
   }

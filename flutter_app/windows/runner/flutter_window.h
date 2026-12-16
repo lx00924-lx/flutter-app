@@ -37,6 +37,9 @@ class FlutterWindow : public Win32Window {
   // 同时处理前台窗口收到的 WM_APPCOMMAND，两条路都转发给 Dart 同一个命令。
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       music_hotkey_channel_;
+  // 系统 Known Folder 查询（2026-12-16 晚）：getMusicDirectory。
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      platform_paths_channel_;
   bool music_hotkeys_registered_[4] = {false, false, false, false};
   ULONGLONG music_hotkey_last_[4] = {0, 0, 0, 0};
 

@@ -215,8 +215,10 @@ class MusicCacheService {
   ///
   /// 返回落地文件的绝对路径；没缓存 / 写不进去时返回 null 并说明原因。
   /// ⚠️ 不自己造目录树，也不用 MediaStore —— 那需要额外的权限与 API 分支；
-  ///    `/storage/emulated/0/Music` 在给了 MANAGE_EXTERNAL_STORAGE 的机器上
+  ///    `/storage/emulated/0/Music/lx` 在给了 MANAGE_EXTERNAL_STORAGE 的机器上
   ///    直接可写（App 里已经有这个权限，见 bridge_script_helper 的同款做法）。
+  ///    （2026-12-16 晚：和 `MusicPlayerProvider._resolveDownloadDir` 的默认
+  ///    下载目录对齐，从 Music 根目录挪进 `lx` 子目录。）
   Future<({String? path, String? error})> exportToMusicFolder(
       MusicTrack track) async {
     // 这个路径是 Android 的公共音乐目录。Windows 上没这条路径，而且那边本来
@@ -253,7 +255,7 @@ class MusicCacheService {
     }
   }
 
-  static const String _publicMusicDir = '/storage/emulated/0/Music';
+  static const String _publicMusicDir = '/storage/emulated/0/Music/lx';
 
   /// 给文件起个能看懂的名字：`歌手 - 歌名.mp3`，没有歌手就只用歌名。
   ///

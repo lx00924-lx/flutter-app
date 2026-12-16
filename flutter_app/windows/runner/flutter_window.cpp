@@ -1,5 +1,7 @@
 #include "flutter_window.h"
 
+#include <shlobj.h>
+
 #include <optional>
 #include <string>
 
@@ -27,6 +29,37 @@ constexpr const char* kMusicHotkeyCommands[4] = {
 constexpr const char* kMusicHotkeyNames[4] = {
     "playPause", "next", "previous", "stop",
 };
+
+// 系统 Known Folder 查询（2026-12-16 晚）。
+//
+// 为什么不让 Dart 拼 `%USERPROFILE%\Music`：用户可能在「属性 → 位置」里把
+// 「音乐」重定向到别的盘，环境变量还停在 C:\Users\<name>。这里用
+// SHGetKnownFolderPath(FOLDERID_Music) 拿系统真实位置，跟资源管理器一致。
+constexpr const char* kPlatformPathsChannel = "com.lx.app/platform_paths";
+
+std::wstring KnownFolderPath(REFKNOWNFOLDERID id) {
+  PWSTR raw = nullptr;
+  const HRESULT hr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &raw);
+  if (FAILED(hr) || raw == nullptr) {
+    if (raw) CoTaskMemFree(raw);
+    return L"";
+  }
+  std::wstring path(raw);
+  CoTaskMemFree(raw);
+  return path;
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+  if (w.empty()) return std::string();
+  const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(),
+                                    static_cast<int>(w.size()), nullptr, 0,
+                                    nullptr, nullptr);
+  if (n <= 0) return std::string();
+  std::string out(static_cast<size_t>(n), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                      out.data(), n, nullptr, nullptr);
+  return out;
+}
 
 }  // namespace
 
@@ -75,6 +108,27 @@ bool FlutterWindow::OnCreate() {
       });
   RegisterMusicHotkeys();
 
+  // 给 Dart 查系统「音乐」目录（下载目录 = 它下面的 LxAI）。
+  platform_paths_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), kPlatformPathsChannel,
+          &flutter::StandardMethodCodec::GetInstance());
+  platform_paths_channel_->SetMethodCallHandler(
+      [](const flutter::MethodCall<flutter::EncodableValue>& call,
+         std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+             result) {
+        if (call.method_name() == "getMusicDirectory") {
+          const std::wstring dir = KnownFolderPath(FOLDERID_Music);
+          if (dir.empty()) {
+            result->Error("KNOWN_FOLDER_FAILED", "拿不到系统「音乐」目录");
+          } else {
+            result->Success(flutter::EncodableValue(WideToUtf8(dir)));
+          }
+        } else {
+          result->NotImplemented();
+        }
+      });
+
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -92,6 +146,7 @@ bool FlutterWindow::OnCreate() {
 void FlutterWindow::OnDestroy() {
   UnregisterMusicHotkeys();
   music_hotkey_channel_ = nullptr;
+  platform_paths_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
