@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 import '../services/lyrics_service.dart';
@@ -37,7 +39,12 @@ class LyricsView extends StatefulWidget {
   /// 当前播放位置。**必须来自真实播放器**，不要自己造。
   final Duration position;
 
-  /// 点某一行跳过去。传 null 表示只读（桌面歌词那种场景就不给点）。
+  /// 「从这一句开始播放」：传给右侧播放按钮的回调（2026-12-16 晚新交互）。
+  ///
+  /// ⚠️ **不再是「点歌词行就跳过去」** —— 单击歌词行原样冒泡给外层
+  /// （`_LyricsScreen` 的 GestureDetector 会返回沉浸页）。只有用户手动把歌词
+  /// 滚到某处（浏览模式）后，那一行右侧出现播放按钮，点按钮才以该行
+  /// [LyricLine.start] 调这里。传 null 表示只读，不显示该按钮。
   final ValueChanged<Duration>? onSeek;
 
   final String? emptyPlaceholder;
@@ -58,12 +65,14 @@ class _LyricsViewState extends State<LyricsView> {
   /// 正在手动翻的页面拽回去（列表页那条「别抢用户正在翻历史」同一个道理）。
   int _lastScrolledIndex = -1;
 
-  /// 用户手动滚动后，暂时不自动跟随。
+  /// 用户手动翻歌词后进入浏览模式：不自动跟随当前播放行（2026-12-16 晚）。
   ///
-  /// 不加这个的话：手指往上翻两句看看后面唱什么，下一帧就被拽回当前行，
-  /// 根本翻不动。三秒没有手动操作就恢复跟随。
-  bool _userScrolling = false;
-  DateTime _lastUserScrollAt = DateTime.fromMillisecondsSinceEpoch(0);
+  /// 浏览模式期间，播放行变化也不会把用户拽回去；右侧出现「从这句播放」按钮。
+  /// **3 秒无操作**自动回到当前播放行并恢复跟随（所有者 2026-12-16 晚更正为 3s）。
+  bool _browsing = false;
+  int _browseIndex = -1;
+  Timer? _browseTimer;
+  static const Duration _browseResumeAfter = Duration(seconds: 3);
 
   /// 一行大概多高（含 padding）。自动滚动按它估位置 ——
   /// 用 `RenderBox` 精确测每行代价太大，而歌词行高是均匀的。
@@ -96,7 +105,10 @@ class _LyricsViewState extends State<LyricsView> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.lyrics != widget.lyrics) {
       _lastScrolledIndex = -1;
-      _userScrolling = false;
+      _browseTimer?.cancel();
+      _browseTimer = null;
+      _browsing = false;
+      _browseIndex = -1;
       // 换了歌词（切歌）也要立刻定位，理由同上。
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -137,25 +149,70 @@ class _LyricsViewState extends State<LyricsView> {
   int get _activeIndex => activeLyricIndex(widget.lyrics, widget.position);
 
   void _followIfNeeded() {
+    // 用户正在翻的地方，播放进度每换一句都不许把视图拽回去。
+    if (_browsing) return;
     final idx = _activeIndex;
     if (idx < 0 || idx == _lastScrolledIndex) return;
     _lastScrolledIndex = idx;
-
-    if (_userScrolling &&
-        DateTime.now().difference(_lastUserScrollAt) <
-            const Duration(seconds: 3)) {
-      return;
-    }
-    _userScrolling = false;
-
     if (!_controller.hasClients) return;
     // 把当前行滚到视口中线附近，而不是顶端 —— 唱着的那句在中间，
     // 上下都有照应，比贴顶好看，也不用每行都跳一屏。
     _jumpToActive(animate: true);
   }
 
+  /// 用户手动翻歌词（触摸拖动 / 鼠标滚轮）→ 进入浏览模式并重新计时。
+  ///
+  /// 计时器是单独的：不能只在「播放行变了」才检查 —— 用户停在两句之间不动、
+  /// 或者歌暂停时播放行根本不变，旧逻辑就永远不会恢复跟随。
+  void _markUserBrowsing() {
+    if (!mounted) return;
+    _browseTimer?.cancel();
+    _browseTimer = Timer(_browseResumeAfter, _resumeFollowing);
+    if (!_browsing) setState(() => _browsing = true);
+    _syncBrowseIndex();
+  }
+
+  /// 浏览模式下，视口中线对着哪一句。列表行高固定（[_extent]），
+  /// 顶部还有 `_extent * 3` 的留白 —— 算索引时都要扣掉。
+  void _syncBrowseIndex() {
+    if (!_controller.hasClients) return;
+    final lines = widget.lyrics.lines;
+    if (lines.isEmpty) return;
+    final pos = _controller.position;
+    final raw = (pos.pixels +
+            pos.viewportDimension / 2 -
+            _extent * 3 -
+            _extent / 2) /
+        _extent;
+    final idx = raw.round().clamp(0, lines.length - 1).toInt();
+    if (idx != _browseIndex) setState(() => _browseIndex = idx);
+  }
+
+  /// 回到当前播放行并恢复自动跟随：3 秒无操作自动调，点右侧播放按钮也调。
+  void _resumeFollowing() {
+    _browseTimer?.cancel();
+    _browseTimer = null;
+    if (!mounted) return;
+    if (_browsing || _browseIndex != -1) {
+      setState(() {
+        _browsing = false;
+        _browseIndex = -1;
+      });
+    }
+    _jumpToActive(animate: true);
+  }
+
+  /// 右侧播放按钮：从视口中线那句开始播放；之后恢复跟随。
+  void _playFromBrowseLine() {
+    final lines = widget.lyrics.lines;
+    if (_browseIndex < 0 || _browseIndex >= lines.length) return;
+    widget.onSeek?.call(lines[_browseIndex].start);
+    _resumeFollowing();
+  }
+
   @override
   void dispose() {
+    _browseTimer?.cancel();
     _controller.dispose();
     super.dispose();
   }
@@ -184,73 +241,158 @@ class _LyricsViewState extends State<LyricsView> {
 
     final active = _activeIndex;
     final baseSize = widget.compact ? 14.0 : 17.0;
+    final browseLine = (_browsing &&
+            widget.onSeek != null &&
+            _browseIndex >= 0 &&
+            _browseIndex < lines.length)
+        ? lines[_browseIndex]
+        : null;
 
-    return NotificationListener<ScrollNotification>(
-      onNotification: (n) {
-        // 只认「用户拖出来的」通知。程序自己 animateTo 也会发 ScrollUpdate，
-        // 不筛的话自动跟随会被自己误判成用户操作，然后就不跟了。
-        if (n is ScrollStartNotification && n.dragDetails != null) {
-          _userScrolling = true;
-          _lastUserScrollAt = DateTime.now();
-        } else if (n is ScrollUpdateNotification && n.dragDetails != null) {
-          _lastUserScrollAt = DateTime.now();
-        } else if (n is ScrollEndNotification && _userScrolling) {
-          _lastUserScrollAt = DateTime.now();
-        }
-        return false;
-      },
-      child: ListView.builder(
-        controller: _controller,
-        // 上下留白：让第一行和最后一行也能滚到中间来。
-        padding: EdgeInsets.symmetric(vertical: _extent * 3),
-        itemExtent: _extent,
-        itemCount: lines.length,
-        itemBuilder: (context, i) {
-          final line = lines[i];
-          final isActive = i == active;
-          final distance = (i - (active < 0 ? 0 : active)).abs().toDouble();
+    return LayoutBuilder(
+      builder: (context, constraints) => Stack(
+        children: [
+          Positioned.fill(
+            child: Listener(
+              // 鼠标滚轮不产生 dragDetails，单独从 pointer signal 认。
+              onPointerSignal: (event) {
+                if (event is PointerScrollEvent) _markUserBrowsing();
+              },
+              child: NotificationListener<ScrollNotification>(
+                onNotification: (n) {
+                  // 只认「用户拖出来的」通知。程序自己 animateTo 也会发 ScrollUpdate，
+                  // 不筛的话自动跟随会被自己误判成用户操作，然后就不跟了。
+                  if ((n is ScrollStartNotification &&
+                          n.dragDetails != null) ||
+                      (n is ScrollUpdateNotification &&
+                          n.dragDetails != null)) {
+                    _markUserBrowsing();
+                  } else if (n is ScrollUpdateNotification && _browsing) {
+                    // 鼠标滚轮 / 惯性滑行的帧没有 dragDetails，仍要更新
+                    // 视口中线对着哪一句（右侧播放按钮跟着它走）。
+                    _syncBrowseIndex();
+                  }
+                  return false;
+                },
+                child: ListView.builder(
+                  controller: _controller,
+                  // 上下留白：让第一行和最后一行也能滚到中间来。
+                  padding: EdgeInsets.symmetric(vertical: _extent * 3),
+                  itemExtent: _extent,
+                  itemCount: lines.length,
+                  itemBuilder: (context, i) {
+                    final line = lines[i];
+                    final isActive = i == active;
+                    final isBrowse = _browsing && i == _browseIndex;
+                    final distance =
+                        (i - (active < 0 ? 0 : active)).abs().toDouble();
 
-          // 离当前行越远越淡 —— 不做渐变到 0，否则远处歌词看不见会像空的。
-          final opacity = isActive
-              ? 1.0
-              : math.max(0.28, 0.72 - distance * 0.10).toDouble();
+                    // 离当前行越远越淡 —— 不做渐变到 0，否则远处歌词看不见会像空的。
+                    final opacity = isActive
+                        ? 1.0
+                        : math.max(0.28, 0.72 - distance * 0.10).toDouble();
 
-          return GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: widget.onSeek == null
-                ? null
-                : () => widget.onSeek!(line.start),
-            child: Center(
-              child: Padding(
-                padding: EdgeInsets.symmetric(horizontal: widget.compact ? 8 : 20),
-                child: isActive && line.hasWords
-                    ? _WordHighlightLine(
-                        line: line,
-                        position: widget.position,
-                        fontSize: baseSize,
-                        accent: accent,
-                        textAlign: widget.textAlign,
-                      )
-                    : Text(
-                        line.text.isEmpty ? '· · ·' : line.text,
-                        textAlign: widget.textAlign,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: baseSize,
-                          height: 1.3,
-                          fontWeight:
-                              isActive ? FontWeight.w700 : FontWeight.w400,
-                          color: isActive
-                              ? accent
-                              : AppColors.secondary(context)
-                                  .withValues(alpha: opacity),
-                        ),
+                    // ⚠️ 这里**不放 GestureDetector**（2026-12-16 晚）：
+                    // 单击歌词行要冒泡到外层歌词页的 GestureDetector → 返回沉浸页。
+                    // 从某句播放只走右侧那个按钮（browse 模式才出现）。
+                    return Center(
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(
+                            horizontal: widget.compact ? 8 : 20),
+                        child: isActive && line.hasWords
+                            ? _WordHighlightLine(
+                                line: line,
+                                position: widget.position,
+                                fontSize: baseSize,
+                                accent: accent,
+                                textAlign: widget.textAlign,
+                              )
+                            : Text(
+                                line.text.isEmpty ? '· · ·' : line.text,
+                                textAlign: widget.textAlign,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: baseSize,
+                                  height: 1.3,
+                                  fontWeight: isActive || isBrowse
+                                      ? FontWeight.w700
+                                      : FontWeight.w400,
+                                  color: isActive
+                                      ? accent
+                                      : (isBrowse
+                                          ? Theme.of(context)
+                                              .colorScheme
+                                              .onSurface
+                                          : AppColors.secondary(context)
+                                              .withValues(alpha: opacity)),
+                                ),
+                              ),
                       ),
+                    );
+                  },
+                ),
               ),
             ),
-          );
-        },
+          ),
+          if (browseLine != null) ...[
+            // 右边播放按钮：从视口中线这句开始播（2026-12-16 晚，类网易云）。
+            // 位置固定在视口纵向中线；对应的行就是 _browseIndex（同一个中线）。
+            Positioned(
+              right: 4,
+              top: math.max(0.0, constraints.maxHeight / 2 - 22),
+              child: _BrowsePlayButton(
+                time: browseLine.start,
+                accent: accent,
+                onPressed: _playFromBrowseLine,
+              ),
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 8,
+              child: IgnorePointer(
+                child: Center(
+                  child: Text(
+                    '3 秒无操作自动回到当前播放',
+                    style: TextStyle(fontSize: 11, color: AppColors.faint(context)),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// 浏览歌词时右侧那颗「从此句播放」按钮。带时间 tooltip 方便确认是哪一句。
+class _BrowsePlayButton extends StatelessWidget {
+  const _BrowsePlayButton({
+    required this.time,
+    required this.accent,
+    required this.onPressed,
+  });
+
+  final Duration time;
+  final Color accent;
+  final VoidCallback onPressed;
+
+  String _fmt(Duration d) {
+    final m = d.inMinutes.remainder(100).toString().padLeft(2, '0');
+    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: accent.withValues(alpha: 0.14),
+      shape: const CircleBorder(),
+      child: IconButton(
+        tooltip: '从 ${_fmt(time)} 播放',
+        icon: Icon(Icons.play_arrow_rounded, color: accent),
+        onPressed: onPressed,
       ),
     );
   }

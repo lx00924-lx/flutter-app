@@ -1200,6 +1200,9 @@ class _QueueSheet extends StatelessWidget {
 /// 2026-12-01 从 `_MusicScreenState` 的方法提成顶层函数：大播放器挪进详情页之后，
 /// 用户在详情页听歌想开歌词，原来得先返回主页面 —— 那正是「多一层页面 =
 /// 多一次返回」的代价，不该让高频操作（看歌词）承担。
+// 2026-12-16 晚：沉浸页右上角歌词按钮已按所有者要求移除；整屏歌词仍由沉浸页
+// 单击进入，这份旧的底部面板 / 入口先原样保留（含注释），不接线。
+// ignore: unused_element
 Future<void> _openLyricsSheet(BuildContext context) async {
   final player = context.read<MusicPlayerProvider>();
   await showModalBottomSheet<void>(
@@ -1319,7 +1322,10 @@ class _LyricsSheet extends StatelessWidget {
               lyrics: player.lyrics,
               // 时钟用真实播放位置。暂停时它不动，歌词也就停住 —— 这是对的。
               position: player.position,
-              onSeek: player.seek,
+              onSeek: (at) async {
+                await player.seek(at);
+                await player.play();
+              },
               emptyPlaceholder:
                   '这首歌还没有歌词。\n点右上角文件夹图标导入一个 .lrc 文件；\n也可以把同名 .lrc 放在音频旁边，再点刷新。',
             ),
@@ -3521,7 +3527,7 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
                     children: [
                       Opacity(
                         opacity: uiOpacity,
-                        child: _topBar(context, player, isDark, screenW),
+                        child: _topBar(context),
                       ),
                       // 大封面区（PageView 左右滑动切歌）
                       //
@@ -3651,56 +3657,29 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
     );
   }
 
-  Widget _topBar(
-    BuildContext context,
-    MusicPlayerProvider player,
-    bool isDark,
-    double screenW,
-  ) {
+  /// 沉浸页顶栏。2026-12-16 晚所有者要求：去掉顶上的「云端/歌单」来源文字
+  /// 和右上角歌词按钮 —— 只留左上角收起箭头，进来就是专注看歌词/封面。
+  Widget _topBar(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(4, 4, 4, 0),
-      child: Row(
-        children: [
-          IconButton(
-            tooltip: '收起',
-            icon: const Icon(Icons.keyboard_arrow_down, size: 28),
-            // ⚠️ 2026-12-02：这里原来写的是 `Navigator.pop(context)` ——
-            // 浮层模式下它根本没有中间路由可 pop，按下去会把**整个音乐页**弹掉。
-            // 和下滑收起走同一条路：有 onCollapseTap 就交给它，没有（二级页那种
-            // 还走路由的场景）才真的 pop。
-            onPressed: () {
-              final collapse = widget.onCollapseTap;
-              if (collapse != null) {
-                collapse();
-              } else {
-                Navigator.pop(context);
-              }
-            },
-          ),
-          const Spacer(),
-          // 队列来源（「歌单：喜欢」「文件夹：周杰伦」），没有就不显示。
-          if (player.queueLabel.isNotEmpty)
-            Flexible(
-              child: Text(
-                player.queueLabel,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12,
-                  color: isDark ? Colors.white60 : Colors.black54,
-                ),
-              ),
-            ),
-          const Spacer(),
-          Builder(
-            builder: (ctx) => IconButton(
-              tooltip: '歌词',
-              icon: const Icon(Icons.lyrics_outlined),
-              onPressed:
-                  player.lyrics.isEmpty ? null : () => _openLyricsSheet(ctx),
-            ),
-          ),
-        ],
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: IconButton(
+          tooltip: '收起',
+          icon: const Icon(Icons.keyboard_arrow_down, size: 28),
+          // ⚠️ 2026-12-02：这里原来写的是 `Navigator.pop(context)` ——
+          // 浮层模式下它根本没有中间路由可 pop，按下去会把**整个音乐页**弹掉。
+          // 和下滑收起走同一条路：有 onCollapseTap 就交给它，没有（二级页那种
+          // 还走路由的场景）才真的 pop。
+          onPressed: () {
+            final collapse = widget.onCollapseTap;
+            if (collapse != null) {
+              collapse();
+            } else {
+              Navigator.pop(context);
+            }
+          },
+        ),
       ),
     );
   }
@@ -4599,12 +4578,15 @@ class _MiniPlayerDragAreaState extends State<_MiniPlayerDragArea> {
 /// ## 布局
 ///
 /// 顶栏：收起箭头 + 歌名/歌手（两行，居中）。
-/// 中间：整块歌词，当前行高亮、上下渐隐（复用 [LyricsView]，它本来就按
-/// 播放位置滚动、点某行能 seek）。
+/// 中间：整块歌词，当前行高亮、上下渐隐（复用 [LyricsView]，它按播放位置滚动）。
 /// 底部：**不留控制条** —— 他要求「很多按钮功能我用不到，不用必须和他一样多」，
 /// 而这时候音乐在沉浸页上已经能暂停/切歌，进歌词屏就是纯看词。
 ///
-/// 点击歌词行仍然会 seek（`LyricsView.onSeek`），这是他在 2026-12-01 定的行为。
+/// 2026-12-16 晚改成类网易云的新交互（他明确推翻旧的「点歌词就播放」）：
+///   - **单击歌词 / 空白处** → 返回沉浸页，不再从那一句播放；
+///   - 手动翻歌词后停在某处 → 暂停自动跟随，右侧出现「从此句播放」按钮，
+///     点它才 seek 到那一句并播放；
+///   - 翻动后 **3 秒无操作**自动回到当前播放进度并恢复跟随（他先说 3m，随即更正 3s）。
 class _LyricsScreen extends StatelessWidget {
   const _LyricsScreen({this.onCollapse});
 
@@ -4632,10 +4614,10 @@ class _LyricsScreen extends StatelessWidget {
       backgroundColor: isDark ? const Color(0xFF0B1220) : const Color(0xFFF8FAFC),
       body: SafeArea(
         child: GestureDetector(
-          // 单击任意空白处回沉浸页。`behavior: opaque` 是必须的 ——
-          // 否则点在没有子控件覆盖的地方（行与行之间的空隙）不触发，
-          // 用户会觉得"点了没反应"。`LyricsView` 自己要处理点击行跳转，
-          // 它在手势竞技场里先拿到，不会被这里抢走。
+          // 单击任意空白处或歌词行都回沉浸页（2026-12-16 晚）。
+          // `behavior: opaque` 是必须的 —— 否则点在没有子控件覆盖的地方
+          // （行与行之间的空隙）不触发，用户会觉得"点了没反应"。
+          // `LyricsView` 2026-12-16 起**不再**给歌词行挂点击 seek，点击会原样冒泡到这里。
           behavior: HitTestBehavior.opaque,
           onTap: () => Navigator.of(context).maybePop(),
           child: Column(
@@ -4701,7 +4683,12 @@ class _LyricsScreen extends StatelessWidget {
                   : LyricsView(
                       lyrics: player.lyrics,
                       position: player.position,
-                      onSeek: player.seek,
+                      // 2026-12-16 晚：只有右侧「从此句播放」按钮才调它；
+                      // 单击歌词行留给外层 GestureDetector → 返回沉浸页。
+                      onSeek: (at) async {
+                        await player.seek(at);
+                        await player.play();
+                      },
                       emptyPlaceholder: '暂时没有歌词请添加歌词文件',
                     ),
             ),
