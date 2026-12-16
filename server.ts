@@ -6476,14 +6476,15 @@ async function startServer() {
       if (find(id)) throw new MusicPlaylistOpError(409, "歌单已存在，请刷新后重试");
       const name = clean(body?.name, 60);
       if (!name) throw new MusicPlaylistOpError(400, "歌单名称不能为空");
-      if (!Array.isArray(body?.trackIds)) throw new MusicPlaylistOpError(400, "歌单不能为空");
+      // 2026-12-16 晚：新建歌单不再挑歌（先建空歌单，再在歌单详情里「选择音乐」添加）。
+      // 所以这里允许 trackIds 为空 / 不传；原先「空歌单 400」的守卫随之删除。
+      const rawTrackIds = Array.isArray(body?.trackIds) ? body.trackIds : [];
       const ids: string[] = [];
-      for (const k of body.trackIds) {
+      for (const k of rawTrackIds) {
         if (ids.length >= 5000) throw new MusicPlaylistOpError(400, "歌单曲目过多");
         const key = clean(k, 320);
         if (key && key !== "null" && !ids.includes(key)) ids.push(key);
       }
-      if (ids.length === 0) throw new MusicPlaylistOpError(400, "歌单不能为空");
       const titles: Record<string, string> = {};
       if (body?.trackTitles && typeof body.trackTitles === "object" && !Array.isArray(body.trackTitles)) {
         for (const k of ids) {

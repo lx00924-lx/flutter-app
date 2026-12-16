@@ -2660,16 +2660,10 @@ class _PlaylistCoverState extends State<_PlaylistCover> {
       );
 }
 
-/// 新建歌单：填名字 + 挑歌。
+/// 新建歌单：**只填名字**（2026-12-16 晚所有者改规矩）。
 ///
-/// ## 用户 2026-12-01 明确要的两条
-///
-/// > 「新建歌单**不加占位符**，**没有内容不允许点击确认**」
-///
-/// - 「不加占位符」= 名字框不要预填「新建歌单」这种假名字让用户去删，
-///   一开始就是空的 + hint。
-/// - 「没内容不许确认」= 名字空**或**一首歌都没选时，确认按钮 disabled。
-///   数据层 `createPlaylist` 里还有第二道守卫（别处调进来也漏不掉）。
+/// 旧要求「没有内容不允许确认」已作废：现在建的是空歌单，之后进歌单详情点
+/// 「选择音乐」往里面加。名字框仍不预填占位名（不加占位符那条照旧）。
 class _CreatePlaylistScreen extends StatefulWidget {
   const _CreatePlaylistScreen();
 
@@ -2679,7 +2673,6 @@ class _CreatePlaylistScreen extends StatefulWidget {
 
 class _CreatePlaylistScreenState extends State<_CreatePlaylistScreen> {
   final _nameCtrl = TextEditingController();
-  final _selected = <String>{};
   bool _saving = false;
 
   @override
@@ -2688,9 +2681,8 @@ class _CreatePlaylistScreenState extends State<_CreatePlaylistScreen> {
     super.dispose();
   }
 
-  /// 确认按钮能不能点：名字非空 **且** 至少选了一首。
-  bool get _canConfirm =>
-      _nameCtrl.text.trim().isNotEmpty && _selected.isNotEmpty && !_saving;
+  /// 确认按钮能不能点：只要名字非空（2026-12-16 晚起不再要求先选歌）。
+  bool get _canConfirm => _nameCtrl.text.trim().isNotEmpty && !_saving;
 
   Future<void> _confirm() async {
     if (!_canConfirm) return;
@@ -2698,18 +2690,18 @@ class _CreatePlaylistScreenState extends State<_CreatePlaylistScreen> {
     final player = context.read<MusicPlayerProvider>();
     final created = await player.createPlaylist(
       name: _nameCtrl.text,
-      trackIds: _selected.toList(),
+      trackIds: const [],
     );
     if (!mounted) return;
     setState(() => _saving = false);
     if (created == null) {
-      // 空内容/空名字（理论上 UI 已经挡住），或服务器操作失败（离线等）。
-      // 后者必须把真实原因说出来，不能一律报「歌单不能为空」。
+      // 空名字（理论上 UI 已经挡住），或服务器操作失败（离线等）。
+      // 失败必须把真实原因说出来，不能一律报「请填写歌单名称」。
       final failure = player.takePlaylistNotice();
       ScaffoldMessenger.of(context)
         ..clearSnackBars()
         ..showSnackBar(SnackBar(
-          content: Text(failure ?? '歌单不能为空'),
+          content: Text(failure ?? '请填写歌单名称'),
           duration: Duration(seconds: failure != null ? 10 : 2),
         ));
       return;
@@ -2719,10 +2711,7 @@ class _CreatePlaylistScreenState extends State<_CreatePlaylistScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final player = context.watch<MusicPlayerProvider>();
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final local = player.localTracks;
-    final cloud = player.serverTracks;
 
     return Scaffold(
       appBar: AppBar(
@@ -2752,66 +2741,156 @@ class _CreatePlaylistScreenState extends State<_CreatePlaylistScreen> {
             ),
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
-            child: Row(
-              children: [
-                Text(
-                  '选歌（已选 ${_selected.length} 首）',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: isDark ? Colors.white60 : Colors.black54,
-                  ),
-                ),
-              ],
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+            child: Text(
+              '创建后进入歌单，点「选择音乐」往里面加歌。',
+              style: TextStyle(
+                fontSize: 13,
+                color: isDark ? Colors.white60 : Colors.black54,
+              ),
             ),
-          ),
-          Expanded(
-            child: (local.isEmpty && cloud.isEmpty)
-                ? const Center(child: Text('曲库是空的，先导入音乐'))
-                : ListView(
-                    children: [
-                      if (cloud.isNotEmpty) ...[
-                        _sectionLabel('云端'),
-                        ...cloud.map(_tile),
-                      ],
-                      if (local.isNotEmpty) ...[
-                        _sectionLabel('本地'),
-                        ...local.map(_tile),
-                      ],
-                    ],
-                  ),
           ),
         ],
       ),
     );
   }
+}
 
-  Widget _sectionLabel(String text) => Padding(
-        padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
-        child: Text(
-          text,
-          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-        ),
+/// 「选择音乐」：把曲库里的歌加到指定歌单（2026-12-16 晚新增）。
+///
+/// 新建歌单不再挑歌，所以进歌单详情后由这里多选添加。每选一首加一首 =
+/// 一条服务器操作（[MusicPlayerProvider.addTrackToPlaylist]）；中途失败立刻停，
+/// 把真因弹出来（已加成功的那些保留），不假装后面的也加上了。
+class _AddTracksToPlaylistScreen extends StatefulWidget {
+  const _AddTracksToPlaylistScreen({required this.playlistId});
+
+  final String playlistId;
+
+  @override
+  State<_AddTracksToPlaylistScreen> createState() =>
+      _AddTracksToPlaylistScreenState();
+}
+
+class _AddTracksToPlaylistScreenState
+    extends State<_AddTracksToPlaylistScreen> {
+  final _selected = <String>{};
+  bool _saving = false;
+
+  Future<void> _confirm(MusicPlayerProvider player) async {
+    if (_saving || _selected.isEmpty) return;
+    setState(() => _saving = true);
+    var added = 0;
+    String? failure;
+    for (final id in _selected.toList()) {
+      final ok = await player.addTrackToPlaylist(widget.playlistId, id);
+      if (!ok) {
+        failure = player.takePlaylistNotice() ?? '添加失败';
+        break;
+      }
+      added++;
+      _selected.remove(id);
+    }
+    if (!mounted) return;
+    setState(() => _saving = false);
+    if (failure != null) {
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(
+          content: Text(added > 0 ? '已添加 $added 首，后续失败：$failure' : failure),
+          duration: const Duration(seconds: 10),
+        ));
+      return;
+    }
+    if (added > 0) Navigator.pop(context, added);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final player = context.watch<MusicPlayerProvider>();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final playlist = player.playlistById(widget.playlistId);
+    if (playlist == null) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('选择音乐')),
+        body: const Center(child: Text('这个歌单已经不在了')),
       );
+    }
+    final local = player.localTracks;
+    final cloud = player.serverTracks;
 
-  Widget _tile(MusicTrack t) {
-    final checked = _selected.contains(t.id);
-    return CheckboxListTile(
-      dense: true,
-      value: checked,
-      title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-      subtitle: Text(
-        t.isServer ? '云端' : (t.folderName.isEmpty ? '本地' : t.folderName),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
+    Widget sectionLabel(String text) => Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+          child: Text(
+            text,
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+          ),
+        );
+
+    Widget tile(MusicTrack t) {
+      final already = player.isTrackInPlaylist(playlist, t);
+      final checked = already || _selected.contains(t.id);
+      final source = t.isServer ? '云端' : (t.folderName.isEmpty ? '本地' : t.folderName);
+      return CheckboxListTile(
+        dense: true,
+        value: checked,
+        title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        subtitle: Text(
+          already ? '$source · 已在歌单里' : source,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        onChanged: (already || _saving)
+            ? null
+            : (v) => setState(() {
+                  if (v == true) {
+                    _selected.add(t.id);
+                  } else {
+                    _selected.remove(t.id);
+                  }
+                }),
+      );
+    }
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('选择音乐'),
+        actions: [
+          TextButton(
+            onPressed: (_selected.isNotEmpty && !_saving)
+                ? () => _confirm(player)
+                : null,
+            child: Text(_saving
+                ? '添加中…'
+                : (_selected.isEmpty ? '添加' : '添加（${_selected.length}）')),
+          ),
+        ],
       ),
-      onChanged: (v) => setState(() {
-        if (v == true) {
-          _selected.add(t.id);
-        } else {
-          _selected.remove(t.id);
-        }
-      }),
+      body: (local.isEmpty && cloud.isEmpty)
+          ? const Center(child: Text('曲库是空的，先导入音乐'))
+          : ListView(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 2),
+                  child: Text(
+                    '要加到「${playlist.name}」的歌',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: isDark ? Colors.white60 : Colors.black54,
+                    ),
+                  ),
+                ),
+                if (cloud.isNotEmpty) ...[
+                  sectionLabel('云端'),
+                  ...cloud.map(tile),
+                ],
+                if (local.isNotEmpty) ...[
+                  sectionLabel('本地'),
+                  ...local.map(tile),
+                ],
+              ],
+            ),
     );
   }
 }
@@ -2846,6 +2925,11 @@ class _PlaylistDetailScreen extends StatelessWidget {
       appBar: AppBar(
         title: Text(playlist.name, maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
+          IconButton(
+            tooltip: '选择音乐',
+            icon: const Icon(Icons.playlist_add),
+            onPressed: () => _addMusic(context, player, playlist),
+          ),
           IconButton(
             tooltip: '播放全部',
             icon: const Icon(Icons.play_circle_outline),
@@ -2910,14 +2994,25 @@ class _PlaylistDetailScreen extends StatelessWidget {
           ? Center(
               child: Padding(
                 padding: const EdgeInsets.all(32),
-                child: Text(
-                  playlist.trackIds.isEmpty
-                      ? '这个歌单还是空的'
-                      : '这个歌单里的歌都不在了（可能被删了）',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: isDark ? Colors.white60 : Colors.black54,
-                  ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      playlist.trackIds.isEmpty
+                          ? '这个歌单还是空的'
+                          : '这个歌单里的歌都不在了（可能被删了）',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: isDark ? Colors.white60 : Colors.black54,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton.icon(
+                      onPressed: () => _addMusic(context, player, playlist),
+                      icon: const Icon(Icons.playlist_add),
+                      label: const Text('选择音乐'),
+                    ),
+                  ],
                 ),
               ),
             )
@@ -2959,6 +3054,24 @@ class _PlaylistDetailScreen extends StatelessWidget {
               },
             ),
     );
+  }
+
+  /// 打开「选择音乐」并把选中的歌逐首加到当前歌单，2026-12-16 晚新增。
+  Future<void> _addMusic(
+    BuildContext context,
+    MusicPlayerProvider player,
+    MusicPlaylist p,
+  ) async {
+    final added = await Navigator.push<int>(
+      context,
+      MaterialPageRoute<int>(
+        builder: (_) => _AddTracksToPlaylistScreen(playlistId: p.id),
+      ),
+    );
+    if (added == null || !context.mounted) return;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(content: Text('已添加 $added 首到「${p.name}」')));
   }
 
   /// 选一首歌当歌单封面（2026-12-04 用户要的功能）。
@@ -3762,13 +3875,145 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
 
   /// 沉浸页下方那排工具按钮（用户 2026-12-02）。
   ///
+  void _showMoreSnack(String message, {int seconds = 4}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Text(message),
+        duration: Duration(seconds: seconds),
+      ));
+  }
+
+  /// 右下角「…」的功能面板（2026-12-16 晚起不再是占位）。
+  ///
+  /// 所有者要求的三项：添加到歌单（选一个已有歌单）、上传歌词到云端
+  /// （云端没有这首歌就直说不能上传）、上传歌词到本地（从本机选 `.lrc`，
+  /// 只在这台设备生效）。
+  Future<void> _openMoreActions(
+      MusicPlayerProvider player, bool isDark) async {
+    final track = player.currentTrack;
+    if (track == null) return;
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      backgroundColor: isDark ? const Color(0xFF0F172A) : Colors.white,
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.playlist_add),
+              title: const Text('添加到歌单'),
+              subtitle: const Text('把这首歌加到你选的歌单里'),
+              onTap: () => Navigator.pop(ctx, 'playlist'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.cloud_upload_outlined),
+              title: const Text('上传歌词到云端'),
+              subtitle: Text(track.isServer
+                  ? '存到服务器，换设备也能看到'
+                  : '云端没有这首歌，不能上传到云端'),
+              onTap: () => Navigator.pop(ctx, 'lyrics_cloud'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.lyrics_outlined),
+              title: const Text('上传歌词到本地'),
+              subtitle: const Text('从本机选择 .lrc 文件，只在这台设备生效'),
+              onTap: () => Navigator.pop(ctx, 'lyrics_local'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (action == null || !mounted) return;
+    if (action == 'playlist') {
+      await _addTrackToPlaylistPicker(player, track);
+      return;
+    }
+    if (action == 'lyrics_cloud' || action == 'lyrics_local') {
+      final msg = action == 'lyrics_cloud'
+          ? await player.uploadLyricsFor(track)
+          : await player.useLocalLyricsFor(track);
+      if (msg == null || !mounted) return;
+      // 「已…」是成功/中性提示；其余（云端没有这首歌 / 不是 UTF-8 / 上传失败）
+      // 留够时间让用户看清。
+      _showMoreSnack(msg, seconds: msg.startsWith('已') ? 4 : 10);
+    }
+  }
+
+  /// 「添加到歌单」：列出现有歌单；已经在这首歌的歌单里就置灰并写明，
+  /// 不让人点了之后才从提示里发现没加进去。
+  Future<void> _addTrackToPlaylistPicker(
+      MusicPlayerProvider player, MusicTrack track) async {
+    final playlists = player.playlists;
+    if (playlists.isEmpty) {
+      _showMoreSnack('还没有歌单，先在音乐页新建一个');
+      return;
+    }
+    final chosen = await showModalBottomSheet<MusicPlaylist>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(20, 0, 20, 8),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text('添加到歌单',
+                    style:
+                        TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
+              ),
+            ),
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.of(ctx).size.height * 0.55,
+              ),
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final p in playlists)
+                    ListTile(
+                      leading: Icon(player.isTrackInPlaylist(p, track)
+                          ? Icons.check_circle_outline
+                          : Icons.queue_music),
+                      title: Text(p.name, maxLines: 1,
+                          overflow: TextOverflow.ellipsis),
+                      subtitle: Text(player.isTrackInPlaylist(p, track)
+                          ? '已在这个歌单里'
+                          : '${player.playableCount(p)} 首'),
+                      enabled: !player.isTrackInPlaylist(p, track),
+                      onTap: player.isTrackInPlaylist(p, track)
+                          ? null
+                          : () => Navigator.pop(ctx, p),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    final ok = await player.addTrackToPlaylist(chosen.id, track.id);
+    if (!mounted) return;
+    if (!ok) {
+      _showMoreSnack(player.takePlaylistNotice() ?? '添加失败', seconds: 10);
+      return;
+    }
+    _showMoreSnack('已添加到歌单「${chosen.name}」');
+  }
+
   /// 三颗，从左到右：
   ///   1. **红心** —— 和 mini 条那颗是同一个 `toggleFavorite`；
   ///   2. **播放列表** —— 弹出当前队列，能点着跳；
-  ///   3. **功能栏** —— 他明说「先空着，加什么以后再说」，
-  ///      所以这里**是一个真的按钮但不做事**，只提示一句"还没想好放什么"。
-  ///      ⚠️ 不做成灰的禁用态：禁用按钮看起来像"坏了/没权限"，
-  ///      而它的真实状态是"位置留好了、内容待定"。
+  ///   3. **更多** —— 2026-12-16 晚起：添加到歌单 / 上传歌词到云端 /
+  ///      上传歌词到本地（见 [_openMoreActions]）。
   Widget _toolBar(MusicPlayerProvider player, bool isDark) {
     final dim = isDark ? Colors.white60 : Colors.black45;
     final favColor = player.isCurrentFavorite
@@ -3826,16 +4071,9 @@ class _ImmersivePlayerScreenState extends State<_ImmersivePlayerScreen> {
           IconButton(
             tooltip: '更多功能',
             icon: Icon(Icons.more_horiz_rounded, color: dim, size: 24),
-            onPressed: () {
-              // 功能栏是**占位**：用户说「先空着，加什么以后再说」。
-              // 这里给一句明确的话，别让人点了以为没反应。
-              ScaffoldMessenger.of(context)
-                ..hideCurrentSnackBar()
-                ..showSnackBar(const SnackBar(
-                  content: Text('这里先留着，还没想好放什么'),
-                  duration: Duration(seconds: 2),
-                ));
-            },
+            onPressed: player.currentTrack == null
+                ? null
+                : () => _openMoreActions(player, isDark),
           ),
         ],
       ),

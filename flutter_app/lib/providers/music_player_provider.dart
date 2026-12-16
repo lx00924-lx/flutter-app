@@ -3214,6 +3214,8 @@ class MusicPlayerProvider extends ChangeNotifier {
   // >   点击云端的歌就放云端的，点击本地的就选择本地那个文件夹的，
   // >   歌单封面名称可以自定义，没有的话就和网易云一样选择一首歌当歌单封面。
   // >   新建歌单不加占位符，没有内容不允许点击确认」
+  // 2026-12-16 晚所有者改口：新建歌单**不再挑歌**（只填名字，可先建空歌单），
+  // 之后在歌单详情里「选择音乐」往已有歌单添加；上面「没有内容不允许确认」那句作废。
 
   List<MusicPlaylist> _playlists = [];
 
@@ -3610,13 +3612,13 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   /// 新建歌单。
   ///
-  /// [trackIds] 为空时**直接返回 null，不创建** —— 用户明确要求
-  /// 「没有内容不允许点击确认」。这里也挡一道，别让空歌单进库
-  /// （UI 挡住是一层，数据层再挡一层，否则别处调进来还是会漏）。
+  /// 2026-12-16 晚所有者改规矩：**新建歌单不再选歌**，先给名字建一个空歌单，
+  /// 用 `trackIds` 为空是正常路径；之后在歌单详情里「选择音乐」再往里加。
+  /// （原先「没有内容不允许确认 / 空歌单直接 null」的守卫按新要求撤掉。）
   ///
   /// 2026-12-16 起服务器管理：先把 key / 标题算好，发 `playlist_create`，
   /// 服务器成功落库后采纳它返回的权威歌单。失败返回 null，原因在
-  /// [takePlaylistNotice]（UI 必须把「连不上服务器」和「歌单为空」分开说）。
+  /// [takePlaylistNotice]（UI 必须把「连不上服务器」和「名字没填」分开说）。
   Future<MusicPlaylist?> createPlaylist({
     required String name,
     required List<String> trackIds,
@@ -3633,7 +3635,7 @@ class MusicPlayerProvider extends ChangeNotifier {
       final t = _trackById(id);
       if (t != null) titles[key] = t.title;
     }
-    if (cleanName.isEmpty || ids.isEmpty) return null;
+    if (cleanName.isEmpty) return null;
     final coverKey =
         coverTrackId.isEmpty ? '' : await stableKeyOf(coverTrackId);
     final id = const Uuid().v4();
@@ -3745,13 +3747,20 @@ class MusicPlayerProvider extends ChangeNotifier {
     return fav.trackIds.any(keys.contains);
   }
 
+  /// 某首歌是否已经在这个歌单里（给「添加到歌单」标注/去重用，2026-12-16 晚）。
+  ///
+  /// 和 [isFavorite] 用同一套候选 key：旧数据本机 id、`s:`、`h:` 都算。
+  bool isTrackInPlaylist(MusicPlaylist playlist, MusicTrack track) {
+    final keys = _keysOf(track);
+    return playlist.trackIds.any(keys.contains);
+  }
+
   /// **保证「我喜欢的音乐」存在**，返回它。
   ///
-  /// ⚠️ 它**可以在还没歌的时候存在**（这一条和 [createPlaylist] 相反）：
-  /// 普通歌单空着没意义、所以 `createPlaylist` 拒绝建空的；
-  /// 但「我喜欢的音乐」是**常驻入口** —— 用户第一次点红心时才建的话，
-  /// 歌单列表里会先没有它，看起来像"红心点了个寂寞"。
-  /// 所以曲库初始化后就建好，列表里一直是它。
+  /// ⚠️ 它**可以在还没歌的时候存在**：2026-12-16 晚起普通歌单也能先建空的，
+  /// 但「我喜欢的音乐」是**常驻入口** —— 不能等用户第一次点红心才建，
+  /// 否则歌单列表里会先没有它，看起来像"红心点了个寂寞"。
+  /// 所以曲库初始化后就建好，列表里一直是它（且不能删）。
   Future<MusicPlaylist> ensureFavoritesPlaylist() async {
     final existing = favoritesPlaylist;
     if (existing != null) return existing;
