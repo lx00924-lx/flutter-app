@@ -80,11 +80,16 @@ class LocalTrackIndexService extends ChangeNotifier {
       final next = <int, String>{};
       var visited = 0;
       var truncated = false;
+      // 2026-12-17：Android 把整个 Music 加进 folders、downloadDir 是它下面的
+      // Music/lx —— 从 Music 递归时会把 Music/lx 再走一遍（同 path 不会改结果，
+      // 但白读一遍目录）。记住已走过的目录，重复的直接跳过。
+      final walkedDirs = <String>{};
 
       Future<void> walk(Directory dir, int depth) async {
         if (truncated || depth > maxDepth) return;
         // 缓存目录及其所有子目录整棵跳过（见类注释）。
         if (isExcluded(dir.path)) return;
+        if (!walkedDirs.add(_norm(dir.path))) return;
         List<FileSystemEntity> entries;
         try {
           entries = await dir.list(followLinks: false).toList();

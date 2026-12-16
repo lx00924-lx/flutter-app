@@ -235,8 +235,8 @@ class AppSettings {
 
   /// 云曲库「真下载」的目标目录，空串 = 用平台默认位置。
   ///
-  /// 默认位置由 `MusicPlayerProvider._resolveDownloadDir` 决定（Windows = 安装目录/music，
-  /// Android = 系统 Music 目录），这里只存用户的自定义值，不存算出来的默认值 ——
+  /// 默认位置由 `MusicPlayerProvider._resolveDownloadDir` 决定（Windows = 系统「音乐」目录下的 LxAI，
+  /// Android = 系统 Music 目录下的 lx 子目录），这里只存用户的自定义值，不存算出来的默认值 ——
   /// 否则换平台/重装到别的盘时会一直指着一个旧路径。
   String musicDownloadPath;
 
