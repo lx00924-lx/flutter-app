@@ -25,6 +25,7 @@ import '../services/music_library_service.dart';
 import '../services/music_notification_service.dart';
 import '../services/music_upload_service.dart';
 import '../services/music_widget_service.dart';
+import '../services/windows_music_hotkey_service.dart';
 import 'settings_provider.dart';
 
 enum MusicRepeatMode { all, one, off }
@@ -579,6 +580,12 @@ class MusicPlayerProvider extends ChangeNotifier {
     // 读到了才放行 _syncWidget（见 [_engineModeLoaded]）；本函数末尾那次 _syncWidget() 依赖这里已置位。
     _engineModeLoaded = true;
     MusicNotificationService.instance.onCommand = _handleNotificationCommand;
+    // Windows：全局媒体键（笔记本 Fn 默认的多媒体组合键）复用同一套命令处理；
+    // 通道只在 Windows 原生 runner 注册（旧 exe / 测试环境会静默降级）。
+    if (!kIsWeb && Platform.isWindows) {
+      WindowsMusicHotkeyService.instance.onCommand = _handleNotificationCommand;
+      unawaited(WindowsMusicHotkeyService.instance.init());
+    }
     // 原生交棒回 Dart（C1 阶段 1）：从原生停下的那一秒接着放。
     MusicNotificationService.instance.onNativeHandoff =
         (path, pos) => unawaited(handleNativeHandoff(path, pos));
@@ -3181,6 +3188,9 @@ class MusicPlayerProvider extends ChangeNotifier {
       _settings.musicPlaylistsChangedHandler = null;
     }
     MusicNotificationService.instance.onCommand = null;
+    if (!kIsWeb && Platform.isWindows) {
+      WindowsMusicHotkeyService.instance.onCommand = null;
+    }
     MusicNotificationService.instance.onNativeHandoff = null;
     MusicNotificationService.instance.onStateSnapshot = null;
     // 浮窗是原生 View，**不属于这个 widget 树**，provider 销毁不会连带收掉它。

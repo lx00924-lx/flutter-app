@@ -1,8 +1,34 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+
+// Windows 全局多媒体键（2026-12-16 晚）。
+//
+// 华硕 X550 这代把「Fn + 方向键」当多媒体控制键用：系统会把它们当标准媒体键
+// （VK_MEDIA_*）上报。用 RegisterHotKey 在全局接住（App 不在前台也生效），
+// 前台窗口收到的 WM_APPCOMMAND 也一并接（有的键盘 / 驱动只发这一路）。
+// 四条命令与 Android 通知栏的 kCmd* 保持一致：toggle / next / previous / stop。
+constexpr const char* kMusicHotkeyChannel = "com.lx.app/music_hotkeys";
+constexpr int kMusicHotkeyBase = 0x4C40;  // 本窗口自己的四个 id，不撞别的程序
+constexpr UINT kMusicHotkeyVks[4] = {
+    VK_MEDIA_PLAY_PAUSE,
+    VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PREV_TRACK,
+    VK_MEDIA_STOP,
+};
+constexpr const char* kMusicHotkeyCommands[4] = {
+    "toggle", "next", "previous", "stop",
+};
+constexpr const char* kMusicHotkeyNames[4] = {
+    "playPause", "next", "previous", "stop",
+};
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -25,6 +51,30 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+
+  // 音乐全局快捷键通道：原生 → Dart 发 onMusicCommand；Dart 可用 getStatus
+  // 看四个键的注册结果（排查「按了没反应」时先看这个）。
+  music_hotkey_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), kMusicHotkeyChannel,
+          &flutter::StandardMethodCodec::GetInstance());
+  music_hotkey_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "getStatus") {
+          flutter::EncodableMap status;
+          for (int i = 0; i < 4; ++i) {
+            status[flutter::EncodableValue(kMusicHotkeyNames[i])] =
+                flutter::EncodableValue(music_hotkeys_registered_[i]);
+          }
+          result->Success(flutter::EncodableValue(status));
+        } else {
+          result->NotImplemented();
+        }
+      });
+  RegisterMusicHotkeys();
+
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -40,6 +90,8 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  UnregisterMusicHotkeys();
+  music_hotkey_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -47,10 +99,81 @@ void FlutterWindow::OnDestroy() {
   Win32Window::OnDestroy();
 }
 
+void FlutterWindow::RegisterMusicHotkeys() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+  for (int i = 0; i < 4; ++i) {
+    music_hotkeys_registered_[i] =
+        ::RegisterHotKey(hwnd, kMusicHotkeyBase + i, MOD_NOREPEAT,
+                         kMusicHotkeyVks[i]) != 0;
+  }
+}
+
+void FlutterWindow::UnregisterMusicHotkeys() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+  for (int i = 0; i < 4; ++i) {
+    if (music_hotkeys_registered_[i]) {
+      ::UnregisterHotKey(hwnd, kMusicHotkeyBase + i);
+      music_hotkeys_registered_[i] = false;
+    }
+  }
+}
+
+void FlutterWindow::SendMusicHotkeyCommand(int index) {
+  if (index < 0 || index >= 4 || !music_hotkey_channel_) return;
+  // 同一次按键可能先后走 WM_HOTKEY 和 WM_APPCOMMAND 两路；120ms 内只认一次，
+  // 否则「播放/暂停」等于连按两下，界面看着像没反应。
+  const ULONGLONG now = ::GetTickCount64();
+  if (now - music_hotkey_last_[index] < 120) return;
+  music_hotkey_last_[index] = now;
+  music_hotkey_channel_->InvokeMethod(
+      "onMusicCommand",
+      std::make_unique<flutter::EncodableValue>(
+          std::string(kMusicHotkeyCommands[index])));
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // 必须在 Flutter 分发之前接住：前台时媒体键可能被它当成普通按键吞掉。
+  if (message == WM_HOTKEY) {
+    const int id = static_cast<int>(wparam);
+    if (id >= kMusicHotkeyBase && id < kMusicHotkeyBase + 4) {
+      SendMusicHotkeyCommand(id - kMusicHotkeyBase);
+      return 0;
+    }
+  } else if (message == WM_APPCOMMAND) {
+    // WM_APPCOMMAND 的 lParam 高 12 位是 APPCOMMAND 代码（函数宏不在各 SDK
+    // 版本里都稳定，直接按位取，值见 WinUser.h）。
+    const int app_command = static_cast<int>((lparam >> 16) & 0x0FFF);
+    int index = -1;
+    if (app_command == 14 /*APPCOMMAND_MEDIA_PLAY_PAUSE*/) {
+      index = 0;
+    } else if (app_command == 11 /*APPCOMMAND_MEDIA_NEXTTRACK*/) {
+      index = 1;
+    } else if (app_command == 12 /*APPCOMMAND_MEDIA_PREVIOUSTRACK*/) {
+      index = 2;
+    } else if (app_command == 13 /*APPCOMMAND_MEDIA_STOP*/) {
+      index = 3;
+    }
+    if (index >= 0) {
+      SendMusicHotkeyCommand(index);
+      return TRUE;
+    }
+    if (app_command == 46 /*APPCOMMAND_MEDIA_PLAY*/ ||
+        app_command == 47 /*APPCOMMAND_MEDIA_PAUSE*/) {
+      if (music_hotkey_channel_) {
+        music_hotkey_channel_->InvokeMethod(
+            "onMusicCommand",
+            std::make_unique<flutter::EncodableValue>(
+                std::string(app_command == 46 ? "play" : "pause")));
+      }
+      return TRUE;
+    }
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
