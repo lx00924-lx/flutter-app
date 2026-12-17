@@ -111,3 +111,13 @@
 
 **结论**：B 队列的原生主链路在模拟器上走通：混合队列、next/prev 跨本地与云歌、云歌缓存、换歌时 lastServerId 清/设、强停后从 queue_json 恢复、队列内 403 只换当前条目且只重试一次。
 **未验**：真机、Dart `_nativeQueueTracks` 的真实调用路径（本次队列 JSON 是手写的）、UI 的歌单/队列语义、从云歌直接切 native、shuffle/repeat 跨云歌。
+
+## 2026-12-18 06:3x 原生云歌封面（`4993aa2`，编译过，未真机）
+
+- 新增 `NativeCloudCover`：走 `GET /api/music/:id/cover?userId=…`，带 `x-user-id` / `x-client-session-id` / `x-device-type`；
+  200 → 压成 ≤512 的 JPEG（通知栏 / 小组件的 Binder ~1MB 约束）；404 写 `.none` 负缓存；断网 / 5xx 不记负缓存。
+- 与 Dart `MusicCoverCache` 共用落盘目录 `<filesDir>/music_covers/`（Dart 老封面文件直接复用；原生写的 `.png` 实际是 JPEG 字节，解码看内容不看扩展名）。
+- `LxNativePlayer.onMediaItemTransition`：`isRemote` 时 `artPath=null` 后调 `loadCloudArtwork(serverId, mediaId)`；后台取，
+  回主线程核对 `currentMediaItem.mediaId` 才写 `MusicNotificationBridge.artwork` + `MusicWidgetProviderBase.pushArtFromNative` + `onStateChanged()`。
+- 注意：这一条只是**原生云歌**的封面；Dart 引擎的封面仍走 `MusicCoverCache`，同一个文件被两边共享。
+- **未验**：真机 / 模拟器实际通知栏 / 小组件封面；404 负缓存；断网重试。
