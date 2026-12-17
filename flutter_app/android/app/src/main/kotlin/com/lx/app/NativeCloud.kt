@@ -1,6 +1,8 @@
 package com.lx.app
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Log
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.cache.Cache
@@ -9,6 +11,7 @@ import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -261,4 +264,128 @@ private class DynamicLruEvictor(maxBytes: Long) : CacheEvictor {
     override fun onSpanRemoved(cache: Cache, span: CacheSpan) = delegate.onSpanRemoved(cache, span)
     override fun onSpanTouched(cache: Cache, oldSpan: CacheSpan, newSpan: CacheSpan) =
         delegate.onSpanTouched(cache, oldSpan, newSpan)
+}
+
+/**
+ * 2026-12-18（B 云歌封面）：原生给通知栏 / 小组件取云端封面。
+ *
+ * 走和 Dart `MusicCoverCache` 同一个 `GET /api/music/:id/cover`（同样要
+ * x-user-id / x-client-session-id / x-device-type 三个身份头），共享同一个
+ * 落盘目录 `<filesDir>/music_covers/<serverId>.png`（Dart 之前已取过的直接用）。
+ * `*.none` 是服务器明确 404「没有封面」的负缓存；断网/5xx 不记，下次还试。
+ */
+object NativeCloudCover {
+    private const val TAG = "NativeCloudCover"
+    private const val DIR_NAME = "music_covers"
+    private const val CONNECT_TIMEOUT_MS = 10_000
+    private const val READ_TIMEOUT_MS = 20_000
+    private const val ART_MAX_SIDE = 512
+
+    private data class Fetched(val bytes: ByteArray?, val notFound: Boolean)
+
+    private fun safeId(id: String): String = id.replace(Regex("[^A-Za-z0-9_-]"), "_")
+    private fun coverFile(ctx: Context, id: String): File =
+        File(File(ctx.filesDir, DIR_NAME), safeId(id) + ".png")
+    private fun noneFile(ctx: Context, id: String): File =
+        File(File(ctx.filesDir, DIR_NAME), safeId(id) + ".none")
+
+    /** 读本地（Dart 共享）封面缓存或取网络；返回 ≤512 的 JPEG 字节；没有/失败返回 null，不抛。 */
+    fun load(ctx: Context, serverId: String): ByteArray? {
+        if (serverId.isBlank()) return null
+        val img = coverFile(ctx, serverId)
+        val none = noneFile(ctx, serverId)
+        try {
+            if (img.exists() && img.length() > 0) return img.readBytes()
+        } catch (e: Exception) {
+            Log.d(TAG, "读封面缓存失败 $serverId: ${e.message}")
+        }
+        if (none.exists()) return null
+        val f = fetch(ctx, serverId)
+        if (f.notFound) {
+            try {
+                img.parentFile?.mkdirs()
+                none.writeText("")
+            } catch (_: Exception) { }
+            return null
+        }
+        val raw = f.bytes ?: return null
+        val jpeg = scaleToJpeg(raw) ?: return null
+        try {
+            img.parentFile?.mkdirs()
+            val tmp = File(img.path + ".tmp")
+            tmp.writeBytes(jpeg)
+            if (!tmp.renameTo(img)) {
+                img.writeBytes(jpeg)
+                tmp.delete()
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "封面落盘失败 $serverId: ${e.message}")
+        }
+        return jpeg
+    }
+
+    private fun fetch(ctx: Context, serverId: String): Fetched {
+        val userId = NativePlaybackStore.authUserId(ctx).trim()
+        val sessionId = NativePlaybackStore.authSessionId(ctx).trim()
+        val base = NativePlaybackStore.authBaseUrl(ctx).trim().trimEnd('/')
+        val device = NativePlaybackStore.authDeviceType(ctx).trim().ifBlank { "mobile" }
+        if (userId.isEmpty() || sessionId.isEmpty() || base.isEmpty()) return Fetched(null, false)
+        val url = URL("$base/api/music/$serverId/cover?userId=" + URLEncoder.encode(userId, "UTF-8"))
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = READ_TIMEOUT_MS
+            setRequestProperty("x-user-id", userId)
+            setRequestProperty("x-client-session-id", sessionId)
+            setRequestProperty("x-device-type", device)
+        }
+        try {
+            val code = conn.responseCode
+            if (code == 404) return Fetched(null, true)
+            if (code !in 200..299) {
+                Log.w(TAG, "取封面失败 $serverId: HTTP $code")
+                return Fetched(null, false)
+            }
+            val bytes = conn.inputStream.use { it.readBytes() }
+            if (bytes.isEmpty()) return Fetched(null, false)
+            return Fetched(bytes, false)
+        } catch (e: Exception) {
+            Log.w(TAG, "取封面异常 $serverId: ${e.message}")
+            return Fetched(null, false)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** 解码 + 按 ≤512 缩放 + JPEG 90（和本地内嵌封面的 readEmbeddedArt 同一约束）。 */
+    private fun scaleToJpeg(raw: ByteArray): ByteArray? {
+        try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= ART_MAX_SIDE) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            var bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size, opts) ?: return null
+            val side = maxOf(bmp.width, bmp.height)
+            if (side > ART_MAX_SIDE) {
+                val scale = ART_MAX_SIDE.toFloat() / side
+                val scaled = Bitmap.createScaledBitmap(
+                    bmp,
+                    (bmp.width * scale).toInt().coerceAtLeast(1),
+                    (bmp.height * scale).toInt().coerceAtLeast(1),
+                    true,
+                )
+                if (scaled !== bmp) bmp.recycle()
+                bmp = scaled
+            }
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            bmp.recycle()
+            return out.toByteArray()
+        } catch (e: Exception) {
+            Log.d(TAG, "封面解码失败: ${e.message}")
+            return null
+        }
+    }
 }

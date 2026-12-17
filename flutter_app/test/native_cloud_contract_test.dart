@@ -134,4 +134,19 @@ void main() {
       expect(service, contains("invokeMethod<int>('enforceNativeMusicCacheCap'"));
     });
   });
+
+  group('B 云歌封面：原生走服务端 / 共享 music_covers', () {
+    test('NativeCloudCover 有 cover 端点与身份头，换歌回调 loadCloudArtwork', () {
+      final cloud = read('android/app/src/main/kotlin/com/lx/app/NativeCloud.kt');
+      final lx = read('android/app/src/main/kotlin/com/lx/app/LxNativePlayer.kt');
+      if (cloud.isEmpty || lx.isEmpty) return;
+      expect(cloud, contains('object NativeCloudCover'));
+      expect(cloud, contains('/api/music/\$serverId/cover?userId='));
+      expect(cloud, contains('"x-client-session-id"'));
+      expect(cloud, contains('"music_covers"'));
+      expect(cloud, contains('".none"'));
+      expect(lx, contains('loadCloudArtwork(cloudServerId, mediaItem.mediaId)'));
+      expect(lx, contains('player.currentMediaItem?.mediaId != mediaId'));
+    });
+  });
 }

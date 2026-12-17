@@ -521,7 +521,7 @@ class LxNativePlayer(
                     // 2026-12-11（闪一下）：同曲续播保留小组件现有封面、当场重画一次；换歌则清封面但先不重画，
                     // 等 loadArtwork 读完（含读不到）由 pushArtFromNative 一次画好「曲目 + 封面」，不出无封面的中间帧。
                     // 没有本地路径就不会去读封面，只能当场重画，否则新曲目一直画不出来。
-                    // 云歌（http）没有本地文件可抠封面：artPath 置 null，等下一步走服务端封面。
+                    // 云歌（http）没有本地文件可抠封面：artPath 置 null，走服务端封面（NativeCloudCover）。
                     val artPath = if (isRemote) null else mediaUri?.path
                     MusicWidgetProviderBase.pushTrackFromNative(
                         app,
@@ -533,6 +533,10 @@ class LxNativePlayer(
                         redraw = sameTrack || artPath == null,
                     )
                     artPath?.let { loadArtwork(it, mediaItem.mediaId) }
+                    // 2026-12-18（B 云歌封面）：远端条目读服务器封面（与 Dart 共用 music_covers 缓存）。
+                    if (isRemote && cloudServerId.isNotBlank()) {
+                        loadCloudArtwork(cloudServerId, mediaItem.mediaId)
+                    }
                 }
                 publish()
             }
@@ -885,6 +889,30 @@ class LxNativePlayer(
         } catch (e: Exception) {
             // release 后 executor 已关，execute 会抛 RejectedExecution —— 没封面不是错误。
             Log.d(TAG, "封面读取未排队: $e")
+        }
+    }
+
+    /**
+     * 2026-12-18（B 云歌封面）：通知栏 / 小组件的云歌封面。
+     * 走 NativeCloudCover（共享 Dart 的 music_covers 落盘 + 服务端按需抠图）；
+     * 回来后核对 mediaId，慢图不能盖到下一首上。
+     */
+    private fun loadCloudArtwork(serverId: String, mediaId: String) {
+        if (released) return
+        try {
+            artExecutor.execute {
+                val bytes = NativeCloudCover.load(app, serverId)
+                if (bytes == null) return@execute
+                handler.post {
+                    if (released) return@post
+                    if (player.currentMediaItem?.mediaId != mediaId) return@post
+                    MusicNotificationBridge.artwork = bytes
+                    MusicWidgetProviderBase.pushArtFromNative(app, bytes)
+                    onStateChanged()
+                }
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "云歌封面加载未排队: $e")
         }
     }
 
