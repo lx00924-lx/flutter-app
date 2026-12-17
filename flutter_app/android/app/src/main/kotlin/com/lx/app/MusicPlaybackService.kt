@@ -268,44 +268,44 @@ class MusicPlaybackService : Service() {
                 Log.w("MusicControl", "拉起 App 失败（可能缺 SYSTEM_ALERT_WINDOW）：$e")
             }
         }
-    }
 
-    /**
-     * 2026-12-18（B 方案纵向切片）：让原生从 [positionMs] 起播一首**云端**曲目。
-     *
-     * 与 [engineStart] 的区别：这里没有本地 path；服务拿到之后自己向 `/api/music/list`
-     * 换一张新票，再交给 [LxNativePlayer.playCloud]（Media3 SimpleCache 缓存）。
-     * 返回 true 只代表已发出，成败由快照（owner=NATIVE）或 onEngineError 告诉 Dart。
-     */
-    fun engineStartCloud(
-        context: Context,
-        trackId: String,
-        serverId: String,
-        sha256: String,
-        title: String,
-        artist: String,
-        positionMs: Long,
-        autoplay: Boolean,
-    ) {
-        NativePlaybackStore.saveCloudTrack(context, trackId, serverId, sha256, title, artist)
-        NativePlaybackStore.savePosition(context, positionMs)
-        val intent = Intent(context, MusicPlaybackService::class.java).apply {
-            action = ACTION_NATIVE_PLAY
-            putExtra(EXTRA_AUTOPLAY, autoplay)
-            putExtra(EXTRA_FROM_DART, true)
-            putExtra(EXTRA_CLOUD_START, true)
-        }
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+        /**
+         * 2026-12-18（B 方案纵向切片）：让原生从 [positionMs] 起播一首**云端**曲目。
+         *
+         * 与 [engineStart] 的区别：这里没有本地 path；服务拿到之后自己向 `/api/music/list`
+         * 换一张新票，再交给 [LxNativePlayer.playCloud]（Media3 SimpleCache 缓存）。
+         * 返回 true 只代表已发出，成败由快照（owner=NATIVE）或 onEngineError 告诉 Dart。
+         */
+        fun engineStartCloud(
+            context: Context,
+            trackId: String,
+            serverId: String,
+            sha256: String,
+            title: String,
+            artist: String,
+            positionMs: Long,
+            autoplay: Boolean,
+        ) {
+            NativePlaybackStore.saveCloudTrack(context, trackId, serverId, sha256, title, artist)
+            NativePlaybackStore.savePosition(context, positionMs)
+            val intent = Intent(context, MusicPlaybackService::class.java).apply {
+                action = ACTION_NATIVE_PLAY
+                putExtra(EXTRA_AUTOPLAY, autoplay)
+                putExtra(EXTRA_FROM_DART, true)
+                putExtra(EXTRA_CLOUD_START, true)
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "engineStartCloud 拉不起前台服务: $e")
-            NativePlaybackStore.setOwner(context, PlaybackOwner.NONE)
-            MusicNotificationBridge.sendEngineError("拉不起原生播放服务：${e.localizedMessage}")
-            pushNoneSnapshot(context)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "engineStartCloud 拉不起前台服务: $e")
+                NativePlaybackStore.setOwner(context, PlaybackOwner.NONE)
+                MusicNotificationBridge.sendEngineError("拉不起原生播放服务：${e.localizedMessage}")
+                pushNoneSnapshot(context)
+            }
         }
     }
 

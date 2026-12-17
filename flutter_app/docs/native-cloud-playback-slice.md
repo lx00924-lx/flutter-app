@@ -1,0 +1,73 @@
+# 原生云歌纵向切片（B 方案，2026-12-18）
+
+> 目标：先验证「**一首**云歌在 Android 原生引擎里能自己取票 → 播放 → 缓存 → 重取票 → 强停续播」。
+> 这一步**不碰队列、不碰 Windows、不改 Dart 旧缓存标签**。Windows 保持 just_audio。
+
+## 这一版做了什么
+
+1. **登录态交给原生（只交换票需要的）**
+   - Dart `MusicPlayerProvider._applySettings()` → `MusicNotificationService.setNativeAuth()` →
+     `NativePlaybackStore` 的 `auth_*` 字段（SharedPreferences，`commit()`）。
+   - 字段：`userId`（= 设置里的 `loginAccount`）、`clientSessionId`、`baseUrl`、`deviceType`、`cacheCapMb`。
+   - **不传密码**。退出登录 / 换账号时 `_applySettings()` 会再推一次（空值即清空）。
+   - 服务器地址用 `AppConfig.normalizedServerBaseUrl`（手机包是 `http://104.168.30.71:16000`）。
+
+2. **原生自己换票**：`NativeCloudTicket.fetch(ctx, serverId)`
+   - `GET {base}/api/music/list?userId=...`，带 `x-user-id` / `x-client-session-id` / `x-device-type` 三个头。
+   - 从返回的 `tracks[]` 里找 `id == serverId`，取 `streamUrl`（相对路径拼 base）、`sha256`、`ticketExpiresAt`。
+   - 服务端每次 list 都会给这张票重签 6 小时。失败会抛带人话的异常（401 → 登录凭证失效；列表里没这首 → 已不在曲库）。
+
+3. **原生播放**：`MusicPlaybackService.engineStartCloud(...)` → 后台线程换票 →
+   `LxNativePlayer.playCloud(...)`
+   - 用 `DefaultMediaSourceFactory(CacheDataSource.Factory)` 建 `MediaSource`，`player.setMediaSource(source, startMs)`。
+   - 缓存是 **Media3 SimpleCache**：`{filesDir}/native_music_cache`；
+     `LeastRecentlyUsedCacheEvictor(cacheCapMb 或 100GB 当 0=不限)`。
+   - **缓存键 = `music:<sha256|serverId>`**（`MediaItem.Builder.setCustomCacheKey`）。
+     不能拿 URL 当 key：URL 带一次性票，每次换票都变，等于永远 cache miss。
+   - `CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR`：缓存读坏不拖死播放。
+
+4. **强停续播**：`NativePlaybackStore.saveCloudTrack(...)` 写 `last_server_id` / `last_sha256` /
+   `last_track_id` / `last_title` / `last_artist`，`last_path` 留空。
+   - 强停后小组件点播放 → `startNativePlayback()` 看到 `tracksJson == null && lastServerId != ""`
+     → 走 `startCloudPlayback()`（重新换票）→ 从 `last_position_ms` 接着放。
+   - 切回本地曲目时 `engineStart()` 会 `clearCloud()`，避免把本地歌误当云歌。
+
+5. **票过期重取**：`LxNativePlayer.onPlayerError` 沿 cause 链找
+   `HttpDataSource.InvalidResponseCodeException`，401/403 才回调 `onTicketExpired()`；
+   服务重新换票并 `playCloud(... startMs = 当前 position)` **重试一次**；再失败 → `onEngineError`。
+   其它错误不自动恢复（用户定过：不要自动恢复/跳过）。
+
+6. **失败要看得见**：`MusicNotificationBridge.sendEngineError` → Dart `onEngineError` →
+   `MusicPlayerProvider._onNativeEngineError` 写 `_error` 并 `notifyListeners()`。
+   App 不在时（widget 强停路径）失败退回 `launchAppForPlay`。
+
+7. **切回 Dart 的补丁**：云歌没有本地 path，原 handoff 的 `handoffPath` 是空串，Dart 按 path 找不到它。
+   `switchEngine('dart')` 里若原曲是云端，切完模式后由 Dart `_playIndex(index, resumeAt: 旧位置)` 重新加载。
+
+## 这一版没做（下一步）
+
+- **队列**：云歌没有进原生队列（`setQueue` 仍然只认本地文件）。native 引擎下点云歌 = 单曲，下一首/上一首不包含它；
+  本地队列的行为没动。要铺开得把 `queue_json` 扩成可带云歌条目 + 每首重新换票。
+- **缓存合并**：Dart 的 `music_cache/`（LockCachingAudioSource 的整文件缓存）还在；
+  原生这套是 `native_music_cache/`。**「已缓存」标签、缓存大小、清理、上限还没切到原生这一套**。
+  等切片真机通过后，需要定「旧缓存保留/迁移/清空」再合并成一个 owner。
+- **云端封面**：原生云歌目前没有封面（`artPath = null` → 通知/小组件重画但没有图）。
+  下一步走服务端 `/api/music/:id/cover` 拿图。
+- **切 native 引擎**：当前仍要求当前曲是本地曲（原限制没改）；切片路径是：先本地曲切 native → 再点云歌。
+- **改缓存上限**：`SimpleCache` 的 evictor 上限在第一次创建时定；之后改 `musicCacheCapMb` 不会立刻生效（重启进程才会）。
+- **随机 / 循环 / 歌词**：云歌切片只保证出声/暂停/进度；其余沿用 Dart 快照驱动，未在真机验。
+
+## 真机验收（待做，设备不在线）
+
+| # | 操作 | 期望 / 日志 |
+| --- | --- | --- |
+| 1 | 登录 → 选一首本地曲 → 设置里切「原生播放引擎」 | 原流程成功，不触发 3 秒回滚 |
+| 2 | 点一首云端曲目 | `[Music] 原生云歌: serverId=... @0ms cacheKey=music:...`；出声 |
+| 3 | 看 `adb logcat` + `files/native_music_cache` | 出现该 key 的缓存文件；播完后再点同曲不再大量走网络 |
+| 4 | 强停 App → 点小组件播放 | `owner=NATIVE (cloud)`；从上次位置继续，不拉起 App |
+| 5 | 播云歌时切回 Dart 引擎 | Dart 从同一位置继续（不静音） |
+| 6 | 构造过期票（需要临时把 TTL 改短或手工签一张过期票） | 401/403 → `云歌票据失效，重新换票重试` → 能继续播 |
+| 7 | 断网后点云歌 | 明确错误（`换票失败：网络错误...`），不是「点了没反应」 |
+
+> ⚠️ 截至提交时只有 `flutter analyze`（0 error）与 193 项单测通过；**Kotlin 编译结果看本次构建日志**，
+> 真机行为还没验（手机没插）。

@@ -93,6 +93,7 @@ object NativeCloudTicket {
                 } else {
                     base + (if (streamUrl.startsWith("/")) streamUrl else "/$streamUrl")
                 }
+                Log.i(TAG, "取票成功 track=$serverId expires=${o.optLong("ticketExpiresAt", 0L)}")
                 return Ticket(
                     url = absolute,
                     expiresAt = o.optLong("ticketExpiresAt", 0L),
