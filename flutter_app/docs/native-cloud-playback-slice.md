@@ -72,3 +72,23 @@
 > 已做：`flutter analyze` 0 error（只有原有 warning）、`flutter test` 193 项通过、
 > `flutter build apk --release` 成功（94.3 MB，CN=test）。
 > **真机行为还没验**（手机没插，adb devices 空）。
+
+## 2026-12-18 03:xx 模拟器验证（Pixel_9_Pro_XL，Android 37，x86_64）
+
+> 环境：debug APK（`SERVER_BASE_URL=http://10.0.2.2:3000`），用 `run-as` 往
+> `shared_prefs/lx_native_playback.xml` 注入登录态与 `last_*`，用
+> `run-as com.lx.app am start-foreground-service` 起服务。
+> ⚠️ **不是**真机、**不是**小组件 PendingIntent；用的是账号 123 的 mobile 槽位
+> 现有 `clientSessionId`（只读用，没登录、没改槽位）。
+
+| 项 | 结果 |
+| --- | --- |
+| 取票 | 日志 `NativeCloudTicket: 取票成功 track=37afbd7f...`；本地中继 `/api/music/list` 200 |
+| 播放 | ExoPlayer 1.4.1 init → MediaSession `state=PLAYING(3)`，MediaCodec 起 |
+| 缓存 | `files/native_music_cache/6/...v3.exo` 涨到 3,410,704 B；重进时日志 `cached=3410704B` |
+| 强停续播 | `am force-stop`（pid 空）→ 重开 MainActivity 让 UID 到 TOP → **不带 cloud_start** 起服务 → 日志 `原生云歌: ... @173262ms ... cached=3410704B` → PLAYING，position=173262 |
+| 403 重试 | 本地假服务器回 403：`云歌票据失效，重新换票重试 @0ms` → 第二次 list → 又 403 → `云歌播放失败：播放地址已过期，重新换票后仍失败`；服务器日志 list 被请求 2 次 |
+| 未验 | 断网提示、Dart `setNativeAuth` 真链路（prefs 是手写注入）、UI「已缓存」标签、切回 Dart、小组件 PendingIntent 那条真实强停入口 |
+
+**结论**：最小纵向链路的原生部分在模拟器上走通（取票 → 播放 → 缓存 → 403 重试 → 强停后续播）。
+**真机仍没插，真机行为待验。**
