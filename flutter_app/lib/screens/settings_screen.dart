@@ -67,13 +67,14 @@ class _MusicStorageCardState extends State<_MusicStorageCard> {
   Future<void> _refresh() async {
     final player = context.read<MusicPlayerProvider>();
     final dir = await player.resolveDownloadDir();
+    final statRoots = await player.resolveDownloadStatRoots();
     var cache = 0;
     try {
       cache = await MusicCacheService.instance.totalBytes();
     } catch (e) {
       debugPrint('[Settings] 统计音乐缓存失败: $e');
     }
-    final downloaded = await _sumAudioBytes(dir);
+    final downloaded = await _sumAudioBytes(statRoots);
     if (!mounted) return;
     setState(() {
       _downloadDir = dir;
@@ -82,25 +83,38 @@ class _MusicStorageCardState extends State<_MusicStorageCard> {
     });
   }
 
-  /// 扫下载目录求和，**不用**下载任务记录 —— 以前下的歌不在任务列表里。
-  Future<int> _sumAudioBytes(String path) async {
+  /// 按 [MusicPlayerProvider.resolveDownloadStatRoots] 给的范围合计音频大小
+  /// （递归子目录），**不用**下载任务记录 —— 以前下的歌不在任务列表里。
+  ///
+  /// 2026-12-17：Android 的根是整个 Music（旧下载在 Music 根、新下载在 Music/lx），
+  /// 所以这里必须递归，否则只算根目录会漏掉 lx 里的新下载；Windows 的根仍是
+  /// `FOLDERID_Music\LxAI`（本身没有子目录约定，递归无副作用）。
+  Future<int> _sumAudioBytes(List<String> roots) async {
     var total = 0;
-    try {
-      final dir = Directory(path);
-      if (!await dir.exists()) return 0;
-      await for (final e in dir.list(followLinks: false)) {
-        if (e is! File) continue;
-        final p = e.path.toLowerCase();
-        final dot = p.lastIndexOf('.');
-        if (dot < 0 || !_audioExts.contains(p.substring(dot))) continue;
-        try {
-          total += await e.length();
-        } catch (_) {
-          // 统计途中文件被删：跳过，别让整次统计失败。
+    final seenFiles = <String>{};
+    for (final raw in roots) {
+      final path = raw.trim();
+      if (path.isEmpty) continue;
+      try {
+        final dir = Directory(path);
+        if (!await dir.exists()) continue;
+        await for (final e in dir.list(recursive: true, followLinks: false)) {
+          if (e is! File) continue;
+          // 同一文件可能被多个根覆盖（例如自定义目录落在 Music 里）：只算一次。
+          final normalized = e.path.replaceAll('\\', '/').toLowerCase();
+          if (!seenFiles.add(normalized)) continue;
+          final p = e.path.toLowerCase();
+          final dot = p.lastIndexOf('.');
+          if (dot < 0 || !_audioExts.contains(p.substring(dot))) continue;
+          try {
+            total += await e.length();
+          } catch (_) {
+            // 统计途中文件被删：跳过，别让整次统计失败。
+          }
         }
+      } catch (e) {
+        debugPrint('[Settings] 统计已下载音乐失败: $e');
       }
-    } catch (e) {
-      debugPrint('[Settings] 统计已下载音乐失败: $e');
     }
     return total;
   }
@@ -201,8 +215,10 @@ class _MusicStorageCardState extends State<_MusicStorageCard> {
             subtitle: Text(_mb(_downloadedBytes)),
           ),
           const Divider(height: 1),
-          // 「已识别的本地文件」单独一行：认领来的外部文件不算「已下载」，
-          // 所以上面那行的口径（只统计下载目录）不动。
+          // 「已识别的本地文件」单独一行：导入文件夹认领来的外部文件不算
+          // 「已下载」，所以上面那行不并用户导入的文件夹。但 Android 的
+          // 「已下载」标签本身按整个 Music 认（2026-12-17），统计也跟着算整个
+          // Music；Windows 仍只算下载目录 `FOLDERID_Music\LxAI`。
           AnimatedBuilder(
             animation: LocalTrackIndexService.instance,
             builder: (context, _) => ListTile(
@@ -1830,4 +1846,3 @@ class _LaunchAtStartupCardState extends State<_LaunchAtStartupCard> {
     );
   }
 }
-

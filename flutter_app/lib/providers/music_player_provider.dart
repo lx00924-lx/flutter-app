@@ -41,6 +41,12 @@ enum MusicRepeatMode { all, one, off }
 /// 零网络。`audioplayers` 没有等价能力，自己实现等于重写一个 HTTP 代理。
 /// `audioplayers` 仍留给语音消息和 TTS —— 那两处不需要缓存，别动它们。
 class MusicPlayerProvider extends ChangeNotifier {
+  /// Android 系统公共「音乐」目录（旧版下载在它根目录；新版下载进它下面的 lx）。
+  ///
+  /// 「本地已有」扫描（[_rebuildLocalIndex]）和设置页「已下载音乐」统计都按整个
+  /// Music 认（2026-12-17）；默认下载目录的 lx 子目录也由它拼出，别再各写一份。
+  static const String androidMusicRoot = '/storage/emulated/0/Music';
+
   MusicPlayerProvider({required SettingsProvider settings})
       : _settings = settings {
     _settings.addListener(_onSettingsChanged);
@@ -1707,6 +1713,30 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 给设置页显示「下载目录」用；算法只有 [_resolveDownloadDir] 一份。
   Future<String> resolveDownloadDir() => _resolveDownloadDir();
 
+  /// 设置页「已下载音乐」统计要合计的根目录（与「已下载」标签的识别范围对齐）。
+  ///
+  /// - Android：整个系统 Music（递归）—— 旧下载留在 Music 根、新下载进 Music/lx，
+  ///   「已下载」标签又是按整个 Music 认的，所以统计也按整个 Music 算；用户把
+  ///   `musicDownloadPath` 自定义到 Music 之外时再并上那个目录。
+  /// - 其它平台：只统计下载目录（Windows 的下载目录是 `FOLDERID_Music\LxAI`）。
+  ///
+  /// 用户手动「导入文件夹」加过的外部目录不算：那不是下载，别并进来。
+  Future<List<String>> resolveDownloadStatRoots() async {
+    final dir = await _resolveDownloadDir();
+    if (kIsWeb || !Platform.isAndroid) return <String>[dir];
+    String norm(String p) => p
+        .trim()
+        .replaceAll('\\', '/')
+        .toLowerCase()
+        .replaceAll(RegExp(r'/+$'), '');
+    final root = norm(androidMusicRoot);
+    final custom = norm(dir);
+    final insideMusic = custom == root || custom.startsWith('$root/');
+    return insideMusic
+        ? <String>[androidMusicRoot]
+        : <String>[androidMusicRoot, dir];
+  }
+
   /// 重建「本地已有」索引：扫 {下载目录} ∪ {用户添加过的文件夹}，排除缓存目录。
   ///
   /// 不外抛：几个调用点都是 unawaited，异常只记日志。
@@ -1718,7 +1748,7 @@ class MusicPlayerProvider extends ChangeNotifier {
       // 下载子目录 `Music/lx` 在它里面（2026-12-16 晚）。Windows 只扫下载目录
       // 和用户添加的文件夹 —— 系统「音乐」目录是用户的私人曲库，不该整棵认领。
       if (!kIsWeb && Platform.isAndroid) {
-        const musicRoot = '/storage/emulated/0/Music';
+        const musicRoot = androidMusicRoot;
         final hasRoot = folders.any((f) =>
             f.trim().replaceAll('\\', '/').toLowerCase().replaceAll(
                 RegExp(r'/+$'), '') ==
@@ -1754,7 +1784,7 @@ class MusicPlayerProvider extends ChangeNotifier {
   Future<String> _resolveDownloadDir() async {
     final custom = _settings.settings.musicDownloadPath.trim();
     if (custom.isNotEmpty && Directory(custom).isAbsolute) return custom;
-    if (!kIsWeb && Platform.isAndroid) return '/storage/emulated/0/Music/lx';
+    if (!kIsWeb && Platform.isAndroid) return '$androidMusicRoot/lx';
     if (!kIsWeb && Platform.isWindows) {
       final music = await WindowsKnownFolderService.instance.getMusicDirectory();
       if (music != null && music.isNotEmpty) {
