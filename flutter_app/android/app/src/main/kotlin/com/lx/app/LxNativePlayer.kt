@@ -17,6 +17,9 @@ import androidx.media3.common.Player
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
@@ -25,6 +28,7 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -141,6 +145,13 @@ object NativePlaybackStore {
     private const val K_Q_REPEAT = "queue_repeat"
     private const val K_Q_VERSION = "queue_version"
     private const val K_Q_JSON = "queue_json"
+    private const val K_SERVER_ID = "last_server_id"
+    private const val K_SHA = "last_sha256"
+    private const val K_AUTH_USER = "auth_user_id"
+    private const val K_AUTH_SID = "auth_session_id"
+    private const val K_AUTH_BASE = "auth_base_url"
+    private const val K_AUTH_DEVICE = "auth_device_type"
+    private const val K_AUTH_CACHE_CAP = "auth_cache_cap_mb"
 
     const val ENGINE_DART = "dart"
     const val ENGINE_NATIVE = "native"
@@ -244,6 +255,63 @@ object NativePlaybackStore {
     fun lastArtist(ctx: Context): String = sp(ctx).getString(K_ARTIST, "") ?: ""
     fun lastPositionMs(ctx: Context): Long = sp(ctx).getLong(K_POS, 0L)
 
+    /**
+     * 云端曲目（B 方案纵向切片，2026-12-18）。
+     *
+     * 和本地曲目分开存：`lastPath` 对云端恒为空串；`last_server_id` 非空就代表
+     * 「当前这一首是云歌」，强停后服务据此走原生自己换票的路。
+     * `last_sha256` 只用于缓存键（换票 URL 会变，不能拿 URL 当 key）。
+     */
+    fun saveCloudTrack(
+        ctx: Context,
+        trackId: String,
+        serverId: String,
+        sha256: String,
+        title: String,
+        artist: String,
+    ) {
+        sp(ctx).edit()
+            .putString(K_SERVER_ID, serverId)
+            .putString(K_SHA, sha256)
+            .putString(K_TRACK_ID, trackId)
+            .putString(K_TITLE, title)
+            .putString(K_ARTIST, artist)
+            .putString(K_PATH, "")
+            .commit()
+    }
+
+    fun lastServerId(ctx: Context): String = sp(ctx).getString(K_SERVER_ID, "") ?: ""
+    fun lastSha256(ctx: Context): String = sp(ctx).getString(K_SHA, "") ?: ""
+
+    /** 切回本地曲目时清掉「这是云歌」的标记（否则强停后会被误当成云歌去换票）。 */
+    fun clearCloud(ctx: Context) {
+        sp(ctx).edit().putString(K_SERVER_ID, "").putString(K_SHA, "").commit()
+    }
+
+    /** Dart 登录态 → 原生（只存 clientSessionId / 用户名，不存密码）。 */
+    fun setNativeAuth(
+        ctx: Context,
+        userId: String,
+        sessionId: String,
+        baseUrl: String,
+        deviceType: String,
+        cacheCapMb: Int,
+    ) {
+        sp(ctx).edit()
+            .putString(K_AUTH_USER, userId)
+            .putString(K_AUTH_SID, sessionId)
+            .putString(K_AUTH_BASE, baseUrl)
+            .putString(K_AUTH_DEVICE, deviceType)
+            .putInt(K_AUTH_CACHE_CAP, cacheCapMb)
+            .commit()
+    }
+
+    fun authUserId(ctx: Context): String = sp(ctx).getString(K_AUTH_USER, "") ?: ""
+    fun authSessionId(ctx: Context): String = sp(ctx).getString(K_AUTH_SID, "") ?: ""
+    fun authBaseUrl(ctx: Context): String = sp(ctx).getString(K_AUTH_BASE, "") ?: ""
+    fun authDeviceType(ctx: Context): String = sp(ctx).getString(K_AUTH_DEVICE, "") ?: ""
+    fun authCacheCapMb(ctx: Context): Int = sp(ctx).getInt(K_AUTH_CACHE_CAP, 512)
+
     /** 标题为空时退回文件名（不含扩展名），再不行才是占位文字。 */
     fun lastTitle(ctx: Context): String {
         val t = sp(ctx).getString(K_TITLE, "") ?: ""
@@ -263,9 +331,11 @@ object NativePlaybackStore {
  * （③-A 起改写：服务持有队列，[setQueue] / [next] / [previous] 真切歌；只有本地文件，不含云端歌。
  *   Dart 仍传单曲时队列长度为 1。）
  */
+@androidx.annotation.OptIn(UnstableApi::class)
 class LxNativePlayer(
     context: Context,
     private val onStateChanged: () -> Unit,
+    private val onTicketExpired: () -> Unit = {},
 ) {
     /** [parseQueue] 的结果：items 与 ids 一一对应，startIndex 已按过滤后的下标算好。 */
     class ParsedQueue(val items: List<MediaItem>, val startIndex: Int)
@@ -361,9 +431,15 @@ class LxNativePlayer(
                     // 强停后点小组件续播走 playFile，mediaId 就是 lastTrackId，这里为 true。
                     val sameTrack = mediaItem.mediaId.isNotEmpty() &&
                         mediaItem.mediaId == NativePlaybackStore.lastTrackId(app)
+                    // 2026-12-18（B 切片）：云歌的 uri 是 http(s) 的 streamUrl，
+                    // 不能把它的 path 当成磁盘路径写进 lastPath（否则强停后 playFile 会去开
+                    // /api/music/stream/... 这个「文件」）。
+                    val mediaUri = mediaItem.localConfiguration?.uri
+                    val isRemote = mediaUri != null &&
+                        (mediaUri.scheme == "http" || mediaUri.scheme == "https")
                     NativePlaybackStore.saveTrack(
                         app,
-                        mediaItem.localConfiguration?.uri?.path ?: NativePlaybackStore.lastPath(app),
+                        if (isRemote) "" else (mediaUri?.path ?: NativePlaybackStore.lastPath(app)),
                         md.title?.toString() ?: "",
                         md.artist?.toString() ?: "",
                         mediaItem.mediaId,
@@ -382,7 +458,8 @@ class LxNativePlayer(
                     // 2026-12-11（闪一下）：同曲续播保留小组件现有封面、当场重画一次；换歌则清封面但先不重画，
                     // 等 loadArtwork 读完（含读不到）由 pushArtFromNative 一次画好「曲目 + 封面」，不出无封面的中间帧。
                     // 没有本地路径就不会去读封面，只能当场重画，否则新曲目一直画不出来。
-                    val artPath = mediaItem.localConfiguration?.uri?.path
+                    // 云歌（http）没有本地文件可抠封面：artPath 置 null，等下一步走服务端封面。
+                    val artPath = if (isRemote) null else mediaUri?.path
                     MusicWidgetProviderBase.pushTrackFromNative(
                         app,
                         MusicNotificationBridge.title,
@@ -405,8 +482,23 @@ class LxNativePlayer(
             override fun onPlayerError(error: PlaybackException) {
                 Log.w(TAG, "原生播放出错: ${error.errorCodeName} ${error.message}")
                 publish()
+                // 2026-12-18（B 切片）：票过期 / 被拒时，原生去重新换票再试一次。
+                // 只有 HTTP 401/403 才算「票的问题」；其它错不重试（用户定过：不要自动恢复/跳过）。
+                if (isTicketHttpError(error)) onTicketExpired()
             }
         })
+    }
+
+    /** 沿 cause 链找 HttpDataSource 的 401/403。ExoPlayer 把它包在 PlaybackException 里。 */
+    private fun isTicketHttpError(error: PlaybackException): Boolean {
+        var c: Throwable? = error.cause
+        while (c != null) {
+            if (c is HttpDataSource.InvalidResponseCodeException) {
+                return c.responseCode == 401 || c.responseCode == 403
+            }
+            c = c.cause
+        }
+        return false
     }
 
     val isPlaying: Boolean get() = player.isPlaying
@@ -448,6 +540,58 @@ class LxNativePlayer(
         val ok = setQueue(listOf(item), 0, (startMs - RESUME_REWIND_MS).coerceAtLeast(0L))
         if (ok) Log.i(TAG, "原生开始播放: $path @${startMs}ms")
         return ok
+    }
+
+    /**
+     * 播放一首**云端**曲目（B 方案纵向切片，2026-12-18）。
+     *
+     * 单曲走 `setMediaSource`（不是 setQueue）：切片只验「一首云歌」的纵向链路，
+     * 不把它塞进原生的本地队列里（队列里每首都有 path，云歌没有）。
+     * 缓存走 Media3 的 SimpleCache + CacheDataSource；key 用 `music:<sha|serverId>`，
+     * 不能拿带票据的 URL 当 key（每次换票 URL 都变）。
+     *
+     * 返回 false = 建立音源失败；调用方必须兜底报错，不许静默。
+     */
+    fun playCloud(
+        serverId: String,
+        sha256: String,
+        url: String,
+        title: String,
+        artist: String,
+        startMs: Long,
+        autoplay: Boolean,
+    ): Boolean {
+        if (url.isBlank()) {
+            Log.w(TAG, "云歌没有可播地址")
+            return false
+        }
+        return try {
+            val key = NativeMusicCache.keyFor(serverId, sha256)
+            val item = MediaItem.Builder()
+                .setMediaId(NativePlaybackStore.lastTrackId(app))
+                .setUri(url)
+                .setCustomCacheKey(key)
+                .setMediaMetadata(
+                    MediaMetadata.Builder().setTitle(title).setArtist(artist).build()
+                )
+                .build()
+            val cacheFactory = CacheDataSource.Factory()
+                .setCache(NativeMusicCache.cache(app))
+                .setUpstreamDataSourceFactory(
+                    DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
+                )
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            val source = DefaultMediaSourceFactory(cacheFactory).createMediaSource(item)
+            player.playWhenReady = autoplay
+            player.setMediaSource(source, startMs.coerceAtLeast(0L))
+            player.prepare()
+            if (autoplay) player.play()
+            Log.i(TAG, "原生云歌: serverId=$serverId @${startMs}ms cacheKey=$key cached=${NativeMusicCache.cachedBytes(app, key)}B")
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "原生云歌播放失败: $e")
+            false
+        }
     }
 
     /**

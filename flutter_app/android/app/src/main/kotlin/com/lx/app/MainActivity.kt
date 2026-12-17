@@ -100,7 +100,10 @@ class MainActivity: FlutterActivity() {
                     call.method == "engineCommand" ||
                     call.method == "engineStart" ||
                     // engineSkipTo（2026-12-10）同理：原生队列内切歌，交棒会把正在放的原生停掉。
-                    call.method == "engineSkipTo") null
+                    call.method == "engineSkipTo" ||
+                    // 2026-12-18（B 切片）：云歌起点 + 登录态同步，都不是「Dart 来接管播放」。
+                    call.method == "engineStartCloud" ||
+                    call.method == "setNativeAuth") null
                 else MusicPlaybackService.handoffToDart(this)
             when (call.method) {
                 "isSupported" -> result.success(true)
@@ -241,6 +244,40 @@ class MainActivity: FlutterActivity() {
                     // false = 播放器不在 / 不在队列里，Dart 回退 engineStart 重发整份队列。
                     val id = call.argument<String>("trackId") ?: ""
                     result.success(id.isNotBlank() && MusicPlaybackService.skipTo(id))
+                }
+                "engineStartCloud" -> {
+                    // 2026-12-18（B 切片）：native 引擎下播一首云端曲目（原生自己换票 + SimpleCache）。
+                    // 返回 true 只代表「已发出」，成败看快照 owner=NATIVE 或 onEngineError。
+                    val serverId = call.argument<String>("serverId") ?: ""
+                    val trackId = call.argument<String>("trackId") ?: ""
+                    if (serverId.isBlank() || trackId.isBlank()) {
+                        result.success(false)
+                    } else {
+                        MusicPlaybackService.engineStartCloud(
+                            this,
+                            trackId = trackId,
+                            serverId = serverId,
+                            sha256 = call.argument<String>("sha256") ?: "",
+                            title = call.argument<String>("title") ?: "",
+                            artist = call.argument<String>("artist") ?: "",
+                            positionMs = (call.argument<Number>("positionMs") ?: 0).toLong(),
+                            autoplay = call.argument<Boolean>("autoplay") ?: true,
+                        )
+                        result.success(true)
+                    }
+                }
+                "setNativeAuth" -> {
+                    // 2026-12-18：Dart 把登录态（用户名 + clientSessionId）同步给原生，供云歌换票用。
+                    // 只存这两样 + baseUrl/deviceType；绝不存密码。
+                    NativePlaybackStore.setNativeAuth(
+                        this,
+                        userId = call.argument<String>("userId") ?: "",
+                        sessionId = call.argument<String>("clientSessionId") ?: "",
+                        baseUrl = call.argument<String>("baseUrl") ?: "",
+                        deviceType = call.argument<String>("deviceType") ?: "mobile",
+                        cacheCapMb = (call.argument<Number>("cacheCapMb") ?: 512).toInt(),
+                    )
+                    result.success(true)
                 }
                 "setEngineMode" -> {
                     // 用户意图的唯一来源是 Dart；原生只读（见 NativePlaybackStore.engineMode）。
@@ -753,4 +790,3 @@ class MainActivity: FlutterActivity() {
         }
     }
 }
-

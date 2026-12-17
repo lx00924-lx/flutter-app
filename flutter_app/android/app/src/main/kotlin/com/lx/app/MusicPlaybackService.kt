@@ -12,7 +12,9 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.graphics.BitmapFactory
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
@@ -21,6 +23,7 @@ import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.media.app.NotificationCompat.MediaStyle
+import java.util.concurrent.Executors
 
 /**
  * 音乐通知栏 + 锁屏卡片 + 耳机线控 +（引擎不在时的）原生播放。
@@ -70,6 +73,9 @@ class MusicPlaybackService : Service() {
 
         /** 强停后播放器不在时按的 next / prev / repeat / shuffle：起来之后补执行（2026-12-10）。 */
         const val EXTRA_PENDING_COMMAND = "pending_command"
+
+        /** 2026-12-18（B 切片）：这次 ACTION_NATIVE_PLAY 是「播一首云歌」（由 Dart 的 engineStartCloud 发起）。 */
+        const val EXTRA_CLOUD_START = "cloud_start"
 
         /** 只改模式、不该顺带出声的命令。 */
         private val MODE_COMMANDS = setOf(
@@ -155,7 +161,7 @@ class MusicPlaybackService : Service() {
          * ⚠️ 失败不 launchAppForPlay：App 就在前台，`?play=1` 会触发 resumeForWidget → 又转发 play
          * → 又起原生，可能来回打转。改为推一帧 owner=NONE，Dart 据此立刻回滚。
          */
-        fun engineStart(
+    fun engineStart(
             context: Context,
             trackId: String,
             path: String,
@@ -165,9 +171,11 @@ class MusicPlaybackService : Service() {
             autoplay: Boolean,
             // ③-A：可选队列。默认 null 是为了兼容 —— MainActivity / Dart 这一笔都不改，仍走单曲。
             tracksJson: String? = null,
-        ) {
-            NativePlaybackStore.saveTrack(context, path, title, artist, trackId)
-            NativePlaybackStore.savePosition(context, positionMs)
+    ) {
+        NativePlaybackStore.saveTrack(context, path, title, artist, trackId)
+        // 2026-12-18：切到本地曲目就把「当前是云歌」的标记清掉（否则强停后会被误当成云歌去换票）。
+        NativePlaybackStore.clearCloud(context)
+        NativePlaybackStore.savePosition(context, positionMs)
             val intent = Intent(context, MusicPlaybackService::class.java).apply {
                 action = ACTION_NATIVE_PLAY
                 putExtra(EXTRA_AUTOPLAY, autoplay)
@@ -262,10 +270,56 @@ class MusicPlaybackService : Service() {
         }
     }
 
+    /**
+     * 2026-12-18（B 方案纵向切片）：让原生从 [positionMs] 起播一首**云端**曲目。
+     *
+     * 与 [engineStart] 的区别：这里没有本地 path；服务拿到之后自己向 `/api/music/list`
+     * 换一张新票，再交给 [LxNativePlayer.playCloud]（Media3 SimpleCache 缓存）。
+     * 返回 true 只代表已发出，成败由快照（owner=NATIVE）或 onEngineError 告诉 Dart。
+     */
+    fun engineStartCloud(
+        context: Context,
+        trackId: String,
+        serverId: String,
+        sha256: String,
+        title: String,
+        artist: String,
+        positionMs: Long,
+        autoplay: Boolean,
+    ) {
+        NativePlaybackStore.saveCloudTrack(context, trackId, serverId, sha256, title, artist)
+        NativePlaybackStore.savePosition(context, positionMs)
+        val intent = Intent(context, MusicPlaybackService::class.java).apply {
+            action = ACTION_NATIVE_PLAY
+            putExtra(EXTRA_AUTOPLAY, autoplay)
+            putExtra(EXTRA_FROM_DART, true)
+            putExtra(EXTRA_CLOUD_START, true)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "engineStartCloud 拉不起前台服务: $e")
+            NativePlaybackStore.setOwner(context, PlaybackOwner.NONE)
+            MusicNotificationBridge.sendEngineError("拉不起原生播放服务：${e.localizedMessage}")
+            pushNoneSnapshot(context)
+        }
+    }
+
     private var session: MediaSessionCompat? = null
 
     /** 只在 owner == NATIVE 时非空。 */
     private var player: LxNativePlayer? = null
+
+    // 2026-12-18（B 方案纵向切片）：云歌换票在后台线程做，结果回主线程处理。
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val cloudExecutor = Executors.newSingleThreadExecutor()
+    private var cloudRequestSeq = 0
+    private var cloudRetryCount = 0
+    private var cloudFromDart = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -286,6 +340,7 @@ class MusicPlaybackService : Service() {
                 fromDart = intent.getBooleanExtra(EXTRA_FROM_DART, false),
                 tracksJson = intent.getStringExtra(EXTRA_TRACKS_JSON),
                 pendingCommand = pending,
+                cloudStart = intent.getBooleanExtra(EXTRA_CLOUD_START, false),
             )
             return START_NOT_STICKY
         }
@@ -299,6 +354,7 @@ class MusicPlaybackService : Service() {
 
     override fun onDestroy() {
         releaseNative()
+        runCatching { cloudExecutor.shutdownNow() }
         instance = null
         try {
             session?.isActive = false
@@ -318,6 +374,7 @@ class MusicPlaybackService : Service() {
         fromDart: Boolean = false,
         tracksJson: String? = null,
         pendingCommand: String? = null,
+        cloudStart: Boolean = false,
     ) {
         val ctx = applicationContext
         MusicNotificationBridge.applyState(
@@ -332,7 +389,11 @@ class MusicPlaybackService : Service() {
 
         if (player == null) {
             player = try {
-                LxNativePlayer(this) { refreshNotification() }
+                LxNativePlayer(
+                    this,
+                    onStateChanged = { refreshNotification() },
+                    onTicketExpired = { onCloudTicketExpired() },
+                )
             } catch (e: Exception) {
                 Log.w(TAG, "创建原生播放器失败: $e")
                 null
@@ -342,6 +403,24 @@ class MusicPlaybackService : Service() {
             player?.setShuffle(NativePlaybackStore.queueShuffle(ctx))
             player?.setRepeatMode(NativePlaybackStore.queueRepeat(ctx))
         }
+
+        // 2026-12-18（B 切片）：云端曲目走单独一条路（不进本地队列）。
+        // 强停后（tracksJson 为 null）只要 lastServerId 还在，就仍然走云歌的换票路径。
+        if (cloudStart) {
+            // 正在放本地歌时切云歌：先把旧音源停掉。stop() 会把旧歌的位置写盘，
+            // 所以要在它之后把 Dart 刚发来的云歌位置写回去（否则续播位置变成旧歌的）。
+            val cloudPos = NativePlaybackStore.lastPositionMs(ctx)
+            player?.stop()
+            NativePlaybackStore.savePosition(ctx, cloudPos)
+        }
+        val cloudMode = cloudStart ||
+            (tracksJson == null && NativePlaybackStore.lastServerId(ctx).isNotBlank())
+        if (cloudMode) {
+            cloudFromDart = fromDart
+            startCloudPlayback(autoplay, fromDart, pendingCommand)
+            return
+        }
+
         // ③-A：有队列走 setQueue；解析失败 / 全部文件不在则退回单曲，不因队列坏掉整个切换失败。
         // 2026-12-10：Dart 没带队列（小组件 / 线控冷启动）时用落盘的整份队列，不再直接退回单曲。
         val json = tracksJson ?: NativePlaybackStore.queueJson(ctx).takeIf { it.isNotBlank() }
@@ -375,6 +454,104 @@ class MusicPlaybackService : Service() {
             // Dart 主动切引擎（App 在前台）：推 NONE 让 Dart 回滚，不再拉 App（见 engineStart 注释）。
             if (fromDart) pushNoneSnapshot(ctx) else launchAppForPlay(ctx)
         }
+    }
+
+    // ==================== 云歌：原生取票（B 方案纵向切片，2026-12-18） ====================
+
+    /**
+     * 原生向中继重新换票（后台线程），拿到 URL 后交给 [LxNativePlayer.playCloud]。
+     *
+     * 这个切片只做**一首**云歌：不走 setQueue，不接 next/prev；本地队列那条老路完全不动。
+     * 失败必须走 [failCloudPlayback]（onEngineError → Dart 弹错；App 不在就退回拉起 App）。
+     */
+    private fun startCloudPlayback(autoplay: Boolean, fromDart: Boolean, pendingCommand: String?) {
+        val ctx = applicationContext
+        val serverId = NativePlaybackStore.lastServerId(ctx)
+        if (serverId.isBlank()) {
+            failCloudPlayback("没有云端曲目信息", fromDart)
+            return
+        }
+        val seq = ++cloudRequestSeq
+        cloudExecutor.execute {
+            try {
+                val ticket = NativeCloudTicket.fetch(ctx, serverId)
+                mainHandler.post {
+                    if (seq != cloudRequestSeq) return@post
+                    val p = player
+                    if (p == null) {
+                        failCloudPlayback("原生播放器不在", fromDart)
+                        return@post
+                    }
+                    val ok = p.playCloud(
+                        serverId = serverId,
+                        sha256 = ticket.sha256,
+                        url = ticket.url,
+                        title = NativePlaybackStore.lastTitle(ctx),
+                        artist = NativePlaybackStore.lastArtist(ctx),
+                        startMs = NativePlaybackStore.lastPositionMs(ctx),
+                        autoplay = autoplay,
+                    )
+                    if (!ok) {
+                        failCloudPlayback("原生云歌音源建立失败", fromDart)
+                        return@post
+                    }
+                    cloudRetryCount = 0
+                    if (!autoplay) p.pause()
+                    NativePlaybackStore.setOwner(ctx, PlaybackOwner.NATIVE)
+                    Log.i(TAG, "owner=NATIVE (cloud)")
+                    pendingCommand?.let { handleNative(it, null) }
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    if (seq == cloudRequestSeq) failCloudPlayback(e.message ?: "换票失败", fromDart)
+                }
+            }
+        }
+    }
+
+    /** 播放器报 HTTP 401/403 时：重新换一次票，从当前位置重试一次（不无限重试）。 */
+    private fun onCloudTicketExpired() {
+        val ctx = applicationContext
+        val p = player ?: return
+        if (cloudRetryCount >= 1) {
+            failCloudPlayback("播放地址已过期，重新换票后仍失败", cloudFromDart)
+            return
+        }
+        cloudRetryCount += 1
+        val seq = ++cloudRequestSeq
+        val pos = p.positionMs
+        val serverId = NativePlaybackStore.lastServerId(ctx)
+        Log.i(TAG, "云歌票据失效，重新换票重试 @${pos}ms")
+        cloudExecutor.execute {
+            try {
+                val ticket = NativeCloudTicket.fetch(ctx, serverId)
+                mainHandler.post {
+                    if (seq != cloudRequestSeq) return@post
+                    val ok = player?.playCloud(
+                        serverId = serverId,
+                        sha256 = ticket.sha256,
+                        url = ticket.url,
+                        title = NativePlaybackStore.lastTitle(ctx),
+                        artist = NativePlaybackStore.lastArtist(ctx),
+                        startMs = pos,
+                        autoplay = true,
+                    ) ?: false
+                    if (!ok) failCloudPlayback("重新换票后仍无法播放", cloudFromDart)
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    if (seq == cloudRequestSeq) failCloudPlayback(e.message ?: "重新换票失败", cloudFromDart)
+                }
+            }
+        }
+    }
+
+    private fun failCloudPlayback(message: String, fromDart: Boolean) {
+        Log.w(TAG, "云歌播放失败：$message")
+        MusicNotificationBridge.sendEngineError(message)
+        NativePlaybackStore.setOwner(applicationContext, PlaybackOwner.NONE)
+        stopNativeService()
+        if (fromDart) pushNoneSnapshot(applicationContext) else launchAppForPlay(applicationContext)
     }
 
     private fun handleNative(cmd: String, arg: Any?) {

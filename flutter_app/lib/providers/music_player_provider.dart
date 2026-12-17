@@ -12,6 +12,8 @@ import 'package:uuid/uuid.dart';
 
 import '../models/music_playlist.dart';
 import '../models/music_track.dart';
+import '../models/app_settings.dart';
+import '../config/app_config.dart';
 import '../services/artwork_reader.dart';
 import '../services/music_cover_cache.dart';
 import '../services/desktop_lyrics_service.dart';
@@ -601,6 +603,8 @@ class MusicPlayerProvider extends ChangeNotifier {
     // 强停后打开 App 的那一两帧正是 owner=NATIVE，交棒前还会推最后一帧 owner=NATIVE + isPlaying=false ——
     // engine=dart 时抄了就和 just_audio 打架，所以第一条件就是 engine=native。
     MusicNotificationService.instance.onStateSnapshot = _onEngineSnapshot;
+    // 2026-12-18（B 切片）：原生云歌换票失败等明确错误 → 直接显示在界面上。
+    MusicNotificationService.instance.onEngineError = _onNativeEngineError;
     await MusicWidgetService.instance.init();
     await DesktopLyricsService.instance.init();
     // 下载票据过期（TTL 6 小时）时的刷票回调：只在这里设一次，不在每次下载时重设。
@@ -2200,9 +2204,33 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 会把 PageView 拽回原页，等快照到了又翻过去 —— 来回闪一下。快照到达后以快照为准。
   Future<void> _playIndexOnEngine(int index) async {
     final t = _tracks[index];
-    if (t.isServer || !t.exists) {
-      // 原生队列只有本地文件。别静默：点了没反应是最难查的形状。
-      _error = '原生播放引擎暂不支持云端歌曲，请在 设置 → 音乐 切回 Dart 引擎再播放';
+    if (t.isServer) {
+      // 2026-12-18（B 方案纵向切片）：云歌走原生自己换票 + Media3 SimpleCache 的单曲路径。
+      // 只验「一首云歌」的纵向链路；它不进本地队列（next/prev 暂时仍不包含云歌）。
+      _clearError();
+      _currentIndex = index;
+      _position = Duration.zero;
+      _duration = t.duration ?? _duration;
+      notifyListeners();
+      unawaited(_rememberTrack(t));
+      final ok = await MusicNotificationService.instance.engineStartCloud(
+        trackId: t.id,
+        serverId: t.serverId,
+        sha256: t.sha256,
+        title: t.title,
+        artist: t.artist,
+        positionMs: 0,
+        autoplay: true,
+      );
+      if (!ok) {
+        _error = '切歌失败：原生播放引擎没有响应';
+        notifyListeners();
+      }
+      return;
+    }
+    if (!t.exists) {
+      // 别静默：点了没反应是最难查的形状。
+      _error = '文件不存在：${t.path}';
       notifyListeners();
       return;
     }
@@ -2403,6 +2431,9 @@ class MusicPlayerProvider extends ChangeNotifier {
       if (!ok) unawaited(_rollbackEngine('engineStart 调用失败'));
       return done.future;
     }
+    final beforeTrack = currentTrack;
+    final beforeIndex = _currentIndex;
+    final beforePos = _position;
     _engineSwitching = true;
     notifyListeners();
     await svc.setEngineMode('dart');
@@ -2412,6 +2443,12 @@ class MusicPlayerProvider extends ChangeNotifier {
     _syncNotification(force: true);
     _engineSwitching = false;
     notifyListeners();
+    if (beforeTrack?.isServer == true && beforeIndex >= 0) {
+      // 2026-12-18（B 切片）：云歌没有本地 path，原生交棒带回来的 handoffPath 是空串，
+      // handleNativeHandoff 按路径找不到它。这里改由 Dart 自己从记录的位置重新加载这首
+      // （Dart 引擎走它原来的云端缓存源），否则切回 Dart 后歌就停了。
+      await _playIndex(beforeIndex, resumeAt: beforePos);
+    }
     return null;
   }
 
@@ -3136,6 +3173,9 @@ class MusicPlayerProvider extends ChangeNotifier {
   Future<void> _applySettings() async {
     final acc = _settings.settings.loginAccount.trim();
     if (_initialized && acc != _account) await _switchAccount(acc);
+    // 2026-12-18（B 切片）：登录态 / 服务器地址 / 缓存上限变了都同步给原生。
+    // 原生换票只认这份（clientSessionId + 用户名），不存密码。
+    await _pushNativeAuth();
     await MusicNotificationService.instance
         .setLockScreenVisible(_settings.settings.musicShowOnLockScreen);
     await _enforceCacheCap();
@@ -3153,6 +3193,27 @@ class MusicPlayerProvider extends ChangeNotifier {
     } else {
       await DesktopLyricsService.instance.hide();
     }
+  }
+
+  /// 2026-12-18（B 切片）：把 Dart 的登录态 / 地址 / 缓存上限同步给原生。
+  ///
+  /// 空值也照样发（退出登录 → 原生把旧凭证清空）。不传密码。
+  Future<void> _pushNativeAuth() async {
+    final s = _settings.settings;
+    await MusicNotificationService.instance.setNativeAuth(
+      userId: s.loginAccount.trim(),
+      clientSessionId: s.clientSessionId.trim(),
+      baseUrl: AppConfig.normalizedServerBaseUrl,
+      deviceType: AppSettings.currentDeviceType,
+      cacheCapMb: s.musicCacheCapMb,
+    );
+  }
+
+  /// 原生引擎的明确错误（2026-12-18，B 切片）：显示出来，不静默。
+  void _onNativeEngineError(String message) {
+    debugPrint('[Music][WARN] 原生引擎错误: $message');
+    _error = message;
+    notifyListeners();
   }
 
   /// 换账号（含退出登录 = 空账号）。
@@ -3282,6 +3343,7 @@ class MusicPlayerProvider extends ChangeNotifier {
     }
     MusicNotificationService.instance.onNativeHandoff = null;
     MusicNotificationService.instance.onStateSnapshot = null;
+    MusicNotificationService.instance.onEngineError = null;
     // 浮窗是原生 View，**不属于这个 widget 树**，provider 销毁不会连带收掉它。
     // 不收的话：热重载 / 退出登录换账号之后，桌面上会永久挂着一行停住不动的歌词，
     // 而且新 provider 的 `_lastText` 是空串，得等下一句歌词才会重新接管它。

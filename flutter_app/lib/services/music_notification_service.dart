@@ -203,6 +203,10 @@ class MusicNotificationService {
         onStateSnapshot?.call(snap);
       }
       return null;
+    } else if (call.method == 'onEngineError') {
+      // 2026-12-18（B 切片）：原生云歌换票失败等明确错误，必须让界面看得见。
+      onEngineError?.call(call.arguments?.toString() ?? '原生播放引擎出错');
+      return null;
     } else if (call.method != 'onMusicCommand') {
       return null;
     }
@@ -319,6 +323,62 @@ class MusicNotificationService {
     }
   }
 
+  /// 2026-12-18（B 方案纵向切片）：native 引擎下播一首**云端**曲目。
+  ///
+  /// 原生自己用 [setNativeAuth] 同步过去的登录态去 `/api/music/list` 换票，
+  /// 再用 Media3 SimpleCache 播放；Dart 只给曲目元数据。返回 true 只代表已发出。
+  Future<bool> engineStartCloud({
+    required String trackId,
+    required String serverId,
+    required String sha256,
+    required String title,
+    required String artist,
+    required int positionMs,
+    required bool autoplay,
+  }) async {
+    if (!_available) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('engineStartCloud', <String, Object?>{
+        'trackId': trackId,
+        'serverId': serverId,
+        'sha256': sha256,
+        'title': title,
+        'artist': artist,
+        'positionMs': positionMs,
+        'autoplay': autoplay,
+      });
+      return ok ?? false;
+    } catch (e) {
+      debugPrint('[MusicNotification][WARN] engineStartCloud 失败: $e');
+      return false;
+    }
+  }
+
+  /// 把 App 的登录态同步给原生（只给换票需要的两项 + 地址/设备类型，**不传密码**）。
+  ///
+  /// 2026-12-18（B 切片）：原生在 Dart 不在时也要能自己向中继换票。
+  /// 退出登录 / 换账号时 Dart 会再调一次（空值即清空）。
+  Future<void> setNativeAuth({
+    required String userId,
+    required String clientSessionId,
+    required String baseUrl,
+    required String deviceType,
+    required int cacheCapMb,
+  }) async {
+    if (!_available) return;
+    try {
+      await _channel.invokeMethod<Object?>('setNativeAuth', <String, Object?>{
+        'userId': userId,
+        'clientSessionId': clientSessionId,
+        'baseUrl': baseUrl,
+        'deviceType': deviceType,
+        'cacheCapMb': cacheCapMb,
+      });
+    } catch (e) {
+      debugPrint('[MusicNotification][WARN] 同步原生登录态失败: $e');
+    }
+  }
+
   /// 把当前播放状态推给原生。
   ///
   /// [positionMs] 不进指纹 —— 那是每秒都变的东西。只有换歌、播放/暂停、
@@ -391,6 +451,9 @@ class MusicNotificationService {
 
   /// ① 反向通道：服务推来的状态快照（2026-12-08）。订阅方**只读**，绝不回写原生。
   void Function(MusicEngineSnapshot snapshot)? onStateSnapshot;
+
+  /// 2026-12-18（B 切片）：原生引擎的明确错误（云歌换票失败等）。
+  void Function(String message)? onEngineError;
 
   /// 把**桌面歌词开关的当前状态**推给原生，让「词」按钮显示成开/关。
   ///

@@ -213,6 +213,9 @@ object MusicNotificationBridge {
     /** 原生 → Dart 的状态快照方法名（不是 CMD_*，不参与 music_command_test 的交叉核对）。 */
     const val METHOD_SNAPSHOT = "onStateSnapshot"
 
+    /** 原生 → Dart 的播放错误（B 方案纵向切片：云歌换票失败等，必须让界面看得见）。 */
+    const val METHOD_ENGINE_ERROR = "onEngineError"
+
     /**
      * ① 反向通道：服务持有的状态推给 Dart。
      * channel 为空（引擎不在）**静默 return** —— saveTick 每秒调一次，记日志会刷屏；
@@ -225,6 +228,18 @@ object MusicNotificationBridge {
                 ch.invokeMethod(METHOD_SNAPSHOT, snapshot)
             } catch (e: Exception) {
                 Log.w(TAG, "推送状态快照失败: ${e.localizedMessage}")
+            }
+        }
+    }
+
+    /** 原生引擎的明确失败（不是静默丢事件）：Dart 收到就设 _error 并提示。 */
+    fun sendEngineError(message: String) {
+        val ch = channel ?: return
+        Handler(Looper.getMainLooper()).post {
+            try {
+                ch.invokeMethod(METHOD_ENGINE_ERROR, message)
+            } catch (e: Exception) {
+                Log.w(TAG, "推送引擎错误失败: ${e.localizedMessage}")
             }
         }
     }
