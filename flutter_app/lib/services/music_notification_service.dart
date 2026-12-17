@@ -273,7 +273,8 @@ class MusicNotificationService {
 
   /// engine=native 时在原生**已持有**的队列里按 [trackId] 切歌（2026-12-10，队列归原生第一步）。
   ///
-  /// 只传 id 不传下标：`_tracks` 含云端歌，原生队列只有本地存在的文件，两边下标不对齐。
+  /// 只传 id 不传下标：Dart 的 `_tracks` 与原生队列的下标可能因本地文件缺失而不同
+  /// （2026-12-18 起原生队列也含云端歌）。
   /// 返回 false = 通道不通 / 播放器不在 / 这首不在原生队列里 —— 调用方回退 [engineStart]。
   Future<bool> engineSkipTo(String trackId) async {
     if (!_available) return false;

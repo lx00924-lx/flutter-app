@@ -2202,37 +2202,45 @@ class MusicPlayerProvider extends ChangeNotifier {
   ///
   /// 先把 `_currentIndex` 设过去再等快照：否则沉浸页翻页提交后 build 看到「歌没变」，
   /// 会把 PageView 拽回原页，等快照到了又翻过去 —— 来回闪一下。快照到达后以快照为准。
+  ///
+  /// 2026-12-18（B 队列）：云歌也走同一条 `engineStart` + 整份队列；不再用 engineStartCloud 单曲入口。
+  List<Map<String, Object?>> _nativeQueueTracks() {
+    final out = <Map<String, Object?>>[];
+    for (final x in _tracks) {
+      if (x.isServer) {
+        if (x.serverId.isEmpty) continue;
+        final url = MusicApiService.instance.absoluteStreamUrl(x);
+        if (url.isEmpty) continue;
+        out.add(<String, Object?>{
+          'id': x.id,
+          'serverId': x.serverId,
+          'sha256': x.sha256,
+          'url': url,
+          'title': x.title,
+          'artist': x.artist,
+        });
+      } else if (x.exists) {
+        out.add(<String, Object?>{
+          'id': x.id,
+          'path': x.path,
+          'title': x.title,
+          'artist': x.artist,
+        });
+      }
+    }
+    return out;
+  }
+
   Future<void> _playIndexOnEngine(int index) async {
     final t = _tracks[index];
-    if (t.isServer) {
-      // 2026-12-18（B 方案纵向切片）：云歌走原生自己换票 + Media3 SimpleCache 的单曲路径。
-      // 只验「一首云歌」的纵向链路；它不进本地队列（next/prev 暂时仍不包含云歌）。
-      _clearError();
-      _currentIndex = index;
-      _position = Duration.zero;
-      _duration = t.duration ?? _duration;
-      // 切到云歌即离开旧歌的播放态；成功等原生快照再置 true，失败（onEngineError）就停在 false。
-      _playing = false;
-      notifyListeners();
-      unawaited(_rememberTrack(t));
-      final ok = await MusicNotificationService.instance.engineStartCloud(
-        trackId: t.id,
-        serverId: t.serverId,
-        sha256: t.sha256,
-        title: t.title,
-        artist: t.artist,
-        positionMs: 0,
-        autoplay: true,
-      );
-      if (!ok) {
-        _error = '切歌失败：原生播放引擎没有响应';
-        notifyListeners();
-      }
-      return;
-    }
-    if (!t.exists) {
+    if (!t.isServer && !t.exists) {
       // 别静默：点了没反应是最难查的形状。
       _error = '文件不存在：${t.path}';
+      notifyListeners();
+      return;
+    }
+    if (t.isServer && MusicApiService.instance.absoluteStreamUrl(t).isEmpty) {
+      _error = '这首歌没有可播放的云端地址';
       notifyListeners();
       return;
     }
@@ -2240,6 +2248,8 @@ class MusicPlayerProvider extends ChangeNotifier {
     _currentIndex = index;
     _position = Duration.zero;
     _duration = t.duration ?? _duration;
+    // 切到云歌即离开旧歌的播放态；成功等原生快照再置 true，失败（onEngineError）就停在 false。
+    if (t.isServer) _playing = false;
     notifyListeners();
     unawaited(_rememberTrack(t));
     // 命中原生队列就只 seek，不重发；成败仍以快照为准（_onEngineSnapshot 按 trackKey 抄）。
@@ -2251,16 +2261,7 @@ class MusicPlayerProvider extends ChangeNotifier {
       artist: t.artist,
       positionMs: 0,
       autoplay: true,
-      tracks: <Map<String, Object?>>[
-        for (final x in _tracks)
-          if (!x.isServer && x.exists)
-            <String, Object?>{
-              'id': x.id,
-              'path': x.path,
-              'title': x.title,
-              'artist': x.artist,
-            },
-      ],
+      tracks: _nativeQueueTracks(),
     );
     if (!ok) {
       _error = '切歌失败：原生播放引擎没有响应';
@@ -2388,8 +2389,14 @@ class MusicPlayerProvider extends ChangeNotifier {
     final svc = MusicNotificationService.instance;
     if (mode == 'native') {
       final t = currentTrack;
-      if (t == null || t.isServer || !t.exists) {
-        return '当前是云端歌曲，切到原生引擎前请先选一首本地歌曲';
+      if (t == null) {
+        return '当前没有可播放的歌曲';
+      }
+      if (!t.isServer && !t.exists) {
+        return '当前歌曲的本地文件不存在，无法切到原生引擎';
+      }
+      if (t.isServer && MusicApiService.instance.absoluteStreamUrl(t).isEmpty) {
+        return '这首歌没有可播放的云端地址';
       }
       final from = (trackId: t.id, position: _position, wasPlaying: _playing);
       final done = Completer<String?>();
@@ -2408,19 +2415,10 @@ class MusicPlayerProvider extends ChangeNotifier {
       _updatePositionSaveTimer();
       _engineSwitchTimer = Timer(const Duration(seconds: 3),
           () => unawaited(_rollbackEngine('3 秒内没等到 owner=NATIVE')));
-      // ③-B：队列 = 整个曲库的本地曲目（按 _tracks 全局顺序，与 Dart「下一首」语义一致）。
-      // 跳过云端歌和文件已不在的；原生 parseQueue 还会再按 exists 过滤一遍。
+      // ③-B：队列 = 整个曲库（按 _tracks 全局顺序，与 Dart「下一首」语义一致）。
+      // 2026-12-18（B 队列）：云端歌也进队列（带 serverId/sha256/url）；本地文件已不在的仍跳过。
       // ⚠️ 别顺手改成「当前文件夹内」—— 那是改播放语义，单独一笔。
-      final queue = <Map<String, Object?>>[
-        for (final x in _tracks)
-          if (!x.isServer && x.exists)
-            <String, Object?>{
-              'id': x.id,
-              'path': x.path,
-              'title': x.title,
-              'artist': x.artist,
-            },
-      ];
+      final queue = _nativeQueueTracks();
       final ok = await svc.engineStart(
         trackId: t.id,
         path: t.path,

@@ -148,7 +148,8 @@ class MusicPlaybackService : Service() {
         /**
          * 切歌（2026-12-10，队列归原生第一步）：在原生**已持有**的队列里按 trackId 跳过去，不重发队列、不 startForegroundService。
          * 返回 false = 服务 / 播放器不在，或这首不在原生队列里 —— Dart 据此回退 [engineStart] 原路径。
-         * ⚠️ 用 trackId 不用下标：Dart 的 _tracks 含云端歌，原生队列只有本地存在的文件，两边下标不对齐。
+         * ⚠️ 用 trackId 不用下标：Dart 的 _tracks 与原生队列的下标可能因本地文件缺失而不同
+         * （2026-12-18 起原生队列也含云端歌）。
          */
         fun skipTo(trackId: String): Boolean {
             val p = instance?.player ?: return false
@@ -320,6 +321,8 @@ class MusicPlaybackService : Service() {
     private var cloudRequestSeq = 0
     private var cloudRetryCount = 0
     private var cloudFromDart = false
+    /** 2026-12-18（B 队列）：每首云歌各有一次重试机会，换了曲目就归零（同一首重试过一次就停）。 */
+    private var cloudRetryTrackId = ""
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -404,8 +407,10 @@ class MusicPlaybackService : Service() {
             player?.setRepeatMode(NativePlaybackStore.queueRepeat(ctx))
         }
 
-        // 2026-12-18（B 切片）：云端曲目走单独一条路（不进本地队列）。
-        // 强停后（tracksJson 为 null）只要 lastServerId 还在，就仍然走云歌的换票路径。
+        // 2026-12-18（B 队列）：云歌已进同一个原生队列；这里只剩老的 engineStartCloud 单曲入口
+        // （Dart 不再调它）以及「落盘队列也解析不出、但 lastServerId 还在」时的单曲云歌兜底。
+        cloudRetryCount = 0
+        cloudRetryTrackId = NativePlaybackStore.lastTrackId(ctx)
         if (cloudStart) {
             // 正在放本地歌时切云歌：先把旧音源停掉。stop() 会把旧歌的位置写盘，
             // 所以要在它之后把 Dart 刚发来的云歌位置写回去（否则续播位置变成旧歌的）。
@@ -413,19 +418,19 @@ class MusicPlaybackService : Service() {
             player?.stop()
             NativePlaybackStore.savePosition(ctx, cloudPos)
         }
-        val cloudMode = cloudStart ||
-            (tracksJson == null && NativePlaybackStore.lastServerId(ctx).isNotBlank())
-        if (cloudMode) {
-            cloudFromDart = fromDart
-            startCloudPlayback(autoplay, fromDart, pendingCommand)
-            return
-        }
 
         // ③-A：有队列走 setQueue；解析失败 / 全部文件不在则退回单曲，不因队列坏掉整个切换失败。
         // 2026-12-10：Dart 没带队列（小组件 / 线控冷启动）时用落盘的整份队列，不再直接退回单曲。
         val json = tracksJson ?: NativePlaybackStore.queueJson(ctx).takeIf { it.isNotBlank() }
         val parsed = json?.let {
             LxNativePlayer.parseQueue(it, NativePlaybackStore.lastTrackId(ctx))
+        }
+        // 2026-12-18（B 队列）：有解析得出的队列就优先用它（队列里含云歌条目）；
+        // 只有连队列都解析不出时，才走老的「单曲云歌」换票兜底。
+        if (cloudStart || (parsed == null && NativePlaybackStore.lastServerId(ctx).isNotBlank())) {
+            cloudFromDart = fromDart
+            startCloudPlayback(autoplay, fromDart, pendingCommand)
+            return
         }
         val ok = if (parsed != null) {
             player?.setQueue(
@@ -461,7 +466,8 @@ class MusicPlaybackService : Service() {
     /**
      * 原生向中继重新换票（后台线程），拿到 URL 后交给 [LxNativePlayer.playCloud]。
      *
-     * 这个切片只做**一首**云歌：不走 setQueue，不接 next/prev；本地队列那条老路完全不动。
+     * 2026-12-18 B 队列后 Dart 改走 engineStart 的整份队列；这里只剩「没有可解析队列」时的单曲兜底
+     * （playCloud 现在走 setQueue，只含这一首；next/prev 由队列自己决定）。
      * 失败必须走 [failCloudPlayback]（onEngineError → Dart 弹错；App 不在就退回拉起 App）。
      */
     private fun startCloudPlayback(autoplay: Boolean, fromDart: Boolean, pendingCommand: String?) {
@@ -513,6 +519,11 @@ class MusicPlaybackService : Service() {
     private fun onCloudTicketExpired() {
         val ctx = applicationContext
         val p = player ?: return
+        val trackId = NativePlaybackStore.lastTrackId(ctx)
+        if (trackId != cloudRetryTrackId) {
+            cloudRetryTrackId = trackId
+            cloudRetryCount = 0
+        }
         if (cloudRetryCount >= 1) {
             failCloudPlayback("播放地址已过期，重新换票后仍失败", cloudFromDart)
             return
@@ -527,15 +538,8 @@ class MusicPlaybackService : Service() {
                 val ticket = NativeCloudTicket.fetch(ctx, serverId)
                 mainHandler.post {
                     if (seq != cloudRequestSeq) return@post
-                    val ok = player?.playCloud(
-                        serverId = serverId,
-                        sha256 = ticket.sha256,
-                        url = ticket.url,
-                        title = NativePlaybackStore.lastTitle(ctx),
-                        artist = NativePlaybackStore.lastArtist(ctx),
-                        startMs = pos,
-                        autoplay = true,
-                    ) ?: false
+                    // 2026-12-18（B 队列）：只换当前这一条的 URL，不能 playCloud（会把整个队列压成一首）。
+                    val ok = player?.retryCurrentCloudTicket(ticket.url, ticket.sha256) ?: false
                     if (!ok) failCloudPlayback("重新换票后仍无法播放", cloudFromDart)
                 }
             } catch (e: Exception) {
@@ -755,6 +759,12 @@ class MusicPlaybackService : Service() {
     }
 
     private fun refreshNotification() {
+        // 2026-12-18（B 队列）：换到另一首云歌 / 本地歌时，重试计数按「每首一次」重新给。
+        val currentTrackId = NativePlaybackStore.lastTrackId(applicationContext)
+        if (currentTrackId != cloudRetryTrackId) {
+            cloudRetryTrackId = currentTrackId
+            cloudRetryCount = 0
+        }
         pushState()
         if (MusicNotificationBridge.hasTrack) {
             postNotification()

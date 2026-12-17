@@ -97,9 +97,23 @@ void main() {
       if (cloud.isEmpty || lx.isEmpty) return;
       expect(cloud, contains('fun keyFor(serverId: String, sha256: String)'));
       expect(cloud, contains('"music:"'));
-      expect(lx, contains('setCustomCacheKey(key)'));
+      expect(lx, contains('setCustomCacheKey(NativeMusicCache.keyFor(serverId, sha256))'));
       expect(lx, contains('CacheDataSource.Factory()'));
       expect(lx, contains('SimpleCache'));
+    });
+
+    test('云歌队列条目带 serverId/sha256/url，换票只替换当前条', () {
+      final lx = read('android/app/src/main/kotlin/com/lx/app/LxNativePlayer.kt');
+      final provider = read('lib/providers/music_player_provider.dart');
+      if (lx.isEmpty || provider.isEmpty) return;
+      expect(lx, contains('val serverId = o.optString("serverId")'));
+      expect(lx, contains('fun buildCloudItem('));
+      expect(lx, contains('o.put("serverId", serverId)'));
+      expect(lx, contains('.put("url", uri.toString())'));
+      expect(lx, contains('fun retryCurrentCloudTicket(url: String, sha256: String): Boolean'));
+      expect(provider, contains('List<Map<String, Object?>> _nativeQueueTracks()'));
+      expect(provider, contains("'serverId': x.serverId"));
+      expect(provider, contains("'url': url"));
     });
   });
 }

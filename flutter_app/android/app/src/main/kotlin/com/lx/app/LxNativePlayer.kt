@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -29,6 +30,7 @@ import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -126,6 +128,7 @@ enum class PlaybackOwner { NONE, DART, NATIVE }
  *   路径不存（队列本体只活在 ExoPlayer 里，进程被杀后只能退回 lastPath 单曲，见 ③-A 待办）。
  *   （2026-12-10 修正：上一句已不成立。queue_json 另存整份 [{id,path,title,artist}]，
  *   冷启动按它重建队列 —— 否则强停后队列长度恒为 1，next / prev 被静默忽略。）
+ *   （2026-12-18 B 队列：云端条目另带 serverId/sha256/url；本地条目仍只有 path。）
  *   queue_version 每次 [saveQueue] 自增，Dart 拿它判断「队列换过了，要重拉」，不能靠比较 ids。
  *
  * 用 commit() 而非 apply()：交棒与进程被杀可能前后脚，异步写会丢。
@@ -283,6 +286,14 @@ object NativePlaybackStore {
     fun lastServerId(ctx: Context): String = sp(ctx).getString(K_SERVER_ID, "") ?: ""
     fun lastSha256(ctx: Context): String = sp(ctx).getString(K_SHA, "") ?: ""
 
+    /**
+     * 2026-12-18（B 队列）：原生队列切到某首云歌时，只更新「当前云歌是谁」这两项。
+     * 标题 / 路径由 onMediaItemTransition 里的 saveTrack 负责，不在这里重复写。
+     */
+    fun saveCloudMeta(ctx: Context, serverId: String, sha256: String) {
+        sp(ctx).edit().putString(K_SERVER_ID, serverId).putString(K_SHA, sha256).commit()
+    }
+
     /** 切回本地曲目时清掉「这是云歌」的标记（否则强停后会被误当成云歌去换票）。 */
     fun clearCloud(ctx: Context) {
         sp(ctx).edit().putString(K_SERVER_ID, "").putString(K_SHA, "").commit()
@@ -328,7 +339,8 @@ object NativePlaybackStore {
  * （5 秒内没进前台会被 ForegroundServiceDidNotStartInTimeException 杀进程）。
  *
  * 阶段 1 没有队列：只能放「上一首本地曲目」。next/prev 由调用方兜底进 App。
- * （③-A 起改写：服务持有队列，[setQueue] / [next] / [previous] 真切歌；只有本地文件，不含云端歌。
+ * （③-A 起改写：服务持有队列，[setQueue] / [next] / [previous] 真切歌；当时只有本地文件。
+ *   2026-12-18 B 队列：云歌（serverId/sha256/url）也进同一个队列；本地条目仍然只认 path。
  *   Dart 仍传单曲时队列长度为 1。）
  */
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -345,12 +357,18 @@ class LxNativePlayer(
         private const val RESUME_REWIND_MS = 1500L
         private const val SAVE_INTERVAL_MS = 1000L
 
+        /** 云歌队列条目的 MediaMetadata.extras 键（queueToJson / 换票都靠它）。 */
+        private const val EXTRA_SERVER_ID = "serverId"
+        private const val EXTRA_SHA256 = "sha256"
+
         /** 原生读封面的最长边上限（2026-12-11），与 Dart 侧 ArtworkReader.maxSide 一致：Binder 约 1MB 上限。 */
         private const val ART_MAX_SIDE = 512
 
         /**
-         * tracksJson = `[{"id","path","title","artist"}, ...]`。
-         * 文件不存在的条目直接丢掉：ExoPlayer 碰到坏条目会报错停播，不如开头就剔除；
+         * tracksJson = `[{"id","path","title","artist"}, ...]`（本地）
+         * 或 `[{"id","serverId","sha256","url","title","artist"}, ...]`（云端，2026-12-18 B 队列）。
+         * 本地文件不存在的条目直接丢掉：ExoPlayer 碰到坏条目会报错停播，不如开头就剔除；
+         * 云歌没有 path，只要 serverId/url 在就留下（票过期靠 onTicketExpired 重换）。
          * 所以 startIndex 必须按过滤**后**的列表找 currentId，不能用 Dart 传来的原下标。
          * 解析失败 / 过滤后为空返回 null，调用方退回单曲路径。
          */
@@ -360,11 +378,22 @@ class LxNativePlayer(
             var start = 0
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val path = o.optString("path")
-                if (path.isBlank() || !File(path).exists()) continue
                 val id = o.optString("id")
+                val serverId = o.optString("serverId")
+                val item = if (serverId.isNotBlank()) {
+                    val url = o.optString("url")
+                    if (url.isBlank()) continue
+                    buildCloudItem(
+                        id, serverId, o.optString("sha256"), url,
+                        o.optString("title"), o.optString("artist"),
+                    )
+                } else {
+                    val path = o.optString("path")
+                    if (path.isBlank() || !File(path).exists()) continue
+                    buildItem(id, path, o.optString("title"), o.optString("artist"))
+                }
                 if (id == currentId) start = items.size
-                items.add(buildItem(id, path, o.optString("title"), o.optString("artist")))
+                items.add(item)
             }
             if (items.isEmpty()) null else ParsedQueue(items, start)
         } catch (e: Exception) {
@@ -381,6 +410,30 @@ class LxNativePlayer(
                     MediaMetadata.Builder().setTitle(title).setArtist(artist).build()
                 )
                 .build()
+
+        /** 云端队列条目：uri 是带票的 streamUrl；serverId/sha256 塞进 metadata.extras，供换票与重建队列读回。 */
+        fun buildCloudItem(
+            id: String,
+            serverId: String,
+            sha256: String,
+            url: String,
+            title: String,
+            artist: String,
+        ): MediaItem = MediaItem.Builder()
+            .setMediaId(id)
+            .setUri(url)
+            .setCustomCacheKey(NativeMusicCache.keyFor(serverId, sha256))
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setArtist(artist)
+                    .setExtras(Bundle().apply {
+                        putString(EXTRA_SERVER_ID, serverId)
+                        putString(EXTRA_SHA256, sha256)
+                    })
+                    .build()
+            )
+            .build()
     }
 
     private val app = context.applicationContext
@@ -437,6 +490,14 @@ class LxNativePlayer(
                     val mediaUri = mediaItem.localConfiguration?.uri
                     val isRemote = mediaUri != null &&
                         (mediaUri.scheme == "http" || mediaUri.scheme == "https")
+                    // 2026-12-18（B 队列）：云歌进同一个原生队列后，当前这首是不是云歌要在每次换歌时更新；
+                    // 否则换到本地歌后 lastServerId 还是上一首云歌，401/403 重试会拿错 serverId 去换票。
+                    val cloudServerId = if (isRemote) md.extras?.getString(EXTRA_SERVER_ID) ?: "" else ""
+                    if (cloudServerId.isNotBlank()) {
+                        NativePlaybackStore.saveCloudMeta(app, cloudServerId, md.extras?.getString(EXTRA_SHA256) ?: "")
+                    } else {
+                        NativePlaybackStore.clearCloud(app)
+                    }
                     NativePlaybackStore.saveTrack(
                         app,
                         if (isRemote) "" else (mediaUri?.path ?: NativePlaybackStore.lastPath(app)),
@@ -545,10 +606,9 @@ class LxNativePlayer(
     }
 
     /**
-     * 播放一首**云端**曲目（B 方案纵向切片，2026-12-18）。
+     * 播放一首**云端**曲目（B 方案纵向切片，2026-12-18；B 队列起云歌也走同一个 setQueue）。
      *
-     * 单曲走 `setMediaSource`（不是 setQueue）：切片只验「一首云歌」的纵向链路，
-     * 不把它塞进原生的本地队列里（队列里每首都有 path，云歌没有）。
+     * 云歌的 MediaItem 带 serverId/sha256/url：队列只含它一首时也会覆盖 queue_json（见 setQueue）。
      * 缓存走 Media3 的 SimpleCache + CacheDataSource；key 用 `music:<sha|serverId>`，
      * 不能拿带票据的 URL 当 key（每次换票 URL 都变）。
      *
@@ -569,30 +629,33 @@ class LxNativePlayer(
         }
         return try {
             val key = NativeMusicCache.keyFor(serverId, sha256)
-            val item = MediaItem.Builder()
-                .setMediaId(NativePlaybackStore.lastTrackId(app))
-                .setUri(url)
-                .setCustomCacheKey(key)
-                .setMediaMetadata(
-                    MediaMetadata.Builder().setTitle(title).setArtist(artist).build()
-                )
-                .build()
-            val cacheFactory = CacheDataSource.Factory()
-                .setCache(NativeMusicCache.cache(app))
-                .setUpstreamDataSourceFactory(
-                    DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
-                )
-                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-            val source = DefaultMediaSourceFactory(cacheFactory).createMediaSource(item)
-            player.playWhenReady = autoplay
-            player.setMediaSource(source, startMs.coerceAtLeast(0L))
-            player.prepare()
-            if (autoplay) player.play()
+            val item = buildCloudItem(NativePlaybackStore.lastTrackId(app), serverId, sha256, url, title, artist)
+            val ok = setQueue(listOf(item), 0, startMs, autoplay)
+            if (!ok) return false
             Log.i(TAG, "原生云歌: serverId=$serverId @${startMs}ms cacheKey=$key cached=${NativeMusicCache.cachedBytes(app, key)}B")
             true
         } catch (e: Exception) {
             Log.w(TAG, "原生云歌播放失败: $e")
             false
+        }
+    }
+
+    /** 云端条目用 CacheDataSource（SimpleCache）；本地条目仍走 ExoPlayer 默认的本地 MediaSource。 */
+    private fun cacheDataSourceFactory(): CacheDataSource.Factory =
+        CacheDataSource.Factory()
+            .setCache(NativeMusicCache.cache(app))
+            .setUpstreamDataSourceFactory(
+                DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
+            )
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+
+    private fun mediaSourceFor(item: MediaItem): MediaSource {
+        val uri = item.localConfiguration?.uri
+        val isRemote = uri != null && (uri.scheme == "http" || uri.scheme == "https")
+        return if (isRemote) {
+            DefaultMediaSourceFactory(cacheDataSourceFactory()).createMediaSource(item)
+        } else {
+            DefaultMediaSourceFactory(app).createMediaSource(item)
         }
     }
 
@@ -618,12 +681,16 @@ class LxNativePlayer(
                 app, items.map { it.mediaId }, idx, player.shuffleModeEnabled, repeatName(),
             )
             // 2026-12-10：单曲（playFile 兜底）不覆盖已存的整份队列，否则一次兜底就把队列永久缩成 1 首。
-            if (items.size > 1) NativePlaybackStore.saveQueueJson(app, queueToJson(items))
+            // 2026-12-18 B 队列：只有一首云歌时也要存（它没有 lastPath 可兜底）；本地单曲仍不覆盖。
+            val hasCloud = items.any { !it.mediaMetadata.extras?.getString(EXTRA_SERVER_ID).isNullOrBlank() }
+            if (items.size > 1 || hasCloud) NativePlaybackStore.saveQueueJson(app, queueToJson(items))
             // 2026-12-11（第 8 条，闪一下三角）：playWhenReady 必须在 setMediaItems 之前设。
             // setMediaItems/prepare 会同步触发 BUFFERING 帧 → publish()，那一刻若 playWhenReady 还是 false，
             // displayPlaying() 就按「没在播」写一帧 music_is_playing=false，小组件会「竖线→三角→竖线」闪一下。
             player.playWhenReady = autoplay
-            player.setMediaItems(items, idx, startPositionMs.coerceAtLeast(0L))
+            // 2026-12-18 B 队列：混排本地/云歌，必须逐个建 MediaSource（云歌走 CacheDataSource）。
+            val sources = items.map { mediaSourceFor(it) }
+            player.setMediaSources(sources, idx, startPositionMs.coerceAtLeast(0L))
             player.prepare()
             if (autoplay) player.play()
             Log.i(TAG, "原生队列 ${items.size} 首，从第 $idx 首 @${startPositionMs}ms")
@@ -632,6 +699,29 @@ class LxNativePlayer(
             Log.w(TAG, "原生播放失败: $e")
             false
         }
+    }
+
+    /**
+     * 2026-12-18（B 队列）：当前云歌的票过期（401/403）后，拿新 URL 只替换当前这一条，队列其余项和下标不动。
+     * 不能调用 playCloud —— 那会把整个队列压成一首。
+     */
+    fun retryCurrentCloudTicket(url: String, sha256: String): Boolean {
+        val idx = player.currentMediaItemIndex
+        if (idx < 0 || idx >= player.mediaItemCount) return false
+        val old = player.getMediaItemAt(idx)
+        val serverId = old.mediaMetadata.extras?.getString(EXTRA_SERVER_ID) ?: ""
+        if (serverId.isBlank() || url.isBlank()) return false
+        val fresh = buildCloudItem(
+            old.mediaId, serverId, sha256, url,
+            old.mediaMetadata.title?.toString() ?: "",
+            old.mediaMetadata.artist?.toString() ?: "",
+        )
+        val items = ArrayList<MediaItem>(player.mediaItemCount)
+        for (j in 0 until player.mediaItemCount) items.add(if (j == idx) fresh else player.getMediaItemAt(j))
+        val pos = positionMs
+        val ok = setQueue(items, idx, pos, autoplay = true)
+        if (ok) Log.i(TAG, "云歌换票后继续: serverId=$serverId @${pos}ms")
+        return ok
     }
 
     /**
@@ -651,7 +741,8 @@ class LxNativePlayer(
 
     /**
      * 在已持有的队列里按 mediaId（= Dart 的 track.id）跳到这首、从 0 秒起播（2026-12-10，队列归原生第一步）。
-     * ⚠️ 按 id 找不按下标：Dart 的 _tracks 含云端歌，这里的队列只有本地且文件存在的曲目，下标不对齐。
+     * ⚠️ 按 id 找不按下标：Dart 的 _tracks 与这里队列的下标可能因本地文件缺失而不同
+     * （2026-12-18 起队列也含云端歌）。
      * 返回 false = 不在队列里，调用方回退整份重发（engineStart）。
      * 换歌后的 SP 写回 / 快照仍由 onMediaItemTransition 负责，这里不重复写。
      */
@@ -688,14 +779,23 @@ class LxNativePlayer(
     private fun queueToJson(items: List<MediaItem>): String {
         val arr = JSONArray()
         for (it in items) {
-            val path = it.localConfiguration?.uri?.path ?: continue
-            arr.put(
-                JSONObject()
-                    .put("id", it.mediaId)
-                    .put("path", path)
-                    .put("title", it.mediaMetadata.title?.toString() ?: "")
-                    .put("artist", it.mediaMetadata.artist?.toString() ?: "")
-            )
+            val uri = it.localConfiguration?.uri ?: continue
+            val extras = it.mediaMetadata.extras
+            val serverId = extras?.getString(EXTRA_SERVER_ID) ?: ""
+            val o = JSONObject()
+                .put("id", it.mediaId)
+                .put("title", it.mediaMetadata.title?.toString() ?: "")
+                .put("artist", it.mediaMetadata.artist?.toString() ?: "")
+            if (serverId.isNotBlank()) {
+                // 2026-12-18（B 队列）：云歌条目没有 path，存 serverId/sha256/url 供强停重建与换票。
+                o.put("serverId", serverId)
+                    .put("sha256", extras?.getString(EXTRA_SHA256) ?: "")
+                    .put("url", uri.toString())
+            } else {
+                val path = uri.path ?: continue
+                o.put("path", path)
+            }
+            arr.put(o)
         }
         return arr.toString()
     }
