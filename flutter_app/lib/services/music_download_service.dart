@@ -108,6 +108,28 @@ class _Job {
   String? destPath;
 }
 
+/// `scanExistingDirs` 扫到的一份 `.part.json` 候选。
+///
+/// 同一首可能在多个目录各有一份残片（升级前在旧默认目录、升级后又在当前目录
+/// 下过一次）：保留进度最大的那份交给任务列表，别的残片不在这里删。
+class _ScannedPartial {
+  const _ScannedPartial({
+    required this.id,
+    required this.targetDir,
+    required this.destPath,
+    required this.title,
+    required this.received,
+    required this.total,
+  });
+
+  final String id;
+  final String targetDir;
+  final String destPath;
+  final String title;
+  final int received;
+  final int total;
+}
+
 /// 云曲目下载服务。
 ///
 /// 用法（调用方要做的事见文件末尾注释）：`MusicDownloadService.instance`，
@@ -204,7 +226,30 @@ class MusicDownloadService extends ChangeNotifier {
       if (p != null && await File(p).exists()) return;
     }
 
-    final job = _Job(track: track, url: url, targetDir: targetDir);
+    // 2026-12-18：升级前下到一半的残片可能位于旧默认目录。scanExistingDirs
+    // 已经把它的 targetDir / destPath 记在那个 paused 的 _Job 里；用户点
+    // 「下载 / 继续」会走到这里并传入**当前**下载目录。必须沿用旧 job 的
+    // destPath，否则会按新目录新建 _Job、把旧 .part 丢掉从 0 重下。
+    // 只在这份旧残片还在时沿用；用户 cancel 后再下、或残片已没了，就按
+    // 这次传入的 targetDir 重新开始。
+    final oldJob = _jobs[id];
+    var reuseOldJob = false;
+    if (existing != null &&
+        existing.state != DownloadState.done &&
+        oldJob != null &&
+        oldJob.destPath != null) {
+      final oldDest = oldJob.destPath!;
+      reuseOldJob = await File('$oldDest.part').exists() ||
+          await File('$oldDest.part.json').exists();
+    }
+    final _Job job;
+    if (reuseOldJob) {
+      job = oldJob!
+        ..track = track
+        ..url = url;
+    } else {
+      job = _Job(track: track, url: url, targetDir: targetDir);
+    }
     _jobs[id] = job;
     // 2026-12-14：「继续」也走这里重新入队（见 provider 的 resumeDownload）。
     // 原来这里新建任务不带 received → 界面立刻掉回 0%，要等第一块数据到了才爬回来
@@ -292,50 +337,102 @@ class MusicDownloadService extends ChangeNotifier {
     _notifyNow();
   }
 
-  /// 扫目录里的 `.part.json`，把未完成任务以 **paused** 放进来。
+  /// 扫一个目录里的 `.part.json`，把未完成任务以 **paused** 放进来。
+  /// 多个目录（例如升级前的旧默认目录）用 [scanExistingDirs]。
   ///
   /// 「重启后自动接着下」这批**不做**（所有者定的）：启动时机、网络条件、
   /// 用户是否还想下都太不确定，自动跑起来反而像在偷偷传文件。
   /// 这里只做到「列表里看得见、用户自己点继续」。
   Future<void> scanExisting(String targetDir) async {
-    final dir = Directory(targetDir);
-    if (!await dir.exists()) return;
-    await for (final entity in dir.list(followLinks: false)) {
-      if (entity is! File) continue;
-      if (!entity.path.endsWith('.part.json')) continue;
-      try {
-        final raw = jsonDecode(await entity.readAsString());
-        if (raw is! Map) continue;
-        final id = (raw['serverId'] ?? '').toString();
-        if (id.isEmpty || _tasks.containsKey(id)) continue;
-        if (_jobs.containsKey(id)) continue;
-        final dest = entity.path.substring(0, entity.path.length - 5);
-        final received = (raw['received'] as num?)?.toInt() ?? 0;
-        final total = (raw['total'] as num?)?.toInt() ?? 0;
-        _jobs[id] = _Job(
-          track: MusicTrack(
+    await scanExistingDirs(<String>[targetDir]);
+  }
+
+  /// 扫多个目录里的 `.part.json`，把未完成任务以 **paused** 放进来。
+  ///
+  /// 2026-12-18：升级会换默认下载目录（Android 从 `Music` 根换到 `Music/lx`，
+  /// Windows 从安装目录下 `music` 换到 `音乐\\LxAI`）。只扫当前目录时，升级前
+  /// 下到一半的 `.part.json` 扫不到，用户再点下载会按当前目录从 0 开始。
+  /// 所以调用方把当前目录 + 旧默认目录都传进来；每份残片按它**自己所在的目录**
+  /// 建任务（targetDir / destPath 都用扫描到的那一份），续传仍写回原文件。
+  ///
+  /// 同一 serverId 出现在多个目录时取进度较大的一份；进度以磁盘上 `.part` 的
+  /// 实际长度为准（`.part.json` 里的 `received` 可能落后一点）。两份都在时
+  /// 本次扫描不删另一份，避免误删另一个账号/另一次下载的数据。
+  Future<void> scanExistingDirs(Iterable<String> targetDirs) async {
+    final found = <String, _ScannedPartial>{};
+    final seenDirs = <String>{};
+    for (final targetDir in targetDirs) {
+      final dir = Directory(targetDir);
+      if (!await dir.exists()) continue;
+      // 两个候选目录可能是同一个（自定义回落到默认等）——不要扫两遍。
+      final key = targetDir
+          .trim()
+          .replaceAll('\\', '/')
+          .toLowerCase()
+          .replaceAll(RegExp(r'/+$'), '');
+      if (key.isEmpty || !seenDirs.add(key)) continue;
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        if (!entity.path.endsWith('.part.json')) continue;
+        try {
+          final raw = jsonDecode(await entity.readAsString());
+          if (raw is! Map) continue;
+          final id = (raw['serverId'] ?? '').toString();
+          if (id.isEmpty) continue;
+          // ⚠️ 去掉整个 `.part.json`（10 个字符），不是只去掉 `.json`：
+          // _downloadOnce 用的是 `$dest.part` / `$dest.part.json`，若 dest 末尾
+          // 还带 `.part`，续传会去找 `xxx.part.part`，等于从 0 重下。
+          final dest = entity.path.substring(
+            0,
+            entity.path.length - '.part.json'.length,
+          );
+          final part = File('$dest.part');
+          // 2026-12-18：文件实际长度才是真实断点；metadata 的 received 只做参考
+          // （但 .part 不存在时按 0 算，不能凭空显示一个不存在的进度）。
+          final received =
+              await part.exists() ? await part.length() : 0;
+          final total = (raw['total'] as num?)?.toInt() ?? 0;
+          final candidate = _ScannedPartial(
             id: id,
-            source: MusicSource.server,
-            path: '',
+            targetDir: targetDir,
+            destPath: dest,
             title: (raw['title'] ?? '').toString(),
-            addedAt: DateTime.now(),
-            serverId: id,
-            sizeBytes: total,
-          ),
-          url: '',
-          targetDir: targetDir,
-        )..destPath = dest;
-        _tasks[id] = DownloadTask(
-          serverId: id,
-          title: (raw['title'] ?? '').toString(),
-          state: DownloadState.paused,
-          received: received,
-          total: total,
-        );
-      } catch (e) {
-        // 单个 .part.json 坏了不该拖垮整次扫描。
-        debugPrint('[MusicDownload] 跳过坏的 .part.json ${entity.path}: $e');
+            received: received,
+            total: total,
+          );
+          final old = found[id];
+          if (old == null || candidate.received > old.received) {
+            found[id] = candidate;
+          }
+        } catch (e) {
+          // 单个 .part.json 坏了不该拖垮整次扫描。
+          debugPrint('[MusicDownload] 跳过坏的 .part.json ${entity.path}: $e');
+        }
       }
+    }
+    for (final c in found.values) {
+      // 已有任务（本次扫描前已恢复 / 正在跑）优先，别覆盖它的状态。
+      if (_tasks.containsKey(c.id) || _jobs.containsKey(c.id)) continue;
+      _jobs[c.id] = _Job(
+        track: MusicTrack(
+          id: c.id,
+          source: MusicSource.server,
+          path: '',
+          title: c.title,
+          addedAt: DateTime.now(),
+          serverId: c.id,
+          sizeBytes: c.total,
+        ),
+        url: '',
+        targetDir: c.targetDir,
+      )..destPath = c.destPath;
+      _tasks[c.id] = DownloadTask(
+        serverId: c.id,
+        title: c.title,
+        state: DownloadState.paused,
+        received: c.received,
+        total: c.total,
+      );
     }
     _notifyNow();
   }

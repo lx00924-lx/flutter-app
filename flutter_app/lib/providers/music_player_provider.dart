@@ -617,8 +617,10 @@ class MusicPlayerProvider extends ChangeNotifier {
     // 不阻塞启动：扫目录在慢盘上可能要一会儿。
     unawaited(() async {
       try {
+        final scanDirs = await resolvePartialScanDirs();
+        debugPrint('[Music] 未完成下载扫描目录: $scanDirs');
         await MusicDownloadService.instance
-            .scanExisting(await _resolveDownloadDir());
+            .scanExistingDirs(scanDirs);
       } catch (e) {
         debugPrint('[Music] 扫描未完成下载失败: $e');
       }
@@ -1733,6 +1735,38 @@ class MusicPlayerProvider extends ChangeNotifier {
     return insideMusic
         ? <String>[androidMusicRoot]
         : <String>[androidMusicRoot, dir];
+  }
+
+  /// 启动时扫描未完成下载（`.part.json`）要看的目录：当前下载目录 + 旧默认目录。
+  ///
+  /// 2026-12-18 修「下载到一半更新包后没扫到旧 .part，点下载从 0 开始」：
+  /// 旧版 Android 默认下载在 `Music` 根，新版在 `Music/lx`；旧版 Windows 默认
+  /// 在安装目录下 `music`，新版在 `音乐\LxAI`。只扫当前目录会把升级前的
+  /// 半成品漏掉。这里按“新目录在前、旧目录在后”给全，去重后交给
+  /// [MusicDownloadService.scanExistingDirs]；每份残片仍用自己所在目录续传。
+  /// 旧目录不存在时扫描自动跳过，不会报错。
+  Future<List<String>> resolvePartialScanDirs() async {
+    final current = await _resolveDownloadDir();
+    final candidates = <String>[current];
+    if (!kIsWeb && Platform.isAndroid) {
+      candidates.add(androidMusicRoot);
+    } else if (!kIsWeb && Platform.isWindows) {
+      // 旧版默认目录（Known Folder 方案之前）；安装目录被覆盖后通常已不存在，
+      // 但只要还在就还能找回半成品。
+      final exeDir = File(Platform.resolvedExecutable).parent.path;
+      candidates.add('$exeDir${Platform.pathSeparator}music');
+    }
+    final seen = <String>{};
+    final out = <String>[];
+    for (final p in candidates) {
+      final key = p
+          .trim()
+          .replaceAll('\\', '/')
+          .toLowerCase()
+          .replaceAll(RegExp(r'/+$'), '');
+      if (key.isNotEmpty && seen.add(key)) out.add(p);
+    }
+    return out;
   }
 
   /// 重建「本地已有」索引：扫 {下载目录} ∪ {用户添加过的文件夹}，排除缓存目录。
