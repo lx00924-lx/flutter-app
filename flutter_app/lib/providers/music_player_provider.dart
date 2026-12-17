@@ -176,6 +176,8 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 都 `watch` 这个 provider，每帧读盘会把 UI 卡死。
   Lyrics _lyrics = Lyrics.empty;
   String? _lyricsTrackId;
+  /// 2026-12-18（B 缓存合并）：原生引擎下换到新曲目时触发一次已缓存标签重扫（每首一次）。
+  String? _cacheFlagsTrackId;
   bool _lyricsLoading = false;
 
   List<MusicTrack> get tracks => List.unmodifiable(_tracks);
@@ -1640,10 +1642,43 @@ class MusicPlayerProvider extends ChangeNotifier {
     } catch (e) {
       debugPrint('[Music] 扫描缓存失败: $e');
     }
+    // 2026-12-18（B 缓存合并）：Android 原生 SimpleCache 的已缓存曲目也算「已缓存」。
+    // 只有字节数 ≥ sizeBytes 才算整首；半首/中断留下的部分 span 不标已缓存。
+    if (!kIsWeb && Platform.isAndroid) {
+      try {
+        final native = await MusicNotificationService.instance.getNativeMusicCacheSnapshot();
+        for (final t in _tracks) {
+          if (!t.isServer || t.sizeBytes <= 0) continue;
+          final got = native['music:${_cache.keyOf(t)}'];
+          if (got != null && got >= t.sizeBytes) next.add(_cache.keyOf(t));
+        }
+      } catch (e) {
+        debugPrint('[Music] 读原生缓存快照失败: $e');
+      }
+    }
     if (next.length != _cachedKeys.length || !next.containsAll(_cachedKeys)) {
       _cachedKeys = next;
       notifyListeners();
     }
+  }
+
+  /// 2026-12-18（B 缓存合并）：音乐缓存总占用 = Dart 旧 music_cache + Android 原生 SimpleCache。
+  Future<int> totalMusicCacheBytes() async {
+    var total = 0;
+    try {
+      total += await _cache.totalBytes();
+    } catch (e) {
+      debugPrint('[Music] 统计旧缓存失败: $e');
+    }
+    if (!kIsWeb && Platform.isAndroid) {
+      try {
+        final native = await MusicNotificationService.instance.getNativeMusicCacheSnapshot();
+        total += native.values.fold<int>(0, (a, b) => a + b);
+      } catch (e) {
+        debugPrint('[Music] 统计原生缓存失败: $e');
+      }
+    }
+    return total;
   }
 
   /// 「下载」：把这首歌的缓存拷一份到系统音乐目录（永久保存，不受上限约束）。
@@ -2338,6 +2373,10 @@ class MusicPlayerProvider extends ChangeNotifier {
       _lyrics = Lyrics.empty;
       notifyListeners();
       unawaited(_loadLyrics(t));
+    }
+    if (_cacheFlagsTrackId != t.id) {
+      _cacheFlagsTrackId = t.id;
+      unawaited(_refreshCacheFlagsLater());
     }
     // 2026-12-11（收尾②）：native 下 just_audio 闲置，_onPosition 不会触发，歌词行 / 「词」按钮只能靠快照驱动。
     _syncWidget();
@@ -3274,6 +3313,17 @@ class MusicPlayerProvider extends ChangeNotifier {
       await _cache.enforceCap(capMb * 1024 * 1024);
     } catch (e) {
       debugPrint('[Music] 清理缓存失败: $e');
+    }
+    // 2026-12-18（B 缓存合并）：Android 原生 SimpleCache 同一个上限；正在播放那首不删。
+    if (!kIsWeb && Platform.isAndroid) {
+      final cur = currentTrack;
+      final keepKey = (cur != null && cur.isServer) ? 'music:${_cache.keyOf(cur)}' : null;
+      try {
+        await MusicNotificationService.instance
+            .enforceNativeMusicCacheCap(capMb: capMb, keepKey: keepKey);
+      } catch (e) {
+        debugPrint('[Music] 原生缓存压上限失败: $e');
+      }
     }
   }
 

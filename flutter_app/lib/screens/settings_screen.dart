@@ -10,6 +10,7 @@ import '../providers/music_player_provider.dart';
 import '../services/sync_service.dart';
 import '../services/desktop_lyrics_service.dart';
 import '../services/music_cache_service.dart';
+import '../services/music_notification_service.dart';
 import '../services/local_track_index_service.dart';
 import '../services/update_service.dart';
 import '../services/keep_alive_service.dart';
@@ -70,7 +71,8 @@ class _MusicStorageCardState extends State<_MusicStorageCard> {
     final statRoots = await player.resolveDownloadStatRoots();
     var cache = 0;
     try {
-      cache = await MusicCacheService.instance.totalBytes();
+      // 2026-12-18（B 缓存合并）：旧 Dart 缓存 + Android 原生 SimpleCache。
+      cache = await player.totalMusicCacheBytes();
     } catch (e) {
       debugPrint('[Settings] 统计音乐缓存失败: $e');
     }
@@ -175,6 +177,19 @@ class _MusicStorageCardState extends State<_MusicStorageCard> {
     } catch (e) {
       failed++;
       debugPrint('[Settings] 清理音乐缓存失败: $e');
+    }
+    // 2026-12-18（B 缓存合并）：Android 原生 SimpleCache 也一起清（保留正在播放那首）。
+    if (Platform.isAndroid) {
+      try {
+        final keepKey = (current != null && current.isServer)
+            ? 'music:${MusicCacheService.instance.keyOf(current)}'
+            : null;
+        deleted += await MusicNotificationService.instance
+            .clearNativeMusicCache(keepKey: keepKey);
+      } catch (e) {
+        failed++;
+        debugPrint('[Settings] 清理原生音乐缓存失败: $e');
+      }
     }
     // 列表上的「已缓存」标记要跟着变，否则清完了还挂着。
     await player.refreshCacheFlags();

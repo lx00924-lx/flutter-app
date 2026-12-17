@@ -380,6 +380,57 @@ class MusicNotificationService {
     }
   }
 
+  /// 2026-12-18（B 缓存合并）：原生 SimpleCache 的「key → 已缓存字节数」快照。
+  ///
+  /// key 是带 `music:` 前缀的完整 cache key；是否算「已缓存」由调用方拿曲目
+  /// sizeBytes 比较，部分缓存不能算。失败/不可用时返回空（不静默改状态）。
+  Future<Map<String, int>> getNativeMusicCacheSnapshot() async {
+    if (!_available) return const <String, int>{};
+    try {
+      final raw = await _channel.invokeMethod<Object?>('getNativeMusicCacheSnapshot');
+      if (raw is Map) {
+        return <String, int>{
+          for (final e in raw.entries)
+            if (e.value is num) e.key.toString(): (e.value as num).toInt(),
+        };
+      }
+    } catch (e) {
+      debugPrint('[MusicNotification][WARN] 读原生缓存快照失败: $e');
+    }
+    return const <String, int>{};
+  }
+
+  /// 2026-12-18（B 缓存合并）：清原生 SimpleCache；[keepKey] 是正在播放那首的完整 cache key。
+  /// 返回 removeResource 的 key 数（不是字节数）。
+  Future<int> clearNativeMusicCache({String? keepKey}) async {
+    if (!_available) return 0;
+    try {
+      final n = await _channel.invokeMethod<int>('clearNativeMusicCache', <String, Object?>{
+        if (keepKey != null && keepKey.isNotEmpty) 'keepKey': keepKey,
+      });
+      return n ?? 0;
+    } catch (e) {
+      debugPrint('[MusicNotification][WARN] 清原生缓存失败: $e');
+      return 0;
+    }
+  }
+
+  /// 2026-12-18（B 缓存合并）：把原生缓存按 LRU 压到 [capMb] 以下（0=不限）。
+  /// 返回释放的字节数。
+  Future<int> enforceNativeMusicCacheCap({required int capMb, String? keepKey}) async {
+    if (!_available) return 0;
+    try {
+      final n = await _channel.invokeMethod<int>('enforceNativeMusicCacheCap', <String, Object?>{
+        'capMb': capMb,
+        if (keepKey != null && keepKey.isNotEmpty) 'keepKey': keepKey,
+      });
+      return n ?? 0;
+    } catch (e) {
+      debugPrint('[MusicNotification][WARN] 原生缓存压上限失败: $e');
+      return 0;
+    }
+  }
+
   /// 把当前播放状态推给原生。
   ///
   /// [positionMs] 不进指纹 —— 那是每秒都变的东西。只有换歌、播放/暂停、

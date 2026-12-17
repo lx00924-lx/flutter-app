@@ -3,6 +3,9 @@ package com.lx.app
 import android.content.Context
 import android.util.Log
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.cache.Cache
+import androidx.media3.datasource.cache.CacheEvictor
+import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import org.json.JSONObject
@@ -118,7 +121,9 @@ object NativeCloudTicket {
  *
  * 2026-12-18 的 B 方案纵向切片只做**读/写都在原生这一套**的流缓存；
  * Dart 原来的 `music_cache`（LockCachingAudioSource 的整文件缓存）此时还没并进来。
- * 这是过渡状态，下一步要把「已缓存」标签 / 缓存大小 / 清理 / 上限统一到这一个 owner。
+ * 2026-12-18 05:3x（B 缓存合并第一批）：把这一套的「已缓存」字节快照 / 总大小 / 清理 /
+ * 上限查询开放给 Dart，由 Dart 统一并入已缓存标签、缓存统计、清理与上限。
+ * 旧的 Dart `music_cache` 仍由 Dart 管理（Dart 引擎回退用），是否迁移/删除留用户拍板。
  *
  * 缓存键用 `music:<sha256|serverId>` 而不是 URL：URL 里带一次性票据，每次换票都会变，
  * 用 URL 做 key 等于永远命中不了。
@@ -131,6 +136,9 @@ object NativeMusicCache {
     @Volatile
     private var cache: SimpleCache? = null
 
+    @Volatile
+    private var evictor: DynamicLruEvictor? = null
+
     fun keyFor(serverId: String, sha256: String): String =
         "music:" + if (sha256.isNotBlank()) sha256 else "id_$serverId"
 
@@ -140,13 +148,21 @@ object NativeMusicCache {
             val capMb = NativePlaybackStore.authCacheCapMb(ctx)
             // 0 = 不限（与 Dart 设置里的语义一致）；给一个够大的上限，避免 Long.MAX 的边界。
             val maxBytes = if (capMb <= 0) 100L * 1024 * 1024 * 1024 else capMb.toLong() * 1024 * 1024
+            val ev = DynamicLruEvictor(maxBytes)
+            evictor = ev
             val c = SimpleCache(
                 File(ctx.filesDir, DIR_NAME),
-                LeastRecentlyUsedCacheEvictor(maxBytes),
+                ev,
             )
             cache = c
             return c
         }
+    }
+
+    /** 设置改了上限时让写入端的淘汰器也换新阈值（不用重启进程）；读取侧仍会 enforceCap 兜底。 */
+    fun onCapChanged(capMb: Int) {
+        val maxBytes = if (capMb <= 0) 100L * 1024 * 1024 * 1024 else capMb.toLong() * 1024 * 1024
+        synchronized(this) { evictor?.setMaxBytes(maxBytes) }
     }
 
     /** 已缓存的字节数（只用于日志 / 下一步的「已缓存」标签；不是完成度保证）。 */
@@ -154,4 +170,95 @@ object NativeMusicCache {
         runCatching { cache(ctx).getCachedSpans(key).sumOf { it.length } }
             .onFailure { Log.d(TAG, "读缓存大小失败: ${it.message}") }
             .getOrDefault(0L)
+
+    /**
+     * 2026-12-18（B 缓存合并第一批）：所有 cloud 缓存 key（带 `music:` 前缀）→ 已缓存字节数。
+     *
+     * 只把字节数交给 Dart：是不是「已缓存」要由 Dart 拿曲目的 sizeBytes 比完才算，
+     * 半首 / 中断留下的部分 span 不能被标成已缓存。
+     */
+    fun snapshot(ctx: Context): Map<String, Long> =
+        runCatching {
+            val c = cache(ctx)
+            val out = LinkedHashMap<String, Long>()
+            for (key in c.keys) {
+                if (!key.startsWith("music:")) continue
+                out[key] = c.getCachedSpans(key).sumOf { it.length }
+            }
+            out
+        }.onFailure { Log.w(TAG, "读缓存快照失败: ${it.message}") }
+            .getOrDefault(emptyMap())
+
+    fun totalBytes(ctx: Context): Long =
+        runCatching { cache(ctx).cacheSpace }
+            .onFailure { Log.w(TAG, "读缓存总大小失败: ${it.message}") }
+            .getOrDefault(0L)
+
+    /** 清掉所有 cloud 缓存（可保留正在播放的那首）。返回 removeResource 的 key 数。 */
+    fun clearAll(ctx: Context, keepKey: String?): Int {
+        val c = cache(ctx)
+        var removed = 0
+        for (key in c.keys.toList()) {
+            if (!key.startsWith("music:")) continue
+            if (!keepKey.isNullOrBlank() && key == keepKey) continue
+            try {
+                c.removeResource(key)
+                removed++
+            } catch (e: Exception) {
+                Log.w(TAG, "清理缓存失败 key=$key: ${e.message}")
+            }
+        }
+        return removed
+    }
+
+    /**
+     * 按最久没用的整首 key 淘汰，直到总量 ≤ capBytes。keepKey（正在播放那首）不删。
+     * 返回释放的字节数。0 = 没超或者没有可删的。
+     */
+    fun enforceCap(ctx: Context, capBytes: Long, keepKey: String?): Long {
+        if (capBytes <= 0) return 0L
+        val c = cache(ctx)
+        var total = c.cacheSpace
+        if (total <= capBytes) return 0L
+        val rows = c.keys.mapNotNull { key ->
+            val spans = c.getCachedSpans(key)
+            if (spans.isEmpty()) null
+            else Triple(key, spans.sumOf { it.length }, spans.maxOf { it.lastTouchTimestamp })
+        }.sortedBy { it.third }
+        var freed = 0L
+        for ((key, bytes, _) in rows) {
+            if (total - freed <= capBytes) break
+            if (!keepKey.isNullOrBlank() && key == keepKey) continue
+            try {
+                c.removeResource(key)
+                freed += bytes
+            } catch (e: Exception) {
+                Log.w(TAG, "超限淘汰失败 key=$key: ${e.message}")
+            }
+        }
+        if (freed > 0) Log.i(TAG, "超限淘汰缓存 ${freed}B，当前 ${c.cacheSpace}B，上限 ${capBytes}B")
+        return freed
+    }
+}
+
+/**
+ * 2026-12-18：SimpleCache 的 evictor 构造时定死 maxBytes；换上限要重启才生效（旧缺口）。
+ * 包一层可换 delegate，setNativeAuth 里换阈值即可，不必重建正在用的 SimpleCache。
+ */
+@androidx.annotation.OptIn(UnstableApi::class)
+private class DynamicLruEvictor(maxBytes: Long) : CacheEvictor {
+    private var delegate: LeastRecentlyUsedCacheEvictor = LeastRecentlyUsedCacheEvictor(maxBytes)
+
+    fun setMaxBytes(maxBytes: Long) {
+        delegate = LeastRecentlyUsedCacheEvictor(maxBytes)
+    }
+
+    override fun requiresCacheSpanTouches(): Boolean = delegate.requiresCacheSpanTouches()
+    override fun onCacheInitialized() = delegate.onCacheInitialized()
+    override fun onStartFile(cache: Cache, key: String, position: Long, length: Long) =
+        delegate.onStartFile(cache, key, position, length)
+    override fun onSpanAdded(cache: Cache, span: CacheSpan) = delegate.onSpanAdded(cache, span)
+    override fun onSpanRemoved(cache: Cache, span: CacheSpan) = delegate.onSpanRemoved(cache, span)
+    override fun onSpanTouched(cache: Cache, oldSpan: CacheSpan, newSpan: CacheSpan) =
+        delegate.onSpanTouched(cache, oldSpan, newSpan)
 }

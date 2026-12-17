@@ -315,6 +315,8 @@ object NativePlaybackStore {
             .putString(K_AUTH_DEVICE, deviceType)
             .putInt(K_AUTH_CACHE_CAP, cacheCapMb)
             .commit()
+        // 2026-12-18（B 缓存合并）：上限改了也让写入端的淘汰器换阈值（不用重启进程）。
+        NativeMusicCache.onCapChanged(cacheCapMb)
     }
 
     fun authUserId(ctx: Context): String = sp(ctx).getString(K_AUTH_USER, "") ?: ""

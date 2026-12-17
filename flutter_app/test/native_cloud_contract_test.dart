@@ -116,4 +116,22 @@ void main() {
       expect(provider, contains("'url': url"));
     });
   });
+
+  group('B 缓存合并：原生 SimpleCache 管理通道', () {
+    test('快照 / 清理 / 压上限 三个方法两端都有', () {
+      final main = read('android/app/src/main/kotlin/com/lx/app/MainActivity.kt');
+      final cloud = read('android/app/src/main/kotlin/com/lx/app/NativeCloud.kt');
+      final service = read('lib/services/music_notification_service.dart');
+      if (main.isEmpty || cloud.isEmpty || service.isEmpty) return;
+      expect(main, contains('"getNativeMusicCacheSnapshot"'));
+      expect(main, contains('"clearNativeMusicCache"'));
+      expect(main, contains('"enforceNativeMusicCacheCap"'));
+      expect(cloud, contains('fun snapshot(ctx: Context): Map<String, Long>'));
+      expect(cloud, contains('fun clearAll(ctx: Context, keepKey: String?): Int'));
+      expect(cloud, contains('fun enforceCap(ctx: Context, capBytes: Long, keepKey: String?): Long'));
+      expect(service, contains("invokeMethod<Object?>('getNativeMusicCacheSnapshot')"));
+      expect(service, contains("invokeMethod<int>('clearNativeMusicCache'"));
+      expect(service, contains("invokeMethod<int>('enforceNativeMusicCacheCap'"));
+    });
+  });
 }

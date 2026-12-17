@@ -103,7 +103,11 @@ class MainActivity: FlutterActivity() {
                     call.method == "engineSkipTo" ||
                     // 2026-12-18（B 切片）：云歌起点 + 登录态同步，都不是「Dart 来接管播放」。
                     call.method == "engineStartCloud" ||
-                    call.method == "setNativeAuth") null
+                    call.method == "setNativeAuth" ||
+                    // 2026-12-18（B 缓存合并）：读快照 / 清缓存 / 压上限也都不是「Dart 来接管播放」。
+                    call.method == "getNativeMusicCacheSnapshot" ||
+                    call.method == "clearNativeMusicCache" ||
+                    call.method == "enforceNativeMusicCacheCap") null
                 else MusicPlaybackService.handoffToDart(this)
             when (call.method) {
                 "isSupported" -> result.success(true)
@@ -278,6 +282,25 @@ class MainActivity: FlutterActivity() {
                         cacheCapMb = (call.argument<Number>("cacheCapMb") ?: 512).toInt(),
                     )
                     result.success(true)
+                }
+                "getNativeMusicCacheSnapshot" -> {
+                    // 2026-12-18（B 缓存合并）：key（带 music: 前缀）→ 已缓存字节数。
+                    result.success(NativeMusicCache.snapshot(this))
+                }
+                "clearNativeMusicCache" -> {
+                    // 保留正在播放那首：Dart 传它的完整 cache key。
+                    result.success(
+                        NativeMusicCache.clearAll(this, call.argument<String>("keepKey"))
+                    )
+                }
+                "enforceNativeMusicCacheCap" -> {
+                    val capMb = (call.argument<Number>("capMb") ?: 0).toInt()
+                    val capBytes = if (capMb <= 0) 0L else capMb.toLong() * 1024L * 1024L
+                    result.success(
+                        NativeMusicCache.enforceCap(
+                            this, capBytes, call.argument<String>("keepKey")
+                        )
+                    )
                 }
                 "setEngineMode" -> {
                     // 用户意图的唯一来源是 Dart；原生只读（见 NativePlaybackStore.engineMode）。
