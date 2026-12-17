@@ -464,7 +464,9 @@ class LxNativePlayer(
                         app,
                         MusicNotificationBridge.title,
                         MusicNotificationBridge.artist,
-                        keepArt = sameTrack,
+                        // ⚠️ 云歌的 sameTrack 会因 saveCloudTrack 先写了 lastTrackId 而为 true ——
+                        // 不能把上一首的封面留下来；remote 一律清封面（2026-12-18）。
+                        keepArt = sameTrack && !isRemote,
                         redraw = sameTrack || artPath == null,
                     )
                     artPath?.let { loadArtwork(it, mediaItem.mediaId) }
