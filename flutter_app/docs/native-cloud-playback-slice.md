@@ -92,3 +92,22 @@
 
 **结论**：最小纵向链路的原生部分在模拟器上走通（取票 → 播放 → 缓存 → 403 重试 → 强停后续播）。
 **真机仍没插，真机行为待验。**
+
+## 2026-12-18 05:1x 模拟器验证：B 队列（云歌进原生队列，`03a323c`）
+
+环境同上（debug APK，`10.0.2.2:3000`，手写 prefs，**不是真机**）。手造一个 3 条混合队列：
+`[local:test1（本地文件）, server:1f733…（云歌）, local:test2（同一个本地文件）]`，
+用 `run-as am start-foreground-service --es tracks_json '…'` 启动。
+
+| 项 | 结果 |
+| --- | --- |
+| 混合队列起播 | 日志 `原生队列 3 首，从第 0 首 @0ms`；MediaSession description=本地测试曲 |
+| next：本地 → 云歌 | 广播 `com.lx.app.music.CONTROL`（command=next）→ prefs `queue_index=1`、`last_track_id=server:1f733…`、`last_server_id=1f733…`；description 变成「本兮 - 想要陪你一起旅行」，PLAYING；缓存出现新目录并增长 |
+| next：云歌 → 本地 | 再 next → index=2、`last_track_id=local:test2`、**`last_server_id` 清空**；description=本地测试曲2，PLAYING |
+| 强停后从 queue_json 重建 | `am force-stop` → 重开 MainActivity → 只 `ACTION_NATIVE_PLAY`（不带 tracks_json）→ `原生队列 3 首，从第 2 首 @16391ms`；PLAYING |
+| 恢复后 previous 进云歌 | 广播 previous → index=1、`last_server_id=1f733…`，description=云歌，PLAYING |
+| 队列内 403 只换当前条 | 把 queue_json 的云歌 URL 改成假 403、`auth_base_url` 指到假服务器并清掉 `native_music_cache` → `ERROR_CODE_IO_BAD_HTTP_STATUS` → `云歌票据失效，重新换票重试 @60733ms` → `原生队列 3 首，从第 1 首` → `云歌换票后继续: serverId=…` → 再 403 → `云歌播放失败：播放地址已过期，重新换票后仍失败`；假服务器 list 被请求 **1 次**（=只重试一次） |
+| 备注 | 模拟器刚重启后的首次启动出现过一次 `Timeout executing service`（onStartCommand 20s 超时），之后日志仍打 `原生队列 3 首` 且 PLAYING；后面几次强停重启没再出现。真机需留意冷启动 main-thread 耗时。shuffle / repeat 与云歌的组合没单独验。 |
+
+**结论**：B 队列的原生主链路在模拟器上走通：混合队列、next/prev 跨本地与云歌、云歌缓存、换歌时 lastServerId 清/设、强停后从 queue_json 恢复、队列内 403 只换当前条目且只重试一次。
+**未验**：真机、Dart `_nativeQueueTracks` 的真实调用路径（本次队列 JSON 是手写的）、UI 的歌单/队列语义、从云歌直接切 native、shuffle/repeat 跨云歌。
