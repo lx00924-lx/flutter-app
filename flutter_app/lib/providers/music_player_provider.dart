@@ -2211,6 +2211,8 @@ class MusicPlayerProvider extends ChangeNotifier {
       _currentIndex = index;
       _position = Duration.zero;
       _duration = t.duration ?? _duration;
+      // 切到云歌即离开旧歌的播放态；成功等原生快照再置 true，失败（onEngineError）就停在 false。
+      _playing = false;
       notifyListeners();
       unawaited(_rememberTrack(t));
       final ok = await MusicNotificationService.instance.engineStartCloud(
