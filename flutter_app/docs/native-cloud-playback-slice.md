@@ -69,5 +69,6 @@
 | 6 | 构造过期票（需要临时把 TTL 改短或手工签一张过期票） | 401/403 → `云歌票据失效，重新换票重试` → 能继续播 |
 | 7 | 断网后点云歌 | 明确错误（`换票失败：网络错误...`），不是「点了没反应」 |
 
-> ⚠️ 截至提交时只有 `flutter analyze`（0 error）与 193 项单测通过；**Kotlin 编译结果看本次构建日志**，
-> 真机行为还没验（手机没插）。
+> 已做：`flutter analyze` 0 error（只有原有 warning）、`flutter test` 193 项通过、
+> `flutter build apk --release` 成功（94.3 MB，CN=test）。
+> **真机行为还没验**（手机没插，adb devices 空）。
