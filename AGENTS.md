@@ -133,7 +133,7 @@ flutter build apk --release                          # 或 flutter build windows
 
 1. **禁止在 `flutter-app` 执行 `git clean -fdx`。** 该目录存在被 `.gitignore` 忽略但本地必需的签名文件 `flutter_app/android/key.properties` 与 `flutter_app/android/app/AI.jks`，`clean -fdx` 会将其删除、导致正式签名失效。更新源码只用 `fetch` + `reset --hard`。
 2. **禁止在 `flutter-app` 提交代码。** 它是"拉最新 → 打包"的单向目录，本地提交会被下一次 `reset --hard origin/main` 丢弃。
-3. **`123` 内不该有签名密钥（刻意如此）。** 在 123 执行 `flutter build apk --release` 得到的是 debug 签名包；签名文件只应放在 `flutter-app` 打包目录。⚠️ 2026-12-18 实查：123 里**也有**一份 `flutter_app/android/key.properties` + `app/AI.jks`，和 flutter-app 的 SHA256 相同 —— 用户确认不是他放的，**是别的 AI 以前在错误目录打包时弄进去的，不是既定做法**。别把「123 也能正式签名」当常态；这两文件都被 `.gitignore` 拦住，不得提交。
+3. **`123` 内不该有签名密钥（刻意如此）。** 在 123 执行 `flutter build apk --release` 得到的是 debug 签名包；签名文件只应放在 `flutter-app` 打包目录。⚠️ 2026-12-18：123 里曾发现一份 `flutter_app/android/key.properties` + `app/AI.jks`（与 flutter-app 的 SHA256 相同）—— 用户确认不是他放的，是别的 AI 以前在错误目录打包时弄进去的；**当天已删**。以后 123 里再出现这类文件就是错的，直接删（它们被 `.gitignore` 拦住，绝不能入 git）。
 
 ## 四、临时目录 / 缓存清理规范
 
