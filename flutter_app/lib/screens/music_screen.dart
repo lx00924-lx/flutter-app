@@ -92,6 +92,13 @@ class _MusicScreenState extends State<MusicScreen>
 
     // 浮层展开时，返回键应该先收起浮层 —— 它已经不是路由了，
     // 不拦的话按返回会直接把整个音乐页退出（用户会觉得是"返回键失灵"）。
+    // 2026-12-17 用户反馈：从迷你条开始往上拖时，顶部栏不该在手指刚动就自动收起。
+    // 在进度 0.85 前保留整栏；最后 15% 随进度连续收窄到 0，正好由沉浸页接管状态栏下沿。
+    // 用连续高度而不是在阈值处切换：从满屏往回拖也平滑长回，不会在起步时跳 56dp。
+    // AppBar 自带 ClipRect，收窄时内容被裁掉，不会把图标/标题压出顶部。
+    final collapseT =
+        ((_sheetProgress - 0.85) / 0.15).clamp(0.0, 1.0).toDouble();
+    final topBarHeight = kToolbarHeight * (1 - collapseT);
     return PopScope(
       canPop: _sheetProgress == 0,
       onPopInvokedWithResult: (didPop, _) {
@@ -114,13 +121,10 @@ class _MusicScreenState extends State<MusicScreen>
       // ⚠️ 所以两种错法都别再犯：
       //   ① 改成 AppBar 全程保留 → 沉浸页被压到工具栏下面（用户报的「改回第一版」）；
       //   ② 把整个 AppBar 塌成零尺寸 → 连状态栏一起盖，沉浸页和状态栏重合。
-      // 判据用 `_sheetProgress > 0`：拖动和点击走同一条进度，两种进入方式必然一致。
-      appBar: _sheetProgress > 0
-          ? AppBar(
-              toolbarHeight: 0,
-              automaticallyImplyLeading: false,
-            )
-          : AppBar(
+      // 判据是同一个 `_sheetProgress`（拖动和点击都走它）；工具栏高度连续过渡，
+      // 不再在 `_sheetProgress > 0` 一帧内塌光（2026-12-17）。
+      appBar: AppBar(
+        toolbarHeight: topBarHeight,
         title: const Text('音乐'),
         actions: [
           // ⚠️ 工具栏只留**高频**操作。原来这里堆了 6 个 IconButton

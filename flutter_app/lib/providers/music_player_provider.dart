@@ -1560,7 +1560,8 @@ class MusicPlayerProvider extends ChangeNotifier {
     if (_isNativeEngine) {
       unawaited(_forwardToEngine(kCmdStop));
       await DesktopLyricsService.instance.hide();
-      await MusicWidgetService.instance.clear();
+      // 2026-12-17 用户实测：点通知栏 × 后小组件不该变成「没有正在播放」。
+      // 原生 stop 那一帧已推 isPlaying=false，曲目和进度保留；不 clear 小组件。
       return;
     }
     // 停之前先把进度写盘（不走节流）—— 之后哪怕进程被杀也能恢复到这一刻。
@@ -1570,20 +1571,17 @@ class MusicPlayerProvider extends ChangeNotifier {
     _playing = false;
     notifyListeners();
     await MusicNotificationService.instance.dismiss();
-    // ⚠️ 这三样必须一起收（2026-11-30 复查补的）。
+    // 桌面歌词浮窗要收：声音停了，浮窗还停在最后一句就是「假装在放」。
+    // ⚠️ 但小组件**不能 clear**（2026-12-17 用户实测：点通知栏 × 后小组件变
+    // 「没有正在播放」的空状态）。stopPlayback 保留曲目和进度，小组件也应继续
+    // 显示这一首的暂停态；用 `_syncWidget()` 重画，别写 `music_has_track=false`。
+    // （2026-11-30 曾把小组件也 clear，怕它看起来像还在放；现在按 12-17 的实测
+    // 改成暂停态 —— 曲目本来就没被清掉，空小组件反而和播放器状态对不上。）
     //
-    // 原来只 dismiss 了通知，于是「划掉通知 = 停止播放」之后：
-    // - 桌面歌词浮窗还挂在屏幕上，停在最后一句不动；
-    // - 小组件还显示着「刚才那首歌 / 暂停中」；
-    // - `_lyrics` 还留着上一首的词，下次从主界面进音乐页会先闪一下旧词。
-    //
-    // 三样都是「看起来还在放，其实已经停了」的形状 —— 和他最讨厌的
-    // 「坏的链路假装自己是好的」是同一个坑。
-    //
-    // ⚠️ 但 `_lyrics` 本身**不清**：曲目还在，歌词就该还在（重新打开音乐页
-    // 要能立刻看到这首歌的词，而不是先空一帧再去读文件）。
+    // `_lyrics` 本身**不清**：曲目还在，歌词就该还在（重新打开音乐页要能立刻
+    // 看到这首歌的词，而不是先空一帧再去读文件）。
     await DesktopLyricsService.instance.hide();
-    await MusicWidgetService.instance.clear();
+    _syncWidget();
   }
 
   // ---------------------------------------------------------------- 缓存 / 下载
