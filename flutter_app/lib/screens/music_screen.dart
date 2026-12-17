@@ -84,6 +84,8 @@ class _MusicScreenState extends State<MusicScreen>
     // 飞行快照的作废点（2026-12-11）：进度落到两端（不在飞），或屏幕尺寸变了
     // （旋转 / 窗口缩放），快照就丢掉，下一次起飞重新取。
     final screenSize = MediaQuery.sizeOf(context);
+    final media = MediaQuery.of(context);
+    final screenH = media.size.height;
     if (!_flyMid || _flySnapSize != screenSize) {
       _flySnap = null;
       _flyTextSize.clear();
@@ -92,13 +94,10 @@ class _MusicScreenState extends State<MusicScreen>
 
     // 浮层展开时，返回键应该先收起浮层 —— 它已经不是路由了，
     // 不拦的话按返回会直接把整个音乐页退出（用户会觉得是"返回键失灵"）。
-    // 2026-12-17 用户反馈：从迷你条开始往上拖时，顶部栏不该在手指刚动就自动收起。
-    // 在进度 0.85 前保留整栏；最后 15% 随进度连续收窄到 0，正好由沉浸页接管状态栏下沿。
-    // 用连续高度而不是在阈值处切换：从满屏往回拖也平滑长回，不会在起步时跳 56dp。
-    // AppBar 自带 ClipRect，收窄时内容被裁掉，不会把图标/标题压出顶部。
-    final collapseT =
-        ((_sheetProgress - 0.85) / 0.15).clamp(0.0, 1.0).toDouble();
-    final topBarHeight = kToolbarHeight * (1 - collapseT);
+    // 2026-12-17 最终：顶部栏**不缩、不塌**（用户否掉「最后 15% 平滑收窄到 0」：
+    // 「不加 15% 平滑收窄到 0，覆盖就行」）。AppBar 始终按正常高度保留；
+    // 沉浸页浮层改放到 Scaffold 外的根 Stack，从状态栏下沿开始、直接盖在它上面，
+    // 所以顶部那排是被**盖住**而不是高度变 0，状态栏仍然露着。
     return PopScope(
       canPop: _sheetProgress == 0,
       onPopInvokedWithResult: (didPop, _) {
@@ -106,27 +105,29 @@ class _MusicScreenState extends State<MusicScreen>
         _sheetCtrl.value = _sheetProgress;
         _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
       },
-      child: Scaffold(
-      // 沉浸页浮层升起时盖住 AppBar 这一排，只给系统状态栏留位置（2026-12-11 晚最终确认）
-      //
-      // 历史（别再走回头路）：
-      // - 2026-12-02 的要求是「盖住顶部那排 —— 返回 / 音乐 / 文件夹 / 三个点」，
-      //   当时做成了把整个 AppBar 塌成 `Size.zero` —— 连状态栏一起盖了，
-      //   结果是**沉浸页和状态栏重合**。
-      // - `fd32168` 改成只塌工具栏（`toolbarHeight: 0`）：AppBar 仍在、仍用自己的
-      //   底色画状态栏那一条，body 从状态栏下沿开始。方向是对的。
-      // - `282cf01` 又把它撤成「AppBar 全程保留」—— 矫枉过正。用户 2026-12-11 23:12
-      //   用截图澄清：要的是盖住这一排，不是留着它；状态栏露出来就行。
-      //
-      // ⚠️ 所以两种错法都别再犯：
-      //   ① 改成 AppBar 全程保留 → 沉浸页被压到工具栏下面（用户报的「改回第一版」）；
-      //   ② 把整个 AppBar 塌成零尺寸 → 连状态栏一起盖，沉浸页和状态栏重合。
-      // 判据是同一个 `_sheetProgress`（拖动和点击都走它）；工具栏高度连续过渡，
-      // 不再在 `_sheetProgress > 0` 一帧内塌光（2026-12-17）。
-      appBar: AppBar(
-        toolbarHeight: topBarHeight,
-        title: const Text('音乐'),
-        actions: [
+      child: Stack(
+        key: _stackKey,
+        children: [
+          Scaffold(
+          // 沉浸页浮层升起时盖住 AppBar 这一排，只给系统状态栏留位置（2026-12-11 晚最终确认）
+          //
+          // 历史（别再走回头路）：
+          // - 2026-12-02 的要求是「盖住顶部那排 —— 返回 / 音乐 / 文件夹 / 三个点」，
+          //   当时做成了把整个 AppBar 塌成 `Size.zero` —— 连状态栏一起盖了，
+          //   结果是**沉浸页和状态栏重合**。
+          // - `fd32168` 改成只塌工具栏（`toolbarHeight: 0`）：AppBar 仍在、仍用自己的
+          //   底色画状态栏那一条，body 从状态栏下沿开始。方向是对的。
+          // - `282cf01` 又把它撤成「AppBar 全程保留」—— 矫枉过正。用户 2026-12-11 23:12
+          //   用截图澄清：要的是盖住这一排，不是留着它；状态栏露出来就行。
+          //
+          // ⚠️ 所以两种错法都别再犯：
+          //   ① 改成 AppBar 全程保留 → 沉浸页被压到工具栏下面（用户报的「改回第一版」）；
+          //   ② 把整个 AppBar 塌成零尺寸 → 连状态栏一起盖，沉浸页和状态栏重合。
+          // 2026-12-17 最终：AppBar 始终正常高度（不随进度收窄），沉浸页在根 Stack 里
+          // 从状态栏下沿盖上来 —— 「覆盖就行」，状态栏仍由 AppBar 的底色托着。
+          appBar: AppBar(
+            title: const Text('音乐'),
+            actions: [
           // ⚠️ 工具栏只留**高频**操作。原来这里堆了 6 个 IconButton
           // （歌词 / 刷新服务器 / 清理 / 上传 / 逐首导入 / 导入文件夹），
           // 每个 48dp，手机上光按钮就 288dp —— 窄屏（V60 是 1080px/3x ≈ 360dp）
@@ -229,12 +230,9 @@ class _MusicScreenState extends State<MusicScreen>
               ),
             ],
           ),
-        ],
-      ),
-      body: Stack(
-        key: _stackKey,
-        children: [
-          Column(
+            ],
+          ),
+          body: Column(
             children: [
           if (player.error != null) _ErrorBanner(message: player.error!),
           // Tab 栏（用户 2026-12-01：LG 的「文件夹/专辑/播放列表/歌曲」
@@ -291,36 +289,49 @@ class _MusicScreenState extends State<MusicScreen>
           ),
             ],
           ),
+        ),
 
           // 沉浸页浮层：进度 0 时完全不构建（省一层开销）。
-          // 用 Transform 而不是路由，才能跟着手指走。
+          // 用 Transform 而不是路由，才能跟着手指走。它现在是根 Stack 的孩子，
+          // 画在 Scaffold 之后 → 直接盖住 AppBar（顶部栏本身仍在、高度正常）。
+          // 从状态栏下沿开始（外层 Padding(top: 状态栏高) + 内层去掉重复 top padding），
+          // 所以只给状态栏留位置，顶部内容不会被压到状态栏上。
           if (_sheetProgress > 0)
             Positioned.fill(
-              child: Transform.translate(
-                offset: Offset(0, (1 - _sheetProgress) * MediaQuery.of(context).size.height),
-                child: _ImmersivePlayerScreen(
-                  key: _sheetKey,
-                  sheetProgress: _sheetProgress,
-                  coverKey: _bigCoverKey,
-                  flyKeys: _bigFly,
-                  flyHidden: _flyHidden,
-                  coverHidden: _sheetProgress > 0.01 && _sheetProgress < 0.99,
-                  onOpenLyrics: () => _openLyricsScreen(context, () {
-                    _sheetCtrl.stop();
-                    _sheetCtrl.value = _sheetProgress;
-                    _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
-                  }),
-                  // 下拉和迷你条上滑走同一条进度（2026-12-07）：
-                  // 以前下拉先用沉浸页自己的 `_drag` 平移/缩放，松手才交给进度，
-                  // 于是「先上下动画、松手再飞封面」两段。现在手一动进度就减，
-                  // 飞行封面全程跟手。
-                  onDragDelta: _nudgeSheet,
-                  onDragSettle: _settleSheetDown,
-                  onCollapseTap: () {
-                    _sheetCtrl.stop();
-                    _sheetCtrl.value = _sheetProgress;
-                    _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
-                  },
+              child: Padding(
+                padding: EdgeInsets.only(top: media.padding.top),
+                child: MediaQuery.removePadding(
+                  context: context,
+                  removeTop: true,
+                  child: Transform.translate(
+                    offset: Offset(
+                        0, (1 - _sheetProgress) * screenH),
+                    child: _ImmersivePlayerScreen(
+                      key: _sheetKey,
+                      sheetProgress: _sheetProgress,
+                      coverKey: _bigCoverKey,
+                      flyKeys: _bigFly,
+                      flyHidden: _flyHidden,
+                      coverHidden:
+                          _sheetProgress > 0.01 && _sheetProgress < 0.99,
+                      onOpenLyrics: () => _openLyricsScreen(context, () {
+                        _sheetCtrl.stop();
+                        _sheetCtrl.value = _sheetProgress;
+                        _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
+                      }),
+                      // 下拉和迷你条上滑走同一条进度（2026-12-07）：
+                      // 以前下拉先用沉浸页自己的 `_drag` 平移/缩放，松手才交给进度，
+                      // 于是「先上下动画、松手再飞封面」两段。现在手一动进度就减，
+                      // 飞行封面全程跟手。
+                      onDragDelta: _nudgeSheet,
+                      onDragSettle: _settleSheetDown,
+                      onCollapseTap: () {
+                        _sheetCtrl.stop();
+                        _sheetCtrl.value = _sheetProgress;
+                        _sheetCtrl.animateTo(0, curve: Curves.easeOutCubic);
+                      },
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -356,7 +367,11 @@ class _MusicScreenState extends State<MusicScreen>
               // 起点、终点都**实测**（2026-12-07）；量不到（首帧）才退回手算。
               rect: Rect.lerp(
                 _measure(_miniCoverKey, _stackKey) ?? _miniCoverRect(context),
-                _measure(_bigCoverKey, _sheetKey) ?? _bigCoverRect(context),
+                // 沉浸页在根 Stack 里从状态栏下沿开始；量到的是相对沉浸页左上角的
+                // 局部坐标，换成根 Stack 坐标要加回状态栏高度。
+                (_measure(_bigCoverKey, _sheetKey)
+                        ?.shift(Offset(0, media.padding.top))) ??
+                    _bigCoverRect(context),
                 _sheetProgress,
               )!,
               child: ClipRRect(
@@ -381,7 +396,6 @@ class _MusicScreenState extends State<MusicScreen>
           if (track != null && _flyMid)
             ..._flyingElements(player, track, isDark),
         ],
-      ),
       ),
     );
   }
@@ -460,10 +474,14 @@ class _MusicScreenState extends State<MusicScreen>
   List<Rect>? _measureFlyRects() {
     final a = _miniFly.all, b = _bigFly.all;
     final out = <Rect>[];
+    // 沉浸页现在从状态栏下沿开始（根 Stack 里盖住 AppBar）；`_measure(_, _sheetKey)`
+    // 给的是相对沉浸页左上角的坐标，换成根 Stack 坐标要补上状态栏高度。
+    final topInset = MediaQuery.paddingOf(context).top;
     for (var i = 0; i < a.length; i++) {
       final ra = _measure(a[i], _stackKey);
-      final rb = _measure(b[i], _sheetKey);
-      if (ra == null || rb == null) return null;
+      final rbLocal = _measure(b[i], _sheetKey);
+      if (ra == null || rbLocal == null) return null;
+      final rb = rbLocal.shift(Offset(0, topInset));
       out
         ..add(ra)
         ..add(rb);
