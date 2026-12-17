@@ -121,3 +121,13 @@
   回主线程核对 `currentMediaItem.mediaId` 才写 `MusicNotificationBridge.artwork` + `MusicWidgetProviderBase.pushArtFromNative` + `onStateChanged()`。
 - 注意：这一条只是**原生云歌**的封面；Dart 引擎的封面仍走 `MusicCoverCache`，同一个文件被两边共享。
 - **未验**：真机 / 模拟器实际通知栏 / 小组件封面；404 负缓存；断网重试。
+
+### 07:4x 模拟器实测（封面）
+
+- 环境同上（debug APK `4993aa2`）；这轮 `10.0.2.2:3000` 连不上 relay，改用
+  `adb reverse tcp:3000 tcp:3000` + `http://127.0.0.1:3000`（纯测试环境问题）。
+- 播云歌 `738b0aa2…`（Awich - Frontiers）→ `files/music_covers/738b…png` 129,755 字节出现；
+  `dumpsys notification --noredact` 的 `android.largeIcon=Icon(typ=BITMAP size=144x144)` → 通知栏拿到了封面。
+- 冷启首次 `onStartCommand` 又一次 20s `Timeout executing service`（模拟器冷启动慢；之后仍 `原生队列 1 首`、owner=NATIVE、PLAYING）。
+  **真机要留意首帧耗时**。
+- 还没验：小组件封面（没看 HomeWidget SP 的图）、404 `.none` 负缓存、断网重试（本轮 `NativeCloudCover` 先失败于 connect、未写 `.none`，重试由下一次曲目加载触发）。
