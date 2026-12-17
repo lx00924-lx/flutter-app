@@ -3,7 +3,7 @@
 ## 1. 核心架构认知
 - 本项目是【LxAI 官网介绍与下载门户 (Web) + Flutter 纯原生多端 App 客户端 (`flutter_app/`) + 本地 Agent 反向长连接内网穿透 (`lxai_bridge.py`)】的三位一体架构。
 - **架构精简与原生化**：已彻底剥离早期 Capacitor/WebView 混合套壳依赖（`package.json` 中的 Capacitor/Ionic 依赖、`public/lxai_bridge.py` 旧副本与 `/api/agent/download-bridge` 旧控制台接口均已清除），移动与桌面端全面采用纯原生 Flutter 架构；Web 端（`src/`）现为**对外官网介绍与下载门户**，不再承担中继监控看板职能。
-- **公网生产中继服务**：默认生产服务器域名为 **`https://www.lx00924ai.top`**，手机端扫码与电脑端 Bridge 均默认指向该地址。
+- **公网生产中继服务**：源码默认回落域名 **`https://www.lx00924ai.top`**（Cloudflare 隧道）。**2026-11-21 起生产主入口是 frp 直连** —— `http://104.168.30.71:16000` → 本机 3000（纯 TCP、明文，没有 TLS）。手机包用这个地址；Windows 包用本机 `http://127.0.0.1:3000`。上传另有 `UPLOAD_BASE_URL`，见 §六。
 - **核心业务功能**：手机/电脑客户端通过云端中继远程遥控内网电脑（无公网 IP）上的私有 Agent（Harness / 本地模型 / 本地自动化工作区），支持单点登录设备互斥、消息增量漫游与全局设置云端同步。
 - **待办清单在 [`docs/TODO.md`](./docs/TODO.md)**：用户口头交代"先记一下、下次再做"的事项都记在那里（带文件与行号定位）。
   **动手改 App / 官网之前先扫一眼那一节**，避免重复劳动或漏做；做完一条就把该小节删掉（历史交给 git log，别在文件里堆"已完成"）。
@@ -106,6 +106,7 @@ flutter build apk --release
 | :--- | :--- | :--- |
 | `F:\ai\flutter\123` | **源码编辑仓**（唯一提交/推送的地方） | 改代码、`git commit`、`git push` |
 | `F:\ai\flutter\flutter-app` | **打包测试目录**（单向使用） | `git fetch` + `git reset --hard origin/main`、构建、测试 |
+| `F:\ai\flutter-app` | **生产中继运行副本**（不是 git 同步目标） | 手工同步 `server.ts` → `npm run build` → 重启；**禁止 `git pull` / `reset --hard`**（见 §8.2） |
 
 **为什么要分开**：构建过程会产生 `build/`、`.dart_tool/`、`windows/flutter/ephemeral/`、Gradle 缓存等大量中间产物，与"待提交的源码"混在同一目录时极易误提交、污染仓库。两个目录共用同一远端 `https://github.com/lx00924-lx/flutter-app`，靠 Git 同步，**永远不要手动复制粘贴源码**。
 
@@ -132,11 +133,11 @@ flutter build apk --release                          # 或 flutter build windows
 
 1. **禁止在 `flutter-app` 执行 `git clean -fdx`。** 该目录存在被 `.gitignore` 忽略但本地必需的签名文件 `flutter_app/android/key.properties` 与 `flutter_app/android/app/AI.jks`，`clean -fdx` 会将其删除、导致正式签名失效。更新源码只用 `fetch` + `reset --hard`。
 2. **禁止在 `flutter-app` 提交代码。** 它是"拉最新 → 打包"的单向目录，本地提交会被下一次 `reset --hard origin/main` 丢弃。
-3. **`123` 内没有签名密钥（刻意如此）。** 在 123 执行 `flutter build apk --release` 得到的是 debug 签名包；若确需在 123 出正式包，再从 `flutter-app` 复制那两个文件过去（二者均已被 gitignore，不会误提交）。
+3. **签名密钥现状（2026-12-18 核对）**：`123` 与 `flutter-app` 两处的 `flutter_app/android/key.properties`、`flutter_app/android/app/AI.jks` **都存在且是同一份**（SHA256 相同）；两处 `flutter build apk --release` 都走正式签名，不再是 debug 签名。两个文件都被 `.gitignore` 拦住 —— 不得提交、不得写进文档或日志；换机器时要单独拷贝。
 
 ## 四、临时目录 / 缓存清理规范
 
-- **严禁使用 `robocopy /MIR` 清理构建目录。** robocopy 默认跟随目录链接（junction/symlink），而 `windows/flutter/ephemeral/.plugin_symlinks/` 指向 pub 缓存中的真实包目录，`/MIR` 会把 pub 缓存里对应的包**清空**（曾导致 9 个包被清空、本机 Flutter 构建全面失败）。确需使用 robocopy 时必须加 `/XJ`。
+- **严禁使用 `robocopy /MIR` 清理构建目录 —— 加 `/XJ` 也不行（2026-11-28 实测，仍会跟进链接把 pub 缓存里的 13 个包清空）。** robocopy 默认跟随目录链接（junction/symlink），而 `windows/flutter/ephemeral/.plugin_symlinks/` 指向 pub 缓存中的真实包目录，`/MIR` 会把 pub 缓存里对应的包**清空**（曾导致 9 个包被清空、本机 Flutter 构建全面失败）。**正确做法**：直接用 `flutter clean`；必须手删时先用 `cmd /c rd /s /q` 删 `.plugin_symlinks` 的**链接本身**（rd 不跟 junction），或只删 ephemeral 里其它文件、保留 `.plugin_symlinks`。
 - 清理验证用副本统一使用：
   ```powershell
   Remove-Item -LiteralPath "\\?\<绝对路径>" -Recurse -Force
@@ -165,6 +166,13 @@ flutter build windows --release --dart-define=SERVER_BASE_URL=https://你的域�
 ```
 
 **新增代码时严禁再写死 `https://www.lx00924ai.top`**，一律走上述入口；该默认值只允许出现在 `app_config.dart`、`server.ts`、`src/config.ts` 三处。
+
+**音乐上传另有独立入口 `UPLOAD_BASE_URL`**（2026-12-13 起，`flutter_app/lib/services/music_api_service.dart` 的 `uploadBase`）：
+
+- `--dart-define=UPLOAD_BASE_URL=<完整 URL>`；空 = 跟 `serverBaseUrl` 走。它**只接管音乐上传**，**下载仍走 `SERVER_BASE_URL`**。
+- 值必须是**完整 URL**（含 `http://` 与端口），不是主机名；**不做运行时探测**（服务不是每个部署都在本机）。
+- 实测同一台中继、10 MB：本机 `http://127.0.0.1:3000` = 0.2 秒 / 45.4 MB/s；公网域名 = 151.9 秒 / 0.07 MB/s。所以 Windows 包上传用 `http://127.0.0.1:3000`，Android 包上传用 `http://104.168.30.71:16000`。
+- 打包时 `SERVER_BASE_URL` 与 `UPLOAD_BASE_URL` **两个都要显式给**，不要只给一个。
 
 **GitHub 仓库地址同理**（2026-10-02 收拢）：历史上 `src/components/{Hero,Navbar,Downloads,ContactFooter}.tsx`
 与 `src/App.tsx` 里**写死了 7 处** `github.com/lx00924-lx/flutter-app`，fork 部署的人官网上会分发**作者的安装包**。
@@ -355,16 +363,17 @@ flutter build windows --release --dart-define=SERVER_BASE_URL=https://你的域�
 - **桥接注册成功 → 推出第一份目录约 4 秒**，此间 `/api/agent/sessions` 是
   `online=true` + 空数组 —— 不是故障。
 - **用户插件没有热重载**：改完 `lib/index.js` 必须重启宿主 web 服务。
-- **桌面 App 的本地数据在用户的 `Documents` 目录**（Hive：settings / sessions / messages 三个 box），
-  **不在安装目录**；清缓存或换机会丢登录态。
+- **桌面 App 的本地数据在用户的 `Documents` 根目录**（Hive：`auth_box` / `settings_box` / `sessions_box` / `messages_box` / `music_library_box`，登录后按账号带后缀），
+  **不在安装目录**；清缓存或换机会丢登录态。**音乐下载**：Windows 在 `FOLDERID_Music\LxAI`（不是 Documents），Android 在 `Music/lx`（本地索引扫整个 `Music`）。
 - **干净的 cmd 里 `node` 不一定在 PATH**：启动脚本要用**绝对路径**指向 node 可执行文件
   （本机用的是 nvm 安装的 node，路径写死在 `start-relay.bat` 里）。
 - **App 日志页**读的是 `AppLogger`；`debugPrint` 的桥接在 `main()` 里装（缺了它日志页就是空的）。
 - **Windows 分发主line = 独立仓库 `lxai-setup-flutter`**（C++ + WebView2 单文件）；
   本仓 `installer/` 只剩"`runtime/python` 的存放处 + `prepare-runtime.ps1`"这个用途，
   **两者都不能删**。改 App 后要 `flutter build windows --release` + 重打素材再编安装器。
-- **环境灾备**：保留一份带日期的 DSH 环境快照（含 `.dsh` 数据、App 的 Hive、恢复说明）。
-  ⚠️ 快照**含明文凭据**，别上传网盘、别入库；动 DSH 桌面版前先记下当前 CLI 版本号。
+- **环境灾备（2026-12-18 核对：当前没有快照）**：11-04 清掉了 `F:\ai\backup` 的旧快照；12-16 升级 DSH 后按用户要求删了升级前的 `~/.dsh` 备份与旧 patch 备份（回滚不可用）。
+  下次动 DSH 前先留一份带日期的快照（`.dsh` 数据 + App 的 Hive + 恢复说明）。
+  ⚠️ 快照**含明文凭据**，别上传网盘、别入库；动 DSH 桌面版前先记下当前 CLI 版本号（当前 DSH 0.3.0-rc.2 / Node 24.24.0）。
 
 ## 9. 消息与过程链路的结构事实（2026-09-28 重构后，改这条链路前必读）
 
@@ -413,7 +422,7 @@ flutter build windows --release --dart-define=SERVER_BASE_URL=https://你的域�
 
 - `AGENT_TASK_TIMEOUT_MS` 默认 **30 分钟**（同名环境变量可覆盖）；等用户拍板时**再顺延一个完整窗口**。
   历史值是 5 分钟 —— 会把 9 分钟就能成功的任务判死，而 DSH 那边还在跑（用户看到"执行超时"却发现过程还在长）。
-- 设置负载 **2 MB 硬上限**（超了 413，`server.ts` 的 `settingsPayloadGuard`）。所以图要压进预算（2026-11-18 起三张图拆成 `messages_data/settings_media/` 独立文件、设置里只存 `media:v1:` 引用，取图走 `GET /api/settings/media/...`；但新选的图仍是 base64 随写入上来，`splashImage` 未拆、始终在负载里）：
+- 设置负载 **2 MB 硬上限**（超了 413，`server.ts` 的 `settingsPayloadGuard`）。所以图要压进预算（2026-11-18 起**四张图** —— `customBackground` / `userAvatar` / `aiAvatar` / **`splashImage`** —— 都拆成 `messages_data/settings_media/` 独立文件、设置里只存 `media:v1:` 引用，取图走 `GET /api/settings/media/...`；**但新选的图仍是 base64 随写入上来**，所以 2 MB 上限仍是写入时的硬约束）：
   头像 512px/128KB、聊天背景 **1920px/640KB**、启动图 **1440px/400KB**。
   ⚠️ **这几个数是受 2 MB 上限反推出来的**：base64 长度 = 字节数 × 4/3，四者之和 × 4/3 + 其余字段必须 < 2 MB
   （即四者之和 ≤ 约 1.5 MB）。**要调大任何一项前先重算总和**，否则整次设置推送会被 413 打回；
@@ -425,9 +434,10 @@ flutter build windows --release --dart-define=SERVER_BASE_URL=https://你的域�
 
 ### 9.6 中文思考 = 用户 preset（不用改代码）
 
-- 用户 preset 目录：`<dshHome>/.agent-presets/<id>/`（复制随包 preset 即成，id 必须是新名字）；
-- 语言要求写在 `agent.cordis.yml` 的 **`persona.config.prefix`**（系统提示的真正落点）；
-- 默认 preset：`<dshHome>/settings.yaml` 的 `agent-presets.default`（**创建会话时**读取）；
+- **DSH 0.3.0 起 preset 写在 profile 的 `cordis.patch.yml`**（`~/.dsh/profiles/web/cordis.patch.yml`）：
+  - 定义：`- id: preset-standard-zh` 的 `@deepseek-ai/dsh-agent-preset` 行，`config.id: standard-zh`；`plugins` 里 `persona` 的 **`config.prefix`** 是语言要求的真正落点；
+  - 选中：`agent-preset-registry` 的 `config.selectedDefault: standard-zh`（`default: standard` 是兜底）。
+- 旧路径 `<dshHome>/.agent-presets/<id>/` 与 `<dshHome>/settings.yaml` 的 `agent-presets.default` **已不再使用**（settings.yaml 已不存在）。
 - **只有空会话能切 preset** —— 改完要在**新会话**里才生效，老会话永远保持创建时的组装。
 
 ### 9.7 会话恢复必须以「回调执行那一刻」为准（"新建会话后输入的内容跑进旧会话"的根因）
@@ -552,8 +562,7 @@ flutter build windows --release --dart-define=SERVER_BASE_URL=https://你的域�
 
 ### 12.3 限流与真实 IP
 
-- **取真实 IP 用 `cf-connecting-ip`**：生产走 Cloudflare Tunnel，`socket.remoteAddress`
-  恒为 127.0.0.1 —— 按它限流等于全局限流，会把所有用户一起锁掉。
+- **⚠️ 2026-12-18 核对：这一节原来「只走 Cloudflare、cf-connecting-ip 伪造不了」的前提已经变了。** 现在 `cloudflared` 与 `frpc` 同时在跑，手机包走 **frp 直连**（`104.168.30.71:16000`，纯 TCP，客户端可直接带任何请求头），`clientIpOf()` 仍无条件优先读 `cf-connecting-ip` / `x-forwarded-for` → **这两个头在 frp 入口可伪造**，按它限流可以被绕过。**不要把 cf-connecting-ip 当可信来源**；按 IP 限流的入口信任问题还没修（方案待定）。两种入口下 `socket.remoteAddress` 都是 127.0.0.1，也不能直接拿来限流。
 - 登录失败计数按「用户名 + IP」双维度，且**首次失败立即落盘**（否则每次尝试后重启中继就能清零）。
   限流判定要放在读用户表 / 跑 bcrypt **之前**。
 
@@ -577,7 +586,7 @@ flutter build windows --release --dart-define=SERVER_BASE_URL=https://你的域�
 这份文件是**给定协作者（含 AI）看的现行约束**，不是工作日志，也不是漏洞档案。
 往里堆过程细节有三个实际代价：
 
-1. **挤爆预算**：工作区指令有 65536 字节上限，超了会被**静默截断** ——
+1. **挤爆预算**：工作区指令有 65536 字节上限（按渲染后的项目链消息算），超了会被**截断**（DSH 会在基线里附一条 `Workspace instruction budget ...` 通知，但不报错）——
    截断之后文件**末尾内容读不到**，比"少写点"严重得多。
 2. **等于附赠排查清单**：把"哪里缺过校验、怎么利用、错误码叫什么、验证脚本在哪"
    写在这里，读者就不只是协作者了。**修复本身在代码里看得见，但没必要再写一份说明书。**
@@ -607,26 +616,20 @@ flutter build windows --release --dart-define=SERVER_BASE_URL=https://你的域�
 **它的约束和实测结论都在 `lxai-persona/AGENTS.md`** —— 那份**不会**自动加载（不在本工作区里），
 所以关键几条抄在这里，免得非要去翻才知道：
 
-- **三层架构（已定）**：思考层 = 本地 LM（模型 + 记忆库/知识库，决定做什么、怎么做）；
-  执行层 = DSH + 云端 v4.1f（**只动手**）；交互 = App + 桥接插件（要问用户时弹卡片）。
-  **一句话：DSH 只是大脑的手**，别让它自己拿主意。
+- **架构（2026-10-09 已改）**：**「一个大脑」** —— DSH 直接用本地部署的模型当 agent 模型，一个模型一套循环。
+  旧的「三层架构（思考层 = 本地 LM / 执行层 = DSH + 云端 v4.1f / `ask_brain` 转述）」**已作废**；
+  `ask_brain` **停用不删**（profile 里是注释掉的）。别再按旧三层去设计或提建议。
 - **人格来自模型本身**（微调出来的），不要另写长串角色设定。
 - **记忆用文件、不用向量库**，且**压缩绝不覆盖原文**（摘要只是注入缓存）。
-- **角色默认关思考**（`reasoningEffort: off`）—— 思考会拖慢十倍，对闲聊无收益。
+- **思考不能"关"，只能"限"**（2026-10-09 修正）：关掉思考会让模型不读上下文 —— 记忆里明明有的事也会答"我不记得"。
+  正确做法是保留思考、给足 `max_tokens`，用延迟换记忆。
 
 **它现在做到哪了**（改之前先看这两处，别当新需求重做）：
 
 | 看哪 | 内容 |
 | :--- | :--- |
-| `lxai-persona/AGENTS.md` §6 | **当前进度**（已通 / 待办） |
+| `lxai-persona/记忆/交接.md` | **当前进度 / 断点**（最新校准 2026-12-18 00:55） |
 | `lxai-persona/TODO.md` | 完整任务清单 |
 
-**最近的既成事实**：接本地模型的路已经打通并实测（建文件真的落盘、内容正确）；
-`ask_brain` 插件（把"问大脑"接进 DSH）**已写完装好**，源码在私人仓库 `dsh-ask-brain`。
-它**已接上记忆库**（每次问大脑自动注入长期记忆、每轮问答写回），
-并加了防幻觉约束 —— 小模型在记忆里找不到答案时会**笃定地编造**（问暗号能编出
-"秘密之匙，永远守护"），所以那句"记忆里没有的就说我不记得"是功能的一部分，
-不是可有可无的措辞。**位置也不能挪**：实测放段首会让它连记忆里有的都答"我不记得"。
-
-⚠️ **改完 `ask_brain` 的 `lib/index.js` 必须重启 DSH**：用户插件没有热重载，
-宿主会一直跑旧代码，而症状是"记忆没生效"这种看不出根因的样子。
+⚠️ `lxai-persona/AGENTS.md` 的「§6 当前进度」最后更新停在 2026-10-13，**过时了**；以 `记忆/交接.md` 为准。
+⚠️ 改它的用户插件 `lib/index.js` 后必须重启 DSH（用户插件没有热重载）。
