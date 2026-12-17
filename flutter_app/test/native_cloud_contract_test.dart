@@ -1,0 +1,105 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+
+/// 2026-12-18（B 方案纵向切片）的**跨语言契约**测试。
+///
+/// 没有真机时，至少保证 Dart 与 Kotlin 的新方法名、端点、头部、缓存键没有
+/// 一边改名另一边忘改 —— 与 `music_command_test.dart` 同一个思路：把源码
+/// 当文本读，不假装测到了运行时行为。
+void main() {
+  File? locate(String relative) {
+    var dir = Directory.current;
+    for (var i = 0; i < 6; i++) {
+      for (final prefix in ['', 'flutter_app/']) {
+        final f = File('${dir.path}/$prefix$relative');
+        if (f.existsSync()) return f;
+      }
+      final parent = dir.parent;
+      if (parent.path == dir.path) break;
+      dir = parent;
+    }
+    return null;
+  }
+
+  String read(String relative) {
+    final f = locate(relative);
+    if (f == null) {
+      markTestSkipped('找不到 $relative，跳过跨语言契约');
+      return '';
+    }
+    return f.readAsStringSync();
+  }
+
+  group('B 切片：新通道方法名 Dart ⇄ Kotlin', () {
+    test('onEngineError 常量与 Dart 分支存在', () {
+      final bridge = read(
+        'android/app/src/main/kotlin/com/lx/app/MusicNotificationBridge.kt',
+      );
+      final dart = read('lib/services/music_notification_service.dart');
+      if (bridge.isEmpty || dart.isEmpty) return;
+      expect(bridge, contains('const val METHOD_ENGINE_ERROR = "onEngineError"'));
+      expect(dart, contains("call.method == 'onEngineError'"));
+    });
+
+    test('engineStartCloud / setNativeAuth 在 MainActivity 有处理分支', () {
+      final main = read('android/app/src/main/kotlin/com/lx/app/MainActivity.kt');
+      if (main.isEmpty) return;
+      expect(main, contains('"engineStartCloud" ->'));
+      expect(main, contains('"setNativeAuth" ->'));
+      expect(main, contains('MusicPlaybackService.engineStartCloud('));
+      expect(main, contains('NativePlaybackStore.setNativeAuth('));
+    });
+
+    test('MusicPlaybackService 有 engineStartCloud 函数', () {
+      final svc = read(
+        'android/app/src/main/kotlin/com/lx/app/MusicPlaybackService.kt',
+      );
+      if (svc.isEmpty) return;
+      expect(svc, contains('fun engineStartCloud('));
+      expect(svc, contains('startCloudPlayback('));
+      expect(svc, contains('onCloudTicketExpired('));
+    });
+
+    test('Dart 侧有对应 invokeMethod', () {
+      final dart = read('lib/services/music_notification_service.dart');
+      if (dart.isEmpty) return;
+      expect(dart, contains("invokeMethod<bool>('engineStartCloud'"));
+      expect(dart, contains("invokeMethod<Object?>('setNativeAuth'"));
+      expect(dart, contains('void Function(String message)? onEngineError'));
+    });
+
+    test('provider 把 onEngineError 接到 _error', () {
+      final provider = read('lib/providers/music_player_provider.dart');
+      if (provider.isEmpty) return;
+      expect(
+        provider,
+        contains('MusicNotificationService.instance.onEngineError = _onNativeEngineError;'),
+      );
+      expect(provider, contains('void _onNativeEngineError(String message)'));
+    });
+  });
+
+  group('B 切片：换票 / 缓存约定', () {
+    test('换票仍走 list，并带三个身份头', () {
+      final cloud = read('android/app/src/main/kotlin/com/lx/app/NativeCloud.kt');
+      if (cloud.isEmpty) return;
+      expect(cloud, contains('/api/music/list?userId='));
+      expect(cloud, contains('"x-user-id"'));
+      expect(cloud, contains('"x-client-session-id"'));
+      expect(cloud, contains('"x-device-type"'));
+      expect(cloud, contains('fun fetch(ctx: Context, serverId: String): Ticket'));
+    });
+
+    test('缓存键是 sha/serverId，不是会变的票 URL', () {
+      final cloud = read('android/app/src/main/kotlin/com/lx/app/NativeCloud.kt');
+      final lx = read('android/app/src/main/kotlin/com/lx/app/LxNativePlayer.kt');
+      if (cloud.isEmpty || lx.isEmpty) return;
+      expect(cloud, contains('fun keyFor(serverId: String, sha256: String)'));
+      expect(cloud, contains('"music:"'));
+      expect(lx, contains('setCustomCacheKey(key)'));
+      expect(lx, contains('CacheDataSource.Factory()'));
+      expect(lx, contains('SimpleCache'));
+    });
+  });
+}
