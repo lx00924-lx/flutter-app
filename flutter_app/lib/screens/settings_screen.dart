@@ -136,7 +136,7 @@ class _MusicStorageCardState extends State<_MusicStorageCard> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('清理音乐缓存'),
-        content: Text('会删掉听过的歌留下的缓存（约 ${_mb(_cacheBytes)}），'
+        content: Text('会清掉当前播放引擎的音乐缓存（约 ${_mb(_cacheBytes)}），'
             '下次播放要重新从服务器拉。\n\n不会删已下载的歌，也不会动正在播放的那首。'),
         actions: [
           TextButton(
@@ -154,32 +154,36 @@ class _MusicStorageCardState extends State<_MusicStorageCard> {
     setState(() => _clearing = true);
     var deleted = 0;
     var failed = 0;
-    try {
-      final cache = MusicCacheService.instance;
-      final keep = (current != null && current.isServer)
-          ? (await cache.cacheFileFor(current)).path
-          : null;
-      final dir = await cache.directory();
-      if (await dir.exists()) {
-        await for (final e in dir.list(followLinks: false)) {
-          if (e is! File) continue;
-          if (keep != null && e.path.startsWith(keep)) continue;
-          try {
-            await e.delete();
-            deleted++;
-          } catch (err) {
-            // 不吞：删不掉要计数，否则提示「已清理」是假的。
-            failed++;
-            debugPrint('[Settings] 删除音乐缓存失败 ${e.path}: $err');
+    // 2026-12-19：默认 native 后只清当前引擎的缓存；旧 Dart music_cache 保留不删。
+    final activeNative = Platform.isAndroid && player.engineMode == 'native';
+    if (!activeNative) {
+      try {
+        final cache = MusicCacheService.instance;
+        final keep = (current != null && current.isServer)
+            ? (await cache.cacheFileFor(current)).path
+            : null;
+        final dir = await cache.directory();
+        if (await dir.exists()) {
+          await for (final e in dir.list(followLinks: false)) {
+            if (e is! File) continue;
+            if (keep != null && e.path.startsWith(keep)) continue;
+            try {
+              await e.delete();
+              deleted++;
+            } catch (err) {
+              // 不吞：删不掉要计数，否则提示「已清理」是假的。
+              failed++;
+              debugPrint('[Settings] 删除音乐缓存失败 ${e.path}: $err');
+            }
           }
         }
+      } catch (e) {
+        failed++;
+        debugPrint('[Settings] 清理音乐缓存失败: $e');
       }
-    } catch (e) {
-      failed++;
-      debugPrint('[Settings] 清理音乐缓存失败: $e');
     }
-    // 2026-12-18（B 缓存合并）：Android 原生 SimpleCache 也一起清（保留正在播放那首）。
-    if (Platform.isAndroid) {
+    // 2026-12-18（B 缓存合并）：Android 原生 SimpleCache（保留正在播放那首）。
+    if (activeNative) {
       try {
         final keepKey = (current != null && current.isServer)
             ? 'music:${MusicCacheService.instance.keyOf(current)}'

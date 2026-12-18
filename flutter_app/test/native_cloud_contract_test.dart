@@ -188,5 +188,17 @@ void main() {
       expect(lx, contains('const val ENGINE_DART = "dart"'));
       expect(provider, contains("String _engineMode = 'native';"));
     });
+
+    test('缓存上限 / 统计 / 清理 / 标签按当前引擎一套走', () {
+      final provider = read('lib/providers/music_player_provider.dart');
+      final settings = read('lib/screens/settings_screen.dart');
+      if (provider.isEmpty || settings.isEmpty) return;
+      expect(provider, contains('128MB 是当前引擎的预算'));
+      expect(provider, contains('if (!kIsWeb && Platform.isAndroid && _isNativeEngine)'));
+      expect(provider, contains('if (!_engineModeLoaded) return;'));
+      expect(provider, contains('默认 native 后只算原生 SimpleCache'));
+      expect(provider, contains('默认 native 后「已缓存」只看当前引擎那一套'));
+      expect(settings, contains("Platform.isAndroid && player.engineMode == 'native'"));
+    });
   });
 }

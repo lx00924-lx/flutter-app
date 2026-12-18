@@ -1643,9 +1643,10 @@ class MusicPlayerProvider extends ChangeNotifier {
     } catch (e) {
       debugPrint('[Music] 扫描缓存失败: $e');
     }
-    // 2026-12-18（B 缓存合并）：Android 原生 SimpleCache 的已缓存曲目也算「已缓存」。
+    // 2026-12-19：默认 native 后「已缓存」只看当前引擎那一套（原生 SimpleCache）。
+    // 旧 Dart music_cache 先保留不删，但不再冒充 native 的已缓存。
     // 只有字节数 ≥ sizeBytes 才算整首；半首/中断留下的部分 span 不标已缓存。
-    if (!kIsWeb && Platform.isAndroid) {
+    if (!kIsWeb && Platform.isAndroid && _isNativeEngine) {
       try {
         final native = await MusicNotificationService.instance.getNativeMusicCacheSnapshot();
         for (final t in _tracks) {
@@ -1663,21 +1664,25 @@ class MusicPlayerProvider extends ChangeNotifier {
     }
   }
 
-  /// 2026-12-18（B 缓存合并）：音乐缓存总占用 = Dart 旧 music_cache + Android 原生 SimpleCache。
+  /// 当前播放引擎的音乐缓存占用。
+  ///
+  /// 2026-12-19：默认 native 后只算原生 SimpleCache；旧 Dart music_cache 仍保留在磁盘上
+  /// （等用户以后决定删），但不再计入设置页的「音乐缓存」/ 128MB 上限。
   Future<int> totalMusicCacheBytes() async {
+    if (!kIsWeb && Platform.isAndroid && _isNativeEngine) {
+      try {
+        final native = await MusicNotificationService.instance.getNativeMusicCacheSnapshot();
+        return native.values.fold<int>(0, (a, b) => a + b);
+      } catch (e) {
+        debugPrint('[Music] 统计原生缓存失败: $e');
+        return 0;
+      }
+    }
     var total = 0;
     try {
       total += await _cache.totalBytes();
     } catch (e) {
       debugPrint('[Music] 统计旧缓存失败: $e');
-    }
-    if (!kIsWeb && Platform.isAndroid) {
-      try {
-        final native = await MusicNotificationService.instance.getNativeMusicCacheSnapshot();
-        total += native.values.fold<int>(0, (a, b) => a + b);
-      } catch (e) {
-        debugPrint('[Music] 统计原生缓存失败: $e');
-      }
     }
     return total;
   }
@@ -3307,16 +3312,16 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   Future<void> _enforceCacheCap() async {
+    // 引擎模式还没从原生 SP 读出来时，不能按占位值决定压哪一套缓存。
+    // initialize() 读出后自己会调本函数，不依赖设置变更那一路补。
+    if (!_engineModeLoaded) return;
     final capMb = _settings.settings.musicCacheCapMb;
     // 0 = 用户选择不限，直接跳过（enforceCap 内部也会挡，这里少一次目录扫描）。
     if (capMb <= 0) return;
-    try {
-      await _cache.enforceCap(capMb * 1024 * 1024);
-    } catch (e) {
-      debugPrint('[Music] 清理缓存失败: $e');
-    }
-    // 2026-12-18（B 缓存合并）：Android 原生 SimpleCache 同一个上限；正在播放那首不删。
-    if (!kIsWeb && Platform.isAndroid) {
+    // 2026-12-19 用户拍板「目前先按原生」：128MB 是当前引擎的预算，不再两边各套一遍。
+    // native 默认下只压原生 SimpleCache，旧 Dart music_cache 保留不动（以后删时先提醒用户）。
+    // 只有用户手动切回 Dart 时，才按同一个数字压旧缓存。
+    if (!kIsWeb && Platform.isAndroid && _isNativeEngine) {
       final cur = currentTrack;
       final keepKey = (cur != null && cur.isServer) ? 'music:${_cache.keyOf(cur)}' : null;
       try {
@@ -3325,6 +3330,12 @@ class MusicPlayerProvider extends ChangeNotifier {
       } catch (e) {
         debugPrint('[Music] 原生缓存压上限失败: $e');
       }
+      return;
+    }
+    try {
+      await _cache.enforceCap(capMb * 1024 * 1024);
+    } catch (e) {
+      debugPrint('[Music] 清理缓存失败: $e');
     }
   }
 

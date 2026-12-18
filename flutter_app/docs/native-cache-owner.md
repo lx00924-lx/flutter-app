@@ -31,4 +31,4 @@
 - `MusicCacheService.isCached()` / `cachedPathOf()` 仍是旧缓存口径；UI 的 `provider.isCached()` 已并了两边。
 - 原生缓存「完整度」只按 `cachedBytes >= sizeBytes` 判；若服务端 size 缺失 / 为 0 就永远不标已缓存（宁可保守）。
 - 以上编译过（`flutter build apk --release`、`flutter analyze` 0 error、`flutter test` 全过），**这一批还没模拟器 / 真机跑过 UI**。
-- 2026-12-19：用户决定目前先按原生，Dart 回退与旧 `music_cache` 先保留、不删；缓存上限仍分别套在两套缓存上（未改成合计），待后续统一。
+- 2026-12-19：用户决定目前先按原生，Dart 回退与旧 `music_cache` 先保留、不删。随后同一批改成按当前引擎：native 默认下缓存上限 / 设置页统计 / 已缓存标签 / 清理缓存都只认原生 SimpleCache；旧 `music_cache` 不计入配额，也不会被后台淘汰或清理，等用户决定删时再提醒。
