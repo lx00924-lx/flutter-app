@@ -157,6 +157,12 @@
 | 强停后 queue_json 恢复 | 停在 120480ms → `am force-stop com.lx.app` → `su -c am start-foreground-service -n com.lx.app/.MusicPlaybackService -a com.lx.app.music.NATIVE_PLAY`（不带 extras）→ `原生队列 218 首，从第 110 首 @120480ms`、owner=NATIVE、MediaSession PLAYING 同曲。**不是小组件 PendingIntent**（没点桌面小组件） |
 | 原生 → Dart | 设置关掉原生引擎 → `engine_mode=dart`、owner=DART，MediaSession PLAYING 同曲；之后自动续到 111（张杰 - 这，就是爱）@11209ms。**通过** |
 
+### 23:57–00:01 小组件 PendingIntent 真机补验（通过）
+
+- V30 原来没有绑定小组件。MIUI 的入口是：长按桌面 → **添加小部件** → **全部应用** → 滑到底部 **安卓小部件** → 再往下滑到 **LxAI** 分组。这里有 4 个：`音乐（4×1）`、`音乐（2×1 迷你）`、`音乐（2×2 方形）`、`音乐（4×2 大号）`。23:57 已把 4×1 加到 V30 桌面。
+- `am force-stop com.lx.app` 后点小组件播放键（PendingIntent）→ 日志 `owner=NATIVE 但原生播放器不在，命令 toggle 走兜底` → `原生队列 218 首，从第 113 首 @99281ms` → owner=NATIVE；5 秒后 `last_position_ms=103186`，MediaSession PLAYING，`mResumedActivity` 仍是 `com.miui.home/.launcher.Launcher`（没打开 App）。
+- 再点小组件「下一首」→ `queue_index=114`、`last_title=澤田空海理 - us feat. ゆきな`、@1001ms；随后 pause 停在 36,238ms。**「小组件 PendingIntent 入口」真机过**。
+
 ### 这轮未验
 
-- 小组件 PendingIntent 入口、改缓存上限（128 MB→别的值）、真 403 换票、断网提示、shuffle/repeat 跨云歌、无缓存时原生下载封面。
+- 改缓存上限（128 MB→别的值）、真 403 换票、断网提示、shuffle/repeat 跨云歌、无缓存时原生下载封面。
