@@ -226,7 +226,11 @@ class MainActivity: FlutterActivity() {
                     // 切引擎 dart → native（② UI，2026-12-08）：6 个参数分开传，不走 engineCommand 的 Any 参数塞 Map。
                     // 返回 true 只代表「已发出」；成败由快照 owner=NATIVE / NONE 告诉 Dart。
                     val path = call.argument<String>("path") ?: ""
-                    if (path.isBlank()) {
+                    val tracksJson = call.argument<String>("tracksJson")
+                    // 2026-12-18 真机（B 队列）：云歌字段在 tracksJson 里（url/serverId/sha256），
+                    // path 本来就为空。之前一刀切按 path 判空，Dart 点云歌永远被这里回 false，
+                    // 界面显示「原生播放引擎没有响应」。有队列就放行，由服务按队列解析云歌。
+                    if (path.isBlank() && tracksJson.isNullOrBlank()) {
                         result.success(false)
                     } else {
                         MusicPlaybackService.engineStart(
@@ -238,7 +242,7 @@ class MainActivity: FlutterActivity() {
                             positionMs = (call.argument<Number>("positionMs") ?: 0).toLong(),
                             autoplay = call.argument<Boolean>("autoplay") ?: true,
                             // ③-B：队列 JSON，缺省 null = 单曲路径（服务内 parseQueue 失败也退回单曲）。
-                            tracksJson = call.argument<String>("tracksJson"),
+                            tracksJson = tracksJson,
                         )
                         result.success(true)
                     }

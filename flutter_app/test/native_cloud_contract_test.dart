@@ -149,4 +149,22 @@ void main() {
       expect(lx, contains('player.currentMediaItem?.mediaId != mediaId'));
     });
   });
+
+  group('2026-12-18 真机回归', () {
+    test('engineStart 放行 path 为空但有 tracksJson 云歌队列的请求', () {
+      final main = read('android/app/src/main/kotlin/com/lx/app/MainActivity.kt');
+      if (main.isEmpty) return;
+      expect(main, contains('val tracksJson = call.argument<String>("tracksJson")'));
+      expect(main, contains('if (path.isBlank() && tracksJson.isNullOrBlank())'));
+      expect(main, contains('tracksJson = tracksJson,'));
+    });
+
+    test('登录成功后回 HomeScreen（返回键不再直接退出）', () {
+      final login = read('lib/screens/login_screen.dart');
+      if (login.isEmpty) return;
+      expect(login, contains("import '../home/home_screen.dart';"));
+      expect(login, contains('MaterialPageRoute(builder: (_) => const HomeScreen()),'));
+      expect(login, isNot(contains('const ChatScreen()')));
+    });
+  });
 }
