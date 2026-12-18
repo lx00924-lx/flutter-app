@@ -160,19 +160,16 @@ object NativePlaybackStore {
     const val ENGINE_NATIVE = "native"
 
     /**
-     * ⚠️ 默认值维持 dart，**③-B 之后也没有改**（2026-12-08 修正：原注释写「③ 队列落地那一笔改成
-     * native」，那条计划已作废）。理由：开关（`kShowEngineSwitch`）已经对用户开放，切不切由用户自己
-     * 决定；而 native 模式下**云端歌、歌词、桌面歌词、小组件这几条路还没在真机验过**，把默认值改成
-     * native 等于替所有用户做一个我们还没验完的选择，一旦某条路坏了，受影响的人连「原来有 Dart 模式」
-     * 都不知道。
+     * 2026-12-19 用户拍板：默认改用原生播放引擎；Dart 回退先保留，以后要不要删再提醒他。
      *
-     * 要改默认值，前置条件是：上述四条链路都在真机验过一遍、且 `native-playback-verification.md` 里
-     * 的 6 步全过。那是单独一笔，不是顺手改一行。
+     * 改默认值前真机已过：云歌原生队列 / 切歌 / 自动续播、原生缓存与封面、强停恢复、
+     * Dart→原生与原生→Dart 双向切换、小组件 PendingIntent。仍未验的是 403 换票、断网提示、
+     * shuffle/repeat 跨云歌和冷缓存原生封面 —— 用户知道后仍决定先按原生。
      *
-     * （历史：①反向通道、③队列落地前若默认 native，Dart 的 updateState 会被全拒、服务里又没队列，
-     * 包一装就坏 —— 这条理由现在不成立了，但上面那条仍然成立。）
+     * 只影响「从没写过 engine_mode」的安装；用户亲手切过 Dart 的，K_ENGINE 仍是 dart，
+     * 不强行改回。Dart 回退与旧 `music_cache` 都没有删。
      */
-    private const val ENGINE_DEFAULT = ENGINE_DART
+    private const val ENGINE_DEFAULT = ENGINE_NATIVE
 
     /** 只返回 dart / native；读到别的值按默认处理。 */
     fun engineMode(ctx: Context): String =

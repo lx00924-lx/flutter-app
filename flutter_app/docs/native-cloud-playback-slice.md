@@ -166,3 +166,9 @@
 ### 这轮未验
 
 - 改缓存上限（128 MB→别的值）、真 403 换票、断网提示、shuffle/repeat 跨云歌、无缓存时原生下载封面。
+
+### 2026-12-19 默认播放引擎切 native（用户拍板）
+
+- 用户决定：目前先按原生，Dart 以后要不要删再提醒他。
+- `NativePlaybackStore.ENGINE_DEFAULT` 从 `ENGINE_DART` 改为 `ENGINE_NATIVE`；Dart 端 `_engineMode` 初始占位同步改 `'native'`。只影响从未写过 `engine_mode` 的安装，用户亲手切过 Dart 的保持 `dart`。设置里的开关继续保留。
+- Dart 回退和旧 `music_cache` 暂不删。`musicCacheCapMb` 目前仍分别套在 Dart 旧缓存和原生缓存上（合计可到 2 倍上限），这一笔没有改，留到缓存单一 owner 那步再收。

@@ -102,13 +102,14 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   /// 播放引擎的内存缓存（`'dart'` | `'native'`，2026-12-08）。**真相在原生 SP**，
   /// 这里只负责显示和同步判断，不走 channel 往返。init 时读一次；写入口在 ② UI 那一笔。
-  /// ⚠️ 默认值必须是 'dart'。测试 native 路径时可临时改，**绝不能进提交**。
-  String _engineMode = 'dart';
+  /// 2026-12-19 用户拍板默认 native；这里放和原生 ENGINE_DEFAULT 一致的占位，
+  /// initialize 读到原生 SP 后仍以它为准（用户手动切过 Dart 的保持 dart）。
+  String _engineMode = 'native';
   bool get _isNativeEngine => _engineMode == 'native';
 
   /// [_engineMode] 是否已从原生 SP 读出（2026-12-11，小组件「没有正在播放」）。
   /// 构造函数里同步订阅的 playerStateStream 会在 initialize() 读出引擎模式之前吐一帧 idle，
-  /// 那时若按默认值 'dart' 走 [_syncWidget] 的全量分支，会把 has_track=false 写进小组件，
+  /// 那时若按占位值走 [_syncWidget] 的全量分支，会把 has_track=false 写进小组件，
   /// 而 native 分支之后只写歌词、再也不会写回。读出之前 [_syncWidget] 一律不写。
   bool _engineModeLoaded = false;
 

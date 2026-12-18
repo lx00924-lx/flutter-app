@@ -176,4 +176,17 @@ void main() {
       expect(login, isNot(contains('const ChatScreen()')));
     });
   });
+
+  group('2026-12-19 默认播放引擎切 native', () {
+    test('原生默认值改为 native，Dart 回退常量仍在', () {
+      final lx = read(
+        'android/app/src/main/kotlin/com/lx/app/LxNativePlayer.kt',
+      );
+      final provider = read('lib/providers/music_player_provider.dart');
+      if (lx.isEmpty || provider.isEmpty) return;
+      expect(lx, contains('private const val ENGINE_DEFAULT = ENGINE_NATIVE'));
+      expect(lx, contains('const val ENGINE_DART = "dart"'));
+      expect(provider, contains("String _engineMode = 'native';"));
+    });
+  });
 }
