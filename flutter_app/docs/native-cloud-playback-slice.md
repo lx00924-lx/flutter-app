@@ -134,7 +134,7 @@
 
 ## 2026-12-18 15:40–16:07 V30 真机验证（账号 123）
 
-设备 `LGH93008c273f8`（joan，Android 11）；APK 从 `http://104.168.30.71:16000` 取数。先装含 `28804d5` 的包，15:50 再装 `1d375d8`；**`23ab14d` 的包 21:51 才构建，V30 已断开（adb 空），没装没验。**
+设备 `LGH93008c273f8`（joan，Android 11）；APK 从 `http://104.168.30.71:16000` 取数。先装含 `28804d5` 的包，15:50 再装 `1d375d8`；`23ab14d` 的包 21:51 构建，22:17:54 补装并验过。
 
 ### 真机中发现并修掉的三处
 
@@ -142,7 +142,7 @@
 | --- | --- | --- |
 | `28804d5` | 切号后按返回直接退回桌面。`LoginScreen` 登录成功仍 `pushReplacement(ChatScreen)`（主界面改成 HomeScreen 前的旧写法），栈里只剩聊天页。改为回 `HomeScreen`。 | 真机过：15:40 启动落主界面；主界面→对话→返回→主界面。 |
 | `1d375d8` | 账号 123 点云歌弹「切歌失败：原生播放引擎没有响应」。`MainActivity.engineStart` 只按 `path.isBlank()` 拒收；B 队列的云歌 path 本就为空，字段在 `tracksJson` 里（url/serverId/sha256）。改成 path 与 tracksJson 都空才拒。 | 真机过（下）。 |
-| `23ab14d` | Dart 播云歌时打开原生引擎，3 秒后「原生引擎启动失败，切回 Dart」。`setQueue` 首次推快照时 owner 还是 DART，随后才 `setOwner(NATIVE)`；云歌缓冲超过 3 秒，等不到下一帧 owner=NATIVE。`setOwner` 后立刻 `announceOwnerNow()` 补推一帧。 | analyze 0 error、`flutter test` 206 passed、APK 已构建；**待装机验**。 |
+| `23ab14d` | Dart 播云歌时打开原生引擎，3 秒后「原生引擎启动失败，切回 Dart」。`setQueue` 首次推快照时 owner 还是 DART，随后才 `setOwner(NATIVE)`；云歌缓冲超过 3 秒，等不到下一帧 owner=NATIVE。`setOwner` 后立刻 `announceOwnerNow()` 补推一帧。 | **真机过**：22:17:54 安装；Dart 播《张杰 - 这，就是爱》@62866ms 时开原生 → `原生队列 218 首，从第 111 首 @62866ms` → 紧接 `owner=NATIVE` 快照，无 3 秒回滚；6 秒后 `engine_mode=native` / `owner=NATIVE`，位置 92849→95854（3 秒 +3005），MediaSession PLAYING 同曲，设置开关已开。 |
 
 ### `1d375d8` 后的真机通过项
 
@@ -159,5 +159,4 @@
 
 ### 这轮未验
 
-- `23ab14d` 的「Dart → 原生」补丁（需装 21:51 APK；先确认当前 Dart 播云歌，再开原生引擎）。
 - 小组件 PendingIntent 入口、改缓存上限（128 MB→别的值）、真 403 换票、断网提示、shuffle/repeat 跨云歌、无缓存时原生下载封面。
