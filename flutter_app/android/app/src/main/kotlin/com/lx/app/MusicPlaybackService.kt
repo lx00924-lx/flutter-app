@@ -450,6 +450,7 @@ class MusicPlaybackService : Service() {
             if (!autoplay) player?.pause()
             NativePlaybackStore.setOwner(ctx, PlaybackOwner.NATIVE)
             Log.i(TAG, "owner=NATIVE")
+            player?.announceOwnerNow()
             // 强停后按的那颗键（next / prev / repeat / shuffle）在播放器就绪后补执行。
             pendingCommand?.let { handleNative(it, null) }
         } else {
@@ -505,6 +506,7 @@ class MusicPlaybackService : Service() {
                     if (!autoplay) p.pause()
                     NativePlaybackStore.setOwner(ctx, PlaybackOwner.NATIVE)
                     Log.i(TAG, "owner=NATIVE (cloud)")
+                    p.announceOwnerNow()
                     pendingCommand?.let { handleNative(it, null) }
                 }
             } catch (e: Exception) {

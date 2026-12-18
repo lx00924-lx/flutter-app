@@ -975,6 +975,17 @@ class LxNativePlayer(
     }
 
     /**
+     * setOwner(NATIVE) 之后立刻补推一帧快照。
+     *
+     * 2026-12-18 真机（Dart → 原生，云歌）：setQueue 的首次快照发出时 owner 还是 DART，
+     * 之后才 setOwner(NATIVE)；云歌缓冲可能超过 Dart 的 3 秒等待，等不到下一帧就回滚。
+     * 所以这里不能指望后续播放器事件及时到。
+     */
+    fun announceOwnerNow() {
+        pushSnapshot(positionMs)
+    }
+
+    /**
      * ① 反向通道：把服务持有的状态推给 Dart（引擎不在时 bridge 内部静默跳过）。
      *
      * ⚠️ index = -1、queueVersion = 0 是占位：③ 队列落地前服务里没有队列，**不是无效包**。

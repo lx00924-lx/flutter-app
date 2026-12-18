@@ -159,6 +159,15 @@ void main() {
       expect(main, contains('tracksJson = tracksJson,'));
     });
 
+    test('setOwner(NATIVE) 后立刻补推快照（云歌缓冲超过 3 秒也不会被误判超时）', () {
+      final svc = read('android/app/src/main/kotlin/com/lx/app/MusicPlaybackService.kt');
+      final player = read('android/app/src/main/kotlin/com/lx/app/LxNativePlayer.kt');
+      if (svc.isEmpty || player.isEmpty) return;
+      expect(player, contains('fun announceOwnerNow()'));
+      expect(svc, contains('player?.announceOwnerNow()'));
+      expect(svc, contains('p.announceOwnerNow()'));
+    });
+
     test('登录成功后回 HomeScreen（返回键不再直接退出）', () {
       final login = read('lib/screens/login_screen.dart');
       if (login.isEmpty) return;
