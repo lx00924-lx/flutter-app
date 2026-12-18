@@ -131,3 +131,33 @@
 - 冷启首次 `onStartCommand` 又一次 20s `Timeout executing service`（模拟器冷启动慢；之后仍 `原生队列 1 首`、owner=NATIVE、PLAYING）。
   **真机要留意首帧耗时**。
 - 还没验：小组件封面（没看 HomeWidget SP 的图）、404 `.none` 负缓存、断网重试（本轮 `NativeCloudCover` 先失败于 connect、未写 `.none`，重试由下一次曲目加载触发）。
+
+## 2026-12-18 15:40–16:07 V30 真机验证（账号 123）
+
+设备 `LGH93008c273f8`（joan，Android 11）；APK 从 `http://104.168.30.71:16000` 取数。先装含 `28804d5` 的包，15:50 再装 `1d375d8`；**`23ab14d` 的包 21:51 才构建，V30 已断开（adb 空），没装没验。**
+
+### 真机中发现并修掉的三处
+
+| 提交 | 现象 / 根因 | 状态 |
+| --- | --- | --- |
+| `28804d5` | 切号后按返回直接退回桌面。`LoginScreen` 登录成功仍 `pushReplacement(ChatScreen)`（主界面改成 HomeScreen 前的旧写法），栈里只剩聊天页。改为回 `HomeScreen`。 | 真机过：15:40 启动落主界面；主界面→对话→返回→主界面。 |
+| `1d375d8` | 账号 123 点云歌弹「切歌失败：原生播放引擎没有响应」。`MainActivity.engineStart` 只按 `path.isBlank()` 拒收；B 队列的云歌 path 本就为空，字段在 `tracksJson` 里（url/serverId/sha256）。改成 path 与 tracksJson 都空才拒。 | 真机过（下）。 |
+| `23ab14d` | Dart 播云歌时打开原生引擎，3 秒后「原生引擎启动失败，切回 Dart」。`setQueue` 首次推快照时 owner 还是 DART，随后才 `setOwner(NATIVE)`；云歌缓冲超过 3 秒，等不到下一帧 owner=NATIVE。`setOwner` 后立刻 `announceOwnerNow()` 补推一帧。 | analyze 0 error、`flutter test` 206 passed、APK 已构建；**待装机验**。 |
+
+### `1d375d8` 后的真机通过项
+
+| 项 | 实测 |
+| --- | --- |
+| 云歌起播 | 点「自予 - 变调甜蜜Falling_Love的爱」→ `LxNativePlayer: 原生队列 218 首，从第 108 首 @0ms`；MediaSession `state=3`，description 对；SP `last_server_id=686134…`、`queue_index=108`；位置 67983→70982（3 秒） |
+| 跨云歌 ↔ 本地 | `cmd media_session dispatch previous` → `queue_index=107`、`last_server_id` 清空，description=希望有羽毛和翅膀（本地）；再 `next` → 回 108、`last_server_id` 设回 686134… |
+| 自动续播 | 播完自动 108→109（周笔畅）→110（张杰 - 夜空中最亮的星 (Live)）；`last_server_id` 跟着换 |
+| 缓存合并 / 已缓存标签 | 首曲 206.47s / 26,132,843 B FLAC 播完后，列表首行出现「已缓存」；设置页「音乐缓存 50.4 MB」（之前 0.0），`native_music_cache` 34,832 KB；原生与旧 Dart 缓存都计入 |
+| 清缓存 | 设置 → 清理缓存，确认框写约 50.4 MB → 清完显示 15.0 MB（保留正在播的《张杰》）；MediaSession 仍 PLAYING |
+| 云歌封面（复用共享文件） | `dumpsys notification --noredact`：自予、张杰两首均 `android.largeIcon=Icon(typ=BITMAP size=512x512)`。`files/music_covers/` 的 5 个 png 是 15:40 Dart 拉列表时已写好的；本轮证明原生读共享封面并显示，**没验冷文件缺失时原生自己下载**（模拟器已验过） |
+| 强停后 queue_json 恢复 | 停在 120480ms → `am force-stop com.lx.app` → `su -c am start-foreground-service -n com.lx.app/.MusicPlaybackService -a com.lx.app.music.NATIVE_PLAY`（不带 extras）→ `原生队列 218 首，从第 110 首 @120480ms`、owner=NATIVE、MediaSession PLAYING 同曲。**不是小组件 PendingIntent**（没点桌面小组件） |
+| 原生 → Dart | 设置关掉原生引擎 → `engine_mode=dart`、owner=DART，MediaSession PLAYING 同曲；之后自动续到 111（张杰 - 这，就是爱）@11209ms。**通过** |
+
+### 这轮未验
+
+- `23ab14d` 的「Dart → 原生」补丁（需装 21:51 APK；先确认当前 Dart 播云歌，再开原生引擎）。
+- 小组件 PendingIntent 入口、改缓存上限（128 MB→别的值）、真 403 换票、断网提示、shuffle/repeat 跨云歌、无缓存时原生下载封面。
