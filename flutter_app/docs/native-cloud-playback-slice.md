@@ -172,3 +172,13 @@
 - 用户决定：目前先按原生，Dart 以后要不要删再提醒他。
 - `NativePlaybackStore.ENGINE_DEFAULT` 从 `ENGINE_DART` 改为 `ENGINE_NATIVE`；Dart 端 `_engineMode` 初始占位同步改 `'native'`。只影响从未写过 `engine_mode` 的安装，用户亲手切过 Dart 的保持 `dart`。设置里的开关继续保留。
 - Dart 回退和旧 `music_cache` 暂不删。随后同一批把缓存口径接到当前引擎：native 默认下 `musicCacheCapMb` 的 128MB、设置页「音乐缓存」统计、「已缓存」标签和「清理缓存」都只认原生 SimpleCache。旧 Dart `music_cache` 仍在磁盘上，不参与配额、不会被后台淘汰或清理，等用户以后决定删。
+
+### 2026-12-19 01:0x–01:37 真机收尾（V30 账号 123，原生默认）
+
+- **缓存上限实际淘汰**：设置上限先改为「不限」，经小组件继续播，原生 `du` 到 132,312KB（超过 128MiB=131,072KB）；设置回 128MB 后立即触发：
+  `NativeMusicCache: 超限淘汰缓存 15615517B，当前 124088602B，上限 134217728B`；随后 `du` 125,316KB、设置页只显示原生 118.x MB。旧 Dart `music_cache` 74,520KB 全程未动。
+- **冷封面文件原生自取**：把当时云歌 `818ee9580a7c41318b0b2ef2512af413.png` 的共享封面（449,746B）移成 `.bak` → `am force-stop` → 点桌面小组件播放 → 01:13 出现新 `818e….png` **75,610B**（原生缩放后 JPEG）；`原生队列 218 首，从第 115 首 @76702ms`、owner=NATIVE。测试后删除该 .bak；误移的 `05cf…png.bak` 已原样恢复。
+- **shuffle 跨云歌**：小组件上打开随机 → `queue_shuffle=true` → 点下一首：从 index 115《雨宮天…》跳到 **111《张杰 - 这，就是爱》**（云歌），`last_server_id` 跟着换，位置 44100→45416、MediaSession PLAYING；随后关回 false。
+- **repeat 模式切换**：同一首云歌播放中，小组件循环键 `all → one → off → all` 全部落盘生效；手动 next 在 one 下仍由 ExoPlayer 跳到下一首，**曲尾自动单曲重复 / 队尾整列循环没有等它自然走完**（仍留作边角验证）。
+- **断网（发现缺口并修掉）**：01:19 在旧包上断网后点未缓存云歌，ExoPlayer 报 `ERROR_CODE_IO_NETWORK_CONNECTION_FAILED`，但旧 `onPlayerError` 只 `publish()` 一个暂停态、没有 UI 错误（owner 还是 NATIVE）。修复 `9019986`：`LxNativePlayer` 新增 `onPlaybackError` 回调；401/403 继续走换票重试，其它错映射成可读原因交给 `MusicPlaybackService.onNativePlaybackError → failCloudPlayback`，且 `startNativePlayback` 的每条入口都更新 `cloudFromDart`。01:29:38 装入新包。01:33 在 App 云端列表开着时开飞行模式，点未缓存的《周笔畅 - 大家一起喜羊羊》→ 服务日志 `云歌播放失败：网络连接失败，请检查网络后重试` → Flutter `[Music][WARN] 原生引擎错误: 网络连接失败，请检查网络后重试` → 音乐页顶部红条显示 **「网络连接失败，请检查网络后重试」**，owner=NONE。
+- **真 403 自动换票**：用本机主密钥签一张 `exp` 已过 60 秒的票据放进 queue_json 的 index 109（《周笔畅 - 大家一起喜羊羊》），并先向真实中继验证该 URL 返回 403。`am force-stop` 后由 `ACTION_NATIVE_PLAY` 冷启原生：`原生队列 218 首，从第 109 首 @0ms` → ExoPlayer `InvalidResponseCodeException: Response code: 403` → `云歌票据失效，重新换票重试 @0ms` → 重新 `原生队列 218 首，从第 109 首 @0ms` → owner=NATIVE / MediaSession PLAYING，位置随后到 38,998ms。**通过**。测试后已恢复测试前备份 prefs（sha256 核对一致）并重新起播。
