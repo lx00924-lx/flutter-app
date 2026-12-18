@@ -347,6 +347,7 @@ class LxNativePlayer(
     context: Context,
     private val onStateChanged: () -> Unit,
     private val onTicketExpired: () -> Unit = {},
+    private val onPlaybackError: (String) -> Unit = {},
 ) {
     /** [parseQueue] 的结果：items 与 ids 一一对应，startIndex 已按过滤后的下标算好。 */
     class ParsedQueue(val items: List<MediaItem>, val startIndex: Int)
@@ -550,10 +551,22 @@ class LxNativePlayer(
                 publish()
                 // 2026-12-18（B 切片）：票过期 / 被拒时，原生去重新换票再试一次。
                 // 只有 HTTP 401/403 才算「票的问题」；其它错不重试（用户定过：不要自动恢复/跳过）。
+                // 2026-12-19：非票据错误（如断网 ConnectException）也必须让界面看见，
+                // 否则只 publish 一个暂停态，App/用户只看到「点了没反应」。
                 if (isTicketHttpError(error)) onTicketExpired()
+                else onPlaybackError(playbackErrorMessage(error))
             }
         })
     }
+
+    /** 非 401/403 的播放错误：不自动恢复 / 跳过，只把能看懂的原因交给服务去报错。 */
+    private fun playbackErrorMessage(error: PlaybackException): String =
+        when (error.errorCodeName) {
+            "ERROR_CODE_IO_NETWORK_CONNECTION_FAILED",
+            "ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT" -> "网络连接失败，请检查网络后重试"
+            "ERROR_CODE_IO_BAD_HTTP_STATUS" -> "服务器返回错误，请稍后重试"
+            else -> "原生播放失败：${error.errorCodeName}"
+        }
 
     /** 沿 cause 链找 HttpDataSource 的 401/403。ExoPlayer 把它包在 PlaybackException 里。 */
     private fun isTicketHttpError(error: PlaybackException): Boolean {

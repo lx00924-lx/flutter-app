@@ -380,6 +380,9 @@ class MusicPlaybackService : Service() {
         cloudStart: Boolean = false,
     ) {
         val ctx = applicationContext
+        // 2026-12-19：fromDart 也要覆盖队列播放路径（过去只有 !cloudStart 分支才写），
+        // 否则 App 内切歌失败会拿到旧的 false，错误走「拉起 App」而不是推给界面。
+        cloudFromDart = fromDart
         MusicNotificationBridge.applyState(
             hasTrack = true,
             title = NativePlaybackStore.lastTitle(ctx),
@@ -396,6 +399,7 @@ class MusicPlaybackService : Service() {
                     this,
                     onStateChanged = { refreshNotification() },
                     onTicketExpired = { onCloudTicketExpired() },
+                    onPlaybackError = { message -> onNativePlaybackError(message) },
                 )
             } catch (e: Exception) {
                 Log.w(TAG, "创建原生播放器失败: $e")
@@ -558,6 +562,11 @@ class MusicPlaybackService : Service() {
         NativePlaybackStore.setOwner(applicationContext, PlaybackOwner.NONE)
         stopNativeService()
         if (fromDart) pushNoneSnapshot(applicationContext) else launchAppForPlay(applicationContext)
+    }
+
+    /** 播放器报了非 401/403 的错（断网 / 坏文件等）：明确报给 Dart，不自动恢复、不静默跳过。 */
+    private fun onNativePlaybackError(message: String) {
+        failCloudPlayback(message, cloudFromDart)
     }
 
     private fun handleNative(cmd: String, arg: Any?) {

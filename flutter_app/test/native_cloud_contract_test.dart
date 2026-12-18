@@ -201,4 +201,22 @@ void main() {
       expect(settings, contains("Platform.isAndroid && player.engineMode == 'native'"));
     });
   });
+
+  group('2026-12-19 原生播放错误要看得见', () {
+    test('非 401/403 的播放错误经 onPlaybackError 交给服务报错', () {
+      final lx = read(
+        'android/app/src/main/kotlin/com/lx/app/LxNativePlayer.kt',
+      );
+      final service = read(
+        'android/app/src/main/kotlin/com/lx/app/MusicPlaybackService.kt',
+      );
+      if (lx.isEmpty || service.isEmpty) return;
+      expect(lx, contains('private val onPlaybackError: (String) -> Unit = {}'));
+      expect(lx, contains('else onPlaybackError(playbackErrorMessage(error))'));
+      expect(lx, contains('网络连接失败，请检查网络后重试'));
+      expect(service, contains('onPlaybackError = { message -> onNativePlaybackError(message) }'));
+      expect(service, contains('private fun onNativePlaybackError(message: String)'));
+      expect(service, contains('cloudFromDart = fromDart'));
+    });
+  });
 }
