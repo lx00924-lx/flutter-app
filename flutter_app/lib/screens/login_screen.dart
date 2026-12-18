@@ -6,7 +6,7 @@ import '../providers/chat_provider.dart';
 import '../utils/app_colors.dart';
 import '../utils/url_launcher_helper.dart';
 import '../widgets/legal_documents.dart';
-import 'chat_screen.dart';
+import '../home/home_screen.dart';
 
 /// App 登录页。
 ///
@@ -82,8 +82,11 @@ class _LoginScreenState extends State<LoginScreen> {
       ScaffoldMessenger.of(context)..clearSnackBars()..showSnackBar(
         SnackBar(content: Text('欢迎回来，${sp.settings.userName}！')),
       );
+      // 2026-12-18 真机回归：登录成功后必须回主界面，不能把 ChatScreen 直接
+      // pushReplacement 成唯一页面——那样从聊天页按返回会直接退出 App
+      // （主界面 2026-11-29 已改成 HomeScreen 的模块网格，这里还是旧写法）。
       Navigator.of(context).pushReplacement(
-        MaterialPageRoute(builder: (_) => const ChatScreen()),
+        MaterialPageRoute(builder: (_) => const HomeScreen()),
       );
     } else {
       ScaffoldMessenger.of(context)..clearSnackBars()..showSnackBar(
