@@ -192,3 +192,9 @@
 - **桌面歌词也由原生恢复**：在真实设置页把桌面歌词打开（镜像是 `desktop_lyrics_enabled=true`，`dumpsys window` 出现 `appop=SYSTEM_ALERT_WINDOW` 的 `com.lx.app` 窗口）；再强停 + 小组件起播，粉色浮窗显示当前句 + 下一句并跟随到下一句（「这就是爱」→「纵然那么骄傲爱也变得荒凉」+「却抵不过心灵的阻挡」），无需 Flutter。测完在设置页把桌面歌词关回 `false`：原生设置同步为 false、窗口消失、小组件 `music_lyrics_on=false`；小组件歌词保持原开启状态。最终 V30 暂停在 index113《张杰 - 爱，不解释》@50,814ms，owner=NATIVE / engine_mode=native。
 - `flutter analyze` 104 issues / 0 error；`flutter test` 213 passed（新增 4 项原生歌词契约）。
 - **本地曲目同名 `.lrc` 真机补验（22:43）**：在 `/storage/emulated/0/Music/下雨天.flac` 旁临时放同目录同名 `下雨天.lrc`（UTF-8，四句：0s/2s/5s/8s 各一句），把落盘队列切到 index 0（本地《下雨天》），`am force-stop` 后直接 `am start-foreground-service -a com.lx.app.music.NATIVE_PLAY`：日志 `原生队列 218 首，从第 0 首 @0ms`、owner=NATIVE；小组件 `music_lyric` 随位置 908→2899→4944→7955ms 依次变为「测试本地歌词第一句」→「第二句」→「第三句」→「第四句」，全程无 Flutter Activity。测试后删除临时 `.lrc`、恢复原云歌备份并重新暂停在《张杰 - 爱，不解释》@53,363ms。手动选择路径映射走同一个 `NativeLyricsLoader` 分支（读 `local_lyric_paths` 镜像），未逐一另测。
+
+### 2026-12-19 22:55 Dart 回退继续保留（用户拍板）
+
+- 用户明确：「先保留吧，代码上也做好注释方便以后」。Android 默认仍是原生；Dart `just_audio` 旧路径、旧 `music_cache`（约 72.8MB）继续保留，不删、不并入原生配额。
+- 注释提交 `458ef18` 只改注释（不动可执行代码）：`NativePlaybackStore` 说明 Dart 回退是手动应急逃生舱 / 对照实现（Android 上 just_audio 底层同样是 ExoPlayer，不是第二个解码引擎）；`MusicPlayerProvider` 标明 `_player` 在 Windows 是唯一播放器、Android 仅 `engine=dart` 回退启用；`MusicCacheService` 标明旧缓存只服务 Dart 回退和 Windows；`DesktopLyricsService` / `MusicWidgetService` 标明 native 下歌词和浮窗归原生写、旧 `syncLyricOnly` 保留但 native 不再调用。
+- 因改了 Kotlin 注释仍按规矩重打 release APK：23:08:35 / 98,881,656 B / SHA256 `949E411BC0C52D11AE3951F6CD07A3DE89D5EA0DDE05D3057A60DE2139B803EB`，23:09:06 覆盖装 V30（`firstInstallTime` 仍 2026-11-03 23:23:33）。`flutter analyze` 104 issues / 0 error，`flutter test` 213 passed。仅注释变化，未重跑播放场景。
