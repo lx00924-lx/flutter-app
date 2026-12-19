@@ -1394,7 +1394,11 @@ class SettingsProvider extends ChangeNotifier {
   }
 
   /// 从云端拉取配置并合并
-  Future<void> pullCloudSettings() async {
+  ///
+  /// [allowEqualVersion]（2026-12-20）：本机推送成功后主动回拉时传 true ——
+  /// 服务端版本此时已等于本机写回的 settingsUpdatedAt，但云端那份可能还合进了
+  /// 另一台先推的字段；只要本地没有未推改动，版本相等也采纳云端这份。
+  Future<void> pullCloudSettings({bool allowEqualVersion = false}) async {
     if (!_settings.isLoggedIn || _settings.loginAccount.trim().isEmpty || _settings.loginAccount.trim() == 'guest') {
       return;
     }
@@ -1465,13 +1469,25 @@ class SettingsProvider extends ChangeNotifier {
         //   · 两台都改过 → 版本大的赢（服务端时钟是唯一时钟，不受设备时差影响）。
         final cloudVersion = cloud.settingsUpdatedAt;
         final localVersion = _settings.settingsUpdatedAt;
-        // 本地有**还没推上去的改动**（pendingSettingsPush）时，绝不能用云端覆盖本地 ——
-        // 那正是"离线改了设置、恢复后一联网就被打回原值"的形状。
-        // 这种情况下面会走"不覆盖 + 回推本地"，让云端收敛到用户刚改的那份。
-        final hasUnpushedLocalEdits = StorageService.instance.pendingSettingsPush;
-        final didApplyCloud = cloudVersion > localVersion && !hasUnpushedLocalEdits;
+        // 本地有**还没推上去的改动**时，绝不能用云端覆盖本地 ——
+        // 一是历史形状「离线改了设置、恢复后一联网就被打回原值」；
+        // 二是 2026-12-20 取消设置编辑锁后新露出的窄竞态：本机刚改完还在 1.2 秒防抖里，
+        // 另一台的推送广播先到，这里若整份套云端就会把本机刚改的冲掉。
+        // `_pendingLocalEdits` 记本机未推改动（只在拿到过云端基线后才算数，否则
+        // 新设备首拉仍以云端为准）；`pendingSettingsPush` 是旧版遗留标记，一并认。
+        // 这种情况下面会走"不覆盖 + 回推本地"，让云端收敛到两边合并后的那份。
+        final hasUnpushedLocalEdits = StorageService.instance.pendingSettingsPush ||
+            (_pendingLocalEdits && _cloudSettingsPulledOnce);
+        // 2026-12-20：`allowEqualVersion` —— 本机推送成功后主动回拉一次。此时服务端版本
+        // 已经等于本机写回的 settingsUpdatedAt，但服务端那份可能还合进了另一台先推的字段；
+        // 只在没有任何未推改动时才允许「版本相等也采纳」，避免冲掉刚改的东西。
+        final didApplyCloud = !hasUnpushedLocalEdits &&
+            (cloudVersion > localVersion ||
+                (allowEqualVersion && cloudVersion > 0 && cloudVersion == localVersion));
         if (didApplyCloud) {
           _settings = cloud;
+          // 本地已整份换成云端这份，没有未推改动了。
+          _pendingLocalEdits = false;
         } else {
           // 不覆盖本地，但要把本机的值推上去，让云端收敛到本地这一份。
           // （否则本机永远停在"本地新、云端旧"，另一台就永远是旧的。）
@@ -1567,6 +1583,20 @@ class SettingsProvider extends ChangeNotifier {
   ///
   /// 首次推送（表为空）时所有字段都算"变了"，自然是全量 —— 正是需要的。
   final Map<String, String> _pushedFieldHashes = <String, String>{};
+
+  /// 本地有**尚未成功推到云端**的改动（2026-12-20，设置编辑锁取消后的保护）。
+  ///
+  /// `_save(pushToCloud: true)` 置 true 并递增 `_localEditGeneration`；推送成功且
+  /// 期间没有更新的改动、或空增量、或推送失败回滚时清掉。`pullCloudSettings()`
+  /// 见到它为 true 就不拿云端整份覆盖本地 —— 否则 B 刚改完还在 1.2 秒防抖里没推出去时，
+  /// A 的推送广播先到，B 拉云端会把 B 刚改的冲掉。本机的 delta 随后照常推上去
+  /// （服务端按键合并，两边的字段都保留）；推成功后 `_pushSettingsGated` 会再拉一次
+  /// 云端（`allowEqualVersion`）把对方改的字段并回来。
+  bool _pendingLocalEdits = false;
+
+  /// 本地编辑代次：`_save(pushToCloud: true)` 每次递增。推送在途期间用户又改了设置时，
+  /// 靠它判断「刚才那次推送成功后不能清 `_pendingLocalEdits`、也不能回拉覆盖」。
+  int _localEditGeneration = 0;
 
   /// 本次进程里**是否已经成功拉到过一次云端设置**。
   ///
@@ -1713,9 +1743,13 @@ class SettingsProvider extends ChangeNotifier {
     if (deltaPayload.isEmpty) {
       // 一个字段都没变（比如只是触发了防抖、实际值没动）：不必发请求。
       _lastSyncedSnapshot ??= _snapshotOf(_settings);
+      _pendingLocalEdits = false;
       return true;
     }
 
+    // 记下发起推送时的本地编辑代次：await 期间用户若又改了设置，代次会变，
+    // 说明这次推的 delta 不含那笔新改动，不能清未推标记、也不能回拉覆盖它。
+    final pushGen = _localEditGeneration;
     final ok = await SyncService.instance.pushSettings(
       userId: _settings.loginAccount,
       settings: _settings,
@@ -1739,6 +1773,12 @@ class SettingsProvider extends ChangeNotifier {
         _settingsPushError = null;
         notifyListeners();
       }
+      // 2026-12-20：期间没有更新的本地改动才算真正「没有未推改动了」；
+      // 此时再回拉一次（允许版本相等），把另一台先推、已合进云端的字段并回本地。
+      if (_localEditGeneration == pushGen) {
+        _pendingLocalEdits = false;
+        unawaited(pullCloudSettings(allowEqualVersion: true));
+      }
     } else {
       // 推不上去（服务器没开 / 断网）→ **回滚到上次同步成功的那份**，并明确提示。
       //
@@ -1756,6 +1796,8 @@ class SettingsProvider extends ChangeNotifier {
   /// 注意这里用的是 `_save(pushToCloud: false)` —— 回滚本身不能再触发一次推送，
   /// 否则会陷入"推失败 → 回滚 → 又推"的循环。
   void _rollbackFailedPush(String message) {
+    // 2026-12-20：回滚后本地回到上次同步成功的版本，没有未推改动了。
+    _pendingLocalEdits = false;
     final snapshot = _lastSyncedSnapshot;
     if (snapshot != null) {
       _settings = _snapshotOf(snapshot);
@@ -1856,6 +1898,9 @@ class SettingsProvider extends ChangeNotifier {
     StorageService.instance.saveSettings(_settings);
     notifyListeners();
     if (pushToCloud) {
+      // 2026-12-20：有本地改动还没推上去（防抖/在途），云端拉取不得整份覆盖本地。
+      _pendingLocalEdits = true;
+      _localEditGeneration++;
       _debouncePushSettings();
     }
   }

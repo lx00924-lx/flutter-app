@@ -7,7 +7,6 @@ import 'package:provider/provider.dart';
 import '../models/app_settings.dart';
 import '../providers/settings_provider.dart';
 import '../providers/music_player_provider.dart';
-import '../services/sync_service.dart';
 import '../services/desktop_lyrics_service.dart';
 import '../services/music_cache_service.dart';
 import '../services/music_notification_service.dart';
@@ -32,8 +31,6 @@ import 'log_console_screen.dart';
 /// （原说法「测完改回 false，true 不许进提交」只适用于 ③ 队列接上之前。）
 /// 2026-12-19 用户拍板：默认引擎改为 native（`NativePlaybackStore.ENGINE_DEFAULT`），Dart 回退保留。
 const bool kShowEngineSwitch = true;
-
-enum _SettingsLockUiState { acquiring, acquired, lockedByOther, unreachable }
 
 /// 音乐缓存大小 / 已下载大小 / 清理缓存 / 下载目录（2026-12-13）。
 ///
@@ -271,26 +268,15 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen>
     with WidgetsBindingObserver {
-  /// 获取设置编辑锁的状态，区分其他设备占用与服务器不可达。
+  /// 2026-12-20：设置编辑锁已取消（连同服务端 `/api/settings-lock/*`）。
   ///
-  /// 为什么要有这块：设置是整份推送的（54 个字段一次），两端同时改会互相覆盖 ——
-  /// 在 A 上刚调好字体，B 改个头像整份推上去，字体又变回去。时间戳只能裁决
-  /// 「先后」，裁决不了「同时」，所以进这一页先抢一把锁（服务端 90 秒过期）。
+  /// 原设计是「进设置页先抢一把锁（服务端 90 秒过期），另一台只读轮询」——
+  /// 当时设置是整份推送的（54 个字段一次），两端同时改会互相覆盖。
+  /// 现在推送已改成**字段级增量**（只推改过的字段，服务端按键合并），
+  /// 且本地有未推送改动时不会被云端拉取覆盖（见 SettingsProvider 的 `_pendingLocalEdits`），
+  /// 不再需要设备互斥：设置页始终可编辑，连不上服务器时由推送失败回滚 + 提示兜底。
   ///
-  /// 被其他设备占用时仍可查看当前值；服务器不可达时单独提示原因。
-  _SettingsLockUiState _lockUiState = _SettingsLockUiState.acquiring;
-
-  /// 只读时盯着锁的定时器。
-  ///
-  /// 没有它的话，A 改完退出、B 还得自己点「重试」才能编辑 —— 而用户的正常
-  /// 操作顺序就是"这边改完那边接着改"，多一步手点很怪。
-  /// 3 秒一次只读轮询，响应只有几十字节，且只在「两端同时开着设置」这种少数
-  /// 情况下才会跑，正常人完全碰不到。
-  Timer? _lockWatchTimer;
-
-  /// ⚠️ 必须在这里抓住 provider：`_releaseSettingsLock()` 是在 `dispose()` 里调的，
-  ///    那时 `context` 已失效，现场 `context.read` 必然抛异常 → 锁永远交不回去 →
-  ///    另一台设备要傻等 90 秒 TTL 过期。和 `asr_settings_screen.dart` 是同一个形状的坑。
+  /// initState 里抓住的 provider 仍保留（`_resumeDesktopLyricsIfGranted` 要用）。
   late final SettingsProvider _settingsProv;
 
   @override
@@ -301,7 +287,6 @@ class _SettingsScreenState extends State<SettingsScreen>
     // 不加这一行的话，用户开完权限切回来，开关是开着的、但浮窗**不出现** ——
     // 他只能再去点一次别的设置或切一次歌才生效，看起来就是「权限开了没用」。
     WidgetsBinding.instance.addObserver(this);
-    _acquireSettingsLock();
   }
 
   @override
@@ -327,73 +312,15 @@ class _SettingsScreenState extends State<SettingsScreen>
 
   @override
   void dispose() {
-    _lockWatchTimer?.cancel();
     // 和 initState 里的 addObserver 成对；漏了会在这个页面销毁后
     // 继续收到生命周期回调，而那时 context 已失效。
     WidgetsBinding.instance.removeObserver(this);
-    // 离开设置页就放锁。注意 push 进子页面（API/语音/个性化…）时本页不会
-    // dispose，锁会一直握着 —— 这是想要的：那些子页面也在改同一份设置。
-    _releaseSettingsLock();
+    // 2026-12-20：设置编辑锁已取消，离开设置页不再需要放锁。
     super.dispose();
   }
 
-  Future<void> _acquireSettingsLock() async {
-    _lockWatchTimer?.cancel();
-    _lockWatchTimer = null;
-    if (mounted) {
-      setState(() => _lockUiState = _SettingsLockUiState.acquiring);
-    }
-    final result = await SyncService.instance.acquireSettingsLock(
-      userId: _settingsProv.syncUserId,
-      clientSessionId: _settingsProv.clientSessionId,
-    );
-    if (!mounted) return;
-    setState(() => _lockUiState = _toLockUiState(result));
-    if (result == SettingsLockResult.lockedByOther) {
-      _startLockWatch();
-    }
-  }
-
-  _SettingsLockUiState _toLockUiState(SettingsLockResult result) {
-    switch (result) {
-      case SettingsLockResult.acquired:
-        return _SettingsLockUiState.acquired;
-      case SettingsLockResult.lockedByOther:
-        return _SettingsLockUiState.lockedByOther;
-      case SettingsLockResult.unreachable:
-        return _SettingsLockUiState.unreachable;
-    }
-  }
-
-  /// 只读时每 3 秒问一次"那把锁还在别人手里吗"，释放了自动恢复编辑。
-  void _startLockWatch() {
-    _lockWatchTimer?.cancel();
-    _lockWatchTimer = Timer.periodic(const Duration(seconds: 3), (timer) async {
-      final sp = _settingsProv;
-      final stillLocked = await SyncService.instance.isSettingsLockedByOther(
-        userId: sp.syncUserId,
-        clientSessionId: sp.clientSessionId,
-      );
-      if (!mounted) {
-        timer.cancel();
-        return;
-      }
-      if (stillLocked) return;
-      // 查询显示锁已释放：重新获取，确认成功前仍保持交互禁用。
-      timer.cancel();
-      _lockWatchTimer = null;
-      await _acquireSettingsLock();
-    });
-  }
-
-  void _releaseSettingsLock() {
-    // 不碰 context：本方法唯一调用点是 dispose()，见字段注释。
-    final sp = _settingsProv;
-    unawaited(SyncService.instance.releaseSettingsLock(
-      userId: sp.syncUserId,
-      clientSessionId: sp.clientSessionId,
-    ));
-  }
+  // 2026-12-20：`_acquireSettingsLock` / `_toLockUiState` / `_startLockWatch` /
+  // `_releaseSettingsLock` 已随设置编辑锁一起删除（字段级增量推送 + 本地未推送改动保护）。
 
   @override
   Widget build(BuildContext context) {
@@ -411,76 +338,9 @@ class _SettingsScreenState extends State<SettingsScreen>
       ),
       body: Column(
         children: [
-          // 只有服务端明确报告另一台设备占用时，才显示「被占用」。
-          //
-          // 常驻而不是"弹一下"：弹窗会被划掉，划掉之后用户就会去点、
-          // 改、然后被覆盖，接着开始怀疑"设置存不住"。
-          if (_lockUiState == _SettingsLockUiState.acquiring)
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              child: const Row(
-                children: [
-                  SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                  SizedBox(width: 8),
-                  Text('正在连接服务器确认设置编辑状态…'),
-                ],
-              ),
-            ),
-          if (_lockUiState == _SettingsLockUiState.lockedByOther)
-            Container(
-              width: double.infinity,
-              color: isDark ? const Color(0xFF3A2A12) : const Color(0xFFFFF4E5),
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              child: Row(
-                children: [
-                  const Icon(Icons.lock_outline, size: 18, color: Color(0xFFD97706)),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '另一台设备正在修改设置，这里暂时只能查看',
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: isDark ? const Color(0xFFFCD34D) : const Color(0xFF92400E),
-                      ),
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: _acquireSettingsLock,
-                    child: const Text('重试', style: TextStyle(fontSize: 12)),
-                  ),
-                ],
-              ),
-            ),
-          if (_lockUiState == _SettingsLockUiState.unreachable)
-            Container(
-              width: double.infinity,
-              color: isDark ? const Color(0xFF1E293B) : const Color(0xFFEFF6FF),
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              child: Row(
-                children: [
-                  const Icon(Icons.cloud_off_outlined, size: 18, color: Color(0xFF3B82F6)),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '无法连接服务器，暂时不能修改设置',
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: isDark ? const Color(0xFFBFDBFE) : const Color(0xFF1E40AF),
-                      ),
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: _acquireSettingsLock,
-                    child: const Text('重试', style: TextStyle(fontSize: 12)),
-                  ),
-                ],
-              ),
-            ),
+          // 2026-12-20：设置编辑锁取消后，原来的「正在连接确认 / 另一台设备正在修改设置 /
+          // 无法连接服务器，暂时不能修改设置」三条只读横幅已删除。设置页始终可编辑；
+          // 连不上服务器时由下面的 settingsPushError 横幅（推送失败回滚 + 提示）兜底。
           // 设置没推上云（服务器离线）→ 明确告诉用户"已暂存，会补"。
           //
           // 不说的话用户以为改成功了，换台设备/重装后就发现配置没了，
@@ -507,10 +367,8 @@ class _SettingsScreenState extends State<SettingsScreen>
               ),
             ),
           Expanded(
-            // 未确认拿到锁时禁用设置项；「被占用」和「服务器不可达」分别显示原因。
-            child: AbsorbPointer(
-              absorbing: _lockUiState != _SettingsLockUiState.acquired,
-              child: ListView(
+            // 2026-12-20：设置编辑锁取消后不再用 AbsorbPointer 禁用设置项，始终可编辑。
+            child: ListView(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
         children: [
           // 头部版本与状态
@@ -845,7 +703,6 @@ class _SettingsScreenState extends State<SettingsScreen>
           const SizedBox(height: 24),
         ],
               ),
-            ),
           ),
         ],
       ),

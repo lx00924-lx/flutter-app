@@ -21,8 +21,9 @@ import 'sync_debug.dart';
 /// 发不出去（没网、电脑端没登录等）。
 enum BridgeCommandResult { ok, busy, failed }
 
-/// 设置编辑锁的获取结果；只有服务端明确报告冲突时才视为被其他设备占用。
-enum SettingsLockResult { acquired, lockedByOther, unreachable }
+// 2026-12-20：设置编辑锁（`SettingsLockResult` 与 acquire/release/isLockedByOther
+// 三个方法）已删除，服务端 `/api/settings-lock/*` 同步移除。
+// 设置推送是字段级增量 + 本地未推送改动保护（SettingsProvider），不再需要设备互斥。
 
 /// 账号级「桥接状态切换中」标记（服务端下发，手机与电脑共用同一份真相）。
 ///
@@ -1592,85 +1593,9 @@ class SyncService {
     }
   }
 
-  /// 抢设置编辑锁，并区分成功、明确冲突与请求不可用。
-  ///
-  /// 为什么需要：设置是整份推送的（54 个字段一次），两端同时改会互相覆盖 ——
-  /// 在 A 上刚调好字体，B 改个头像整份推上去，字体又变回去。时间戳只能裁决
-  /// 「先后」，裁决不了「同时」。
-  ///
-  /// 网络错误或无法识别的响应返回 [SettingsLockResult.unreachable]，不误报为被占用。
-  Future<SettingsLockResult> acquireSettingsLock({
-    required String userId,
-    String? clientSessionId,
-  }) async {
-    final cleanUserId = userId.trim();
-    if (cleanUserId.isEmpty || cleanUserId == 'guest') {
-      return SettingsLockResult.acquired;
-    }
-    try {
-      final url = '$serverBaseUrl/api/settings-lock/acquire';
-      final resp = await _dio.post(
-        url,
-        data: {'userId': cleanUserId},
-        options: _createOptions(userId: cleanUserId, clientSessionId: clientSessionId),
-      );
-      if (resp.statusCode != 200) return SettingsLockResult.unreachable;
-      final data = resp.data;
-      if (data is Map && data['ok'] == true) {
-        return SettingsLockResult.acquired;
-      }
-      if (data is Map && data['reason'] == 'locked_by_other') {
-        return SettingsLockResult.lockedByOther;
-      }
-      return SettingsLockResult.unreachable;
-    } catch (e) {
-      debugPrint('[SyncService] acquireSettingsLock 失败: $e');
-      return SettingsLockResult.unreachable;
-    }
-  }
-
-  /// 释放设置编辑锁（保存完成 / 离开设置页 / App 退到后台时调用）。
-  ///
-  /// 服务端只允许持有者释放，所以多调几次、或在没锁时调用都是安全的。
-  Future<void> releaseSettingsLock({
-    required String userId,
-    String? clientSessionId,
-  }) async {
-    final cleanUserId = userId.trim();
-    if (cleanUserId.isEmpty || cleanUserId == 'guest') return;
-    try {
-      await _dio.post(
-        '$serverBaseUrl/api/settings-lock/release',
-        data: {'userId': cleanUserId},
-        options: _createOptions(userId: cleanUserId, clientSessionId: clientSessionId),
-      );
-    } catch (e) {
-      debugPrint('[SyncService] releaseSettingsLock 失败（无害，等它超时）: $e');
-    }
-  }
-
-  /// 查设置编辑锁是否被**别的设备**占着。
-  ///
-  /// 只读页用它来"盯着锁"：另一台释放后自动恢复可编辑，不用用户手动点重试。
-  /// 查询失败一律返回 false（当作没被占）—— 网络抖一下不该把用户锁在只读里。
-  Future<bool> isSettingsLockedByOther({
-    required String userId,
-    String? clientSessionId,
-  }) async {
-    final cleanUserId = userId.trim();
-    if (cleanUserId.isEmpty || cleanUserId == 'guest') return false;
-    try {
-      final resp = await _dio.get(
-        '$serverBaseUrl/api/settings-lock/$cleanUserId',
-        options: _createOptions(userId: cleanUserId, clientSessionId: clientSessionId),
-      );
-      if (resp.statusCode != 200) return false;
-      final data = resp.data;
-      return data is Map && data['locked'] == true;
-    } catch (_) {
-      return false;
-    }
-  }
+  // 2026-12-20：acquireSettingsLock / releaseSettingsLock / isSettingsLockedByOther
+  // 已随设置编辑锁一起删除（原来靠服务端 90 秒 TTL 的「一台设备编辑、另一台只读」）。
+  // 现在靠字段级增量推送 + 本地未推送改动不被云端覆盖来保证两端不互相盖。
 
   /// 请求服务器后台托管异步生成，确保 App 强杀/切后台后服务器继续完成回复落盘
   Future<void> requestServerBackgroundGeneration({
