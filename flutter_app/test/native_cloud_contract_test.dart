@@ -214,7 +214,7 @@ void main() {
         'android/app/src/main/kotlin/com/lx/app/MusicPlaybackService.kt',
       );
       if (lx.isEmpty || service.isEmpty) return;
-      expect(lx, contains('private val onPlaybackError: (String, String) -> Unit = {}'));
+      expect(lx, contains('private val onPlaybackError: (String, String) -> Unit = { _, _ -> }'));
       expect(lx, contains('else onPlaybackError(playbackErrorMessage(error), errorTrackId)'));
       expect(lx, contains('网络连接失败，请检查网络后重试'));
       expect(service, contains('onPlaybackError = { message, trackId -> onNativePlaybackError(message, trackId) }'));

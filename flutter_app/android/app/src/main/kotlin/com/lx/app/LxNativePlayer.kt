@@ -350,7 +350,7 @@ class LxNativePlayer(
     /** 401/403 票据失效。参数 = 报错时那一首的 trackId（2026-12-19：异步换票回来要核对是否还是它）。 */
     private val onTicketExpired: (String) -> Unit = {},
     /** 非票据错误（断网 / 坏文件等）。参数 = 可读原因 + 报错时那一首的 trackId（同上）。 */
-    private val onPlaybackError: (String, String) -> Unit = {},
+    private val onPlaybackError: (String, String) -> Unit = { _, _ -> },
     /** 当前曲目换了（切歌 / 自动续播 / 换票重建队列都会走）。2026-12-19：服务据此作废在途的换票回调。 */
     private val onTrackChanged: () -> Unit = {},
     /** 每次状态 / 每秒位置快照都先回调（2026-12-19：原生歌词按位置算当前句）。 */
