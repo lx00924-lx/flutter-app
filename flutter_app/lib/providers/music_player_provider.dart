@@ -1642,26 +1642,32 @@ class MusicPlayerProvider extends ChangeNotifier {
   Future<void> refreshCacheFlags() async {
     if (!kIsWeb && Platform.isWindows) return;
     final next = <String>{};
-    try {
-      final folder = await _cache.directory();
-      if (await folder.exists()) {
-        await for (final entity in folder.list(followLinks: false)) {
-          if (entity is! File) continue;
-          final name = entity.path.split(Platform.pathSeparator).last;
-          // `.part` 是 LockCachingAudioSource 正在下的半成品，不算已缓存；
-          // `.mime` 是它顺手写下的内容类型旁注，也不算。
-          if (name.endsWith('.part') || name.endsWith('.mime')) continue;
-          final dot = name.lastIndexOf('.');
-          if (dot > 0) next.add(name.substring(0, dot));
-        }
-      }
-    } catch (e) {
-      debugPrint('[Music] 扫描缓存失败: $e');
-    }
     // 2026-12-19：默认 native 后「已缓存」只看当前引擎那一套（原生 SimpleCache）。
     // 旧 Dart music_cache 先保留不删，但不再冒充 native 的已缓存。
+    // ⚠️ 2026-12-19 23:5x 修：之前无论哪个引擎都先无条件扫旧目录再叠原生快照，标签实际仍把两套
+    // 合并 —— 只在旧 Dart 缓存里的云歌在 native 下照样亮「已缓存」，清完原生缓存标签又回来。
+    // 现在 native 下根本不扫旧目录，Dart 回退才扫。
+    final useNative = !kIsWeb && Platform.isAndroid && _isNativeEngine;
+    if (!useNative) {
+      try {
+        final folder = await _cache.directory();
+        if (await folder.exists()) {
+          await for (final entity in folder.list(followLinks: false)) {
+            if (entity is! File) continue;
+            final name = entity.path.split(Platform.pathSeparator).last;
+            // `.part` 是 LockCachingAudioSource 正在下的半成品，不算已缓存；
+            // `.mime` 是它顺手写下的内容类型旁注，也不算。
+            if (name.endsWith('.part') || name.endsWith('.mime')) continue;
+            final dot = name.lastIndexOf('.');
+            if (dot > 0) next.add(name.substring(0, dot));
+          }
+        }
+      } catch (e) {
+        debugPrint('[Music] 扫描缓存失败: $e');
+      }
+    }
     // 只有字节数 ≥ sizeBytes 才算整首；半首/中断留下的部分 span 不标已缓存。
-    if (!kIsWeb && Platform.isAndroid && _isNativeEngine) {
+    if (useNative) {
       try {
         final native = await MusicNotificationService.instance.getNativeMusicCacheSnapshot();
         for (final t in _tracks) {
@@ -3311,7 +3317,15 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   /// 原生引擎的明确错误（2026-12-18，B 切片）：显示出来，不静默。
-  void _onNativeEngineError(String message) {
+  ///
+  /// 2026-12-19：原生回调带上了报错时那一首的 trackId —— 异步换票失败可能晚到，
+  /// 用户已经切到别的歌时不能再把错误横幅挂到新歌上（对不上当前曲目就丢弃）。
+  void _onNativeEngineError(String message, String trackId) {
+    final curId = currentTrack?.id ?? '';
+    if (trackId.isNotEmpty && trackId != curId) {
+      debugPrint('[Music] 忽略过期原生引擎错误（$trackId ≠ $curId）：$message');
+      return;
+    }
     debugPrint('[Music][WARN] 原生引擎错误: $message');
     _error = message;
     notifyListeners();

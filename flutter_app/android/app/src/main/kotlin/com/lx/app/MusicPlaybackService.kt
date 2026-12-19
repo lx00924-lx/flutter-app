@@ -314,7 +314,7 @@ class MusicPlaybackService : Service() {
             } catch (e: Exception) {
                 Log.w(TAG, "engineStartCloud 拉不起前台服务: $e")
                 NativePlaybackStore.setOwner(context, PlaybackOwner.NONE)
-                MusicNotificationBridge.sendEngineError("拉不起原生播放服务：${e.localizedMessage}")
+                MusicNotificationBridge.sendEngineError("拉不起原生播放服务：${e.localizedMessage}", trackId)
                 pushNoneSnapshot(context)
             }
         }
@@ -331,6 +331,11 @@ class MusicPlaybackService : Service() {
     // 2026-12-18（B 方案纵向切片）：云歌换票在后台线程做，结果回主线程处理。
     private val mainHandler = Handler(Looper.getMainLooper())
     private val cloudExecutor = Executors.newSingleThreadExecutor()
+    /**
+     * 异步换票 / 报错回调的代次（2026-12-19）。只在主线程读写：发起换票时 ++ 并捕获当时的值，
+     * 回调回到主线程先比对；任何切歌（onTrackChanged）、新一轮播放、停止 / 释放也 ++ 让它作废。
+     * 防的是：旧歌的换票结果晚到，把票套到新歌上，或者调用失败收尾把刚起播的本地歌停掉。
+     */
     private var cloudRequestSeq = 0
     private var cloudRetryCount = 0
     private var cloudFromDart = false
@@ -393,6 +398,8 @@ class MusicPlaybackService : Service() {
         cloudStart: Boolean = false,
     ) {
         val ctx = applicationContext
+        // 2026-12-19：新一轮播放开始，上一轮还没回来的换票 / 报错回调一律作废。
+        cloudRequestSeq++
         if (nativeLyrics == null) {
             nativeLyrics = NativeLyricsController(this) {
                 player?.positionMs ?: NativePlaybackStore.lastPositionMs(applicationContext)
@@ -417,8 +424,9 @@ class MusicPlaybackService : Service() {
                 LxNativePlayer(
                     this,
                     onStateChanged = { refreshNotification() },
-                    onTicketExpired = { onCloudTicketExpired() },
-                    onPlaybackError = { message -> onNativePlaybackError(message) },
+                    onTicketExpired = { trackId -> onCloudTicketExpired(trackId) },
+                    onPlaybackError = { message, trackId -> onNativePlaybackError(message, trackId) },
+                    onTrackChanged = { cloudRequestSeq++ },
                     onSnapshot = { pos -> nativeLyrics?.onPositionChanged(pos) },
                 )
             } catch (e: Exception) {
@@ -493,13 +501,14 @@ class MusicPlaybackService : Service() {
      *
      * 2026-12-18 B 队列后 Dart 改走 engineStart 的整份队列；这里只剩「没有可解析队列」时的单曲兜底
      * （playCloud 现在走 setQueue，只含这一首；next/prev 由队列自己决定）。
-     * 失败必须走 [failCloudPlayback]（onEngineError → Dart 弹错；App 不在就退回拉起 App）。
+     * 失败必须走 [failNativePlayback]（onEngineError → Dart 弹错；App 不在就退回拉起 App）。
      */
     private fun startCloudPlayback(autoplay: Boolean, fromDart: Boolean, pendingCommand: String?) {
         val ctx = applicationContext
+        val trackId = NativePlaybackStore.lastTrackId(ctx)
         val serverId = NativePlaybackStore.lastServerId(ctx)
         if (serverId.isBlank()) {
-            failCloudPlayback("没有云端曲目信息", fromDart)
+            failNativePlayback("没有云端曲目信息", trackId, fromDart)
             return
         }
         val seq = ++cloudRequestSeq
@@ -508,9 +517,16 @@ class MusicPlaybackService : Service() {
                 val ticket = NativeCloudTicket.fetch(ctx, serverId)
                 mainHandler.post {
                     if (seq != cloudRequestSeq) return@post
+                    // 2026-12-19：除了代次，再核对落盘的当前曲目仍是发起时那一首（防漏掉的切歌路径）。
+                    if (NativePlaybackStore.lastTrackId(ctx) != trackId ||
+                        NativePlaybackStore.lastServerId(ctx) != serverId
+                    ) {
+                        Log.i(TAG, "云歌换票结果已过期（当前曲目已变），丢弃：$trackId/$serverId")
+                        return@post
+                    }
                     val p = player
                     if (p == null) {
-                        failCloudPlayback("原生播放器不在", fromDart)
+                        failNativePlayback("原生播放器不在", trackId, fromDart)
                         return@post
                     }
                     val ok = p.playCloud(
@@ -523,7 +539,7 @@ class MusicPlaybackService : Service() {
                         autoplay = autoplay,
                     )
                     if (!ok) {
-                        failCloudPlayback("原生云歌音源建立失败", fromDart)
+                        failNativePlayback("原生云歌音源建立失败", trackId, fromDart)
                         return@post
                     }
                     cloudRetryCount = 0
@@ -535,58 +551,97 @@ class MusicPlaybackService : Service() {
                 }
             } catch (e: Exception) {
                 mainHandler.post {
-                    if (seq == cloudRequestSeq) failCloudPlayback(e.message ?: "换票失败", fromDart)
+                    if (seq == cloudRequestSeq) {
+                        failNativePlayback(e.message ?: "换票失败", trackId, fromDart)
+                    }
                 }
             }
         }
     }
 
     /** 播放器报 HTTP 401/403 时：重新换一次票，从当前位置重试一次（不无限重试）。 */
-    private fun onCloudTicketExpired() {
+    private fun onCloudTicketExpired(errorTrackId: String) {
         val ctx = applicationContext
         val p = player ?: return
-        val trackId = NativePlaybackStore.lastTrackId(ctx)
+        // 2026-12-19：只处理报错这一刻仍是当前项的那一首；晚到的旧错误直接丢弃。
+        val trackId = p.currentTrackId()
+        if (errorTrackId.isNotBlank() && trackId != errorTrackId) {
+            Log.i(TAG, "忽略过期曲目的票据失效：$errorTrackId（当前 $trackId）")
+            return
+        }
+        val serverId = p.currentCloudServerId()
+        if (serverId.isBlank()) {
+            Log.i(TAG, "当前曲目不是云歌，忽略票据失效回调：$trackId")
+            return
+        }
         if (trackId != cloudRetryTrackId) {
             cloudRetryTrackId = trackId
             cloudRetryCount = 0
         }
         if (cloudRetryCount >= 1) {
-            failCloudPlayback("播放地址已过期，重新换票后仍失败", cloudFromDart)
+            failNativePlayback("播放地址已过期，重新换票后仍失败", trackId, cloudFromDart)
             return
         }
         cloudRetryCount += 1
         val seq = ++cloudRequestSeq
         val pos = p.positionMs
-        val serverId = NativePlaybackStore.lastServerId(ctx)
         Log.i(TAG, "云歌票据失效，重新换票重试 @${pos}ms")
         cloudExecutor.execute {
             try {
                 val ticket = NativeCloudTicket.fetch(ctx, serverId)
                 mainHandler.post {
                     if (seq != cloudRequestSeq) return@post
+                    // 2026-12-19：换票期间用户可能已经切歌 / 停止 —— 回来先核对还是不是那一首。
+                    val cur = player
+                    if (cur == null || cur.currentTrackId() != trackId ||
+                        cur.currentCloudServerId() != serverId
+                    ) {
+                        Log.i(TAG, "换票结果已过期（当前曲目已变），丢弃：期望 $trackId/$serverId")
+                        return@post
+                    }
                     // 2026-12-18（B 队列）：只换当前这一条的 URL，不能 playCloud（会把整个队列压成一首）。
-                    val ok = player?.retryCurrentCloudTicket(ticket.url, ticket.sha256) ?: false
-                    if (!ok) failCloudPlayback("重新换票后仍无法播放", cloudFromDart)
+                    val ok = cur.retryCurrentCloudTicket(ticket.url, ticket.sha256, trackId, serverId)
+                    if (!ok) failNativePlayback("重新换票后仍无法播放", trackId, cloudFromDart)
                 }
             } catch (e: Exception) {
                 mainHandler.post {
-                    if (seq == cloudRequestSeq) failCloudPlayback(e.message ?: "重新换票失败", cloudFromDart)
+                    if (seq != cloudRequestSeq) return@post
+                    // 失败同样只在仍属这一首时上报：用户已切歌 / 停止就不再动新会话。
+                    val cur = player
+                    if (cur == null || cur.currentTrackId() != trackId) {
+                        Log.i(TAG, "过期换票失败已忽略：$trackId")
+                        return@post
+                    }
+                    failNativePlayback(e.message ?: "重新换票失败", trackId, cloudFromDart)
                 }
             }
         }
     }
 
-    private fun failCloudPlayback(message: String, fromDart: Boolean) {
-        Log.w(TAG, "云歌播放失败：$message")
-        MusicNotificationBridge.sendEngineError(message)
+    /**
+     * 原生播放失败（云歌换票 / 本地文件 / 断网 / 解码失败等）的统一收尾。
+     *
+     * ⚠️ 2026-12-19：以前叫 failCloudPlayback，但本地文件出错也走这里 —— 行为本身对
+     * （统一 sendEngineError / owner=NONE / 按来源推快照或拉起 App），只是名字和日志误导。
+     * trackId = 这次失败所属的曲目；只有它仍是当前曲目才真的收尾 —— 晚到的异步失败
+     * 不能把用户刚切过去的新歌停掉。fromDart = 这次播放是 App 在前台发起的。
+     */
+    private fun failNativePlayback(message: String, trackId: String, fromDart: Boolean) {
+        val cur = NativePlaybackStore.lastTrackId(applicationContext)
+        if (trackId.isNotBlank() && cur.isNotBlank() && cur != trackId) {
+            Log.i(TAG, "忽略过期曲目的原生播放失败：$trackId（当前 $cur）$message")
+            return
+        }
+        Log.w(TAG, "原生播放失败：$message")
+        MusicNotificationBridge.sendEngineError(message, trackId)
         NativePlaybackStore.setOwner(applicationContext, PlaybackOwner.NONE)
         stopNativeService()
         if (fromDart) pushNoneSnapshot(applicationContext) else launchAppForPlay(applicationContext)
     }
 
     /** 播放器报了非 401/403 的错（断网 / 坏文件等）：明确报给 Dart，不自动恢复、不静默跳过。 */
-    private fun onNativePlaybackError(message: String) {
-        failCloudPlayback(message, cloudFromDart)
+    private fun onNativePlaybackError(message: String, trackId: String) {
+        failNativePlayback(message, trackId, cloudFromDart)
     }
 
     private fun handleNative(cmd: String, arg: Any?) {
@@ -638,6 +693,8 @@ class MusicPlaybackService : Service() {
      * 再 stop 会把 SP 里的正确位置覆盖成 0。只在仍在播放时补存一次（onDestroy 被系统回收、没人先 stop 的情况）。
      */
     private fun releaseNative(): Long? {
+        // 2026-12-19：释放 = 这一轮会话结束，还没回来的换票 / 报错回调一律作废（stop / 交棒 / dismiss 都走这里）。
+        cloudRequestSeq++
         // 2026-12-19：原生歌词控制器跟播放器同生共死；浮窗由它收，别留到 Dart 交棒之后。
         nativeLyrics?.release()
         nativeLyrics = null

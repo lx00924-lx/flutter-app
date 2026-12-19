@@ -67,7 +67,7 @@ void main() {
       if (dart.isEmpty) return;
       expect(dart, contains("invokeMethod<bool>('engineStartCloud'"));
       expect(dart, contains("invokeMethod<Object?>('setNativeAuth'"));
-      expect(dart, contains('void Function(String message)? onEngineError'));
+      expect(dart, contains('void Function(String message, String trackId)? onEngineError'));
     });
 
     test('provider 把 onEngineError 接到 _error', () {
@@ -77,7 +77,7 @@ void main() {
         provider,
         contains('MusicNotificationService.instance.onEngineError = _onNativeEngineError;'),
       );
-      expect(provider, contains('void _onNativeEngineError(String message)'));
+      expect(provider, contains('void _onNativeEngineError(String message, String trackId)'));
     });
   });
 
@@ -111,7 +111,9 @@ void main() {
       expect(lx, contains('fun buildCloudItem('));
       expect(lx, contains('o.put("serverId", serverId)'));
       expect(lx, contains('.put("url", uri.toString())'));
-      expect(lx, contains('fun retryCurrentCloudTicket(url: String, sha256: String): Boolean'));
+      expect(lx, contains('fun retryCurrentCloudTicket('));
+      expect(lx, contains('expectedTrackId: String = ""'));
+      expect(lx, contains('expectedServerId: String = ""'));
       expect(provider, contains('List<Map<String, Object?>> _nativeQueueTracks()'));
       expect(provider, contains("'serverId': x.serverId"));
       expect(provider, contains("'url': url"));
@@ -212,12 +214,59 @@ void main() {
         'android/app/src/main/kotlin/com/lx/app/MusicPlaybackService.kt',
       );
       if (lx.isEmpty || service.isEmpty) return;
-      expect(lx, contains('private val onPlaybackError: (String) -> Unit = {}'));
-      expect(lx, contains('else onPlaybackError(playbackErrorMessage(error))'));
+      expect(lx, contains('private val onPlaybackError: (String, String) -> Unit = {}'));
+      expect(lx, contains('else onPlaybackError(playbackErrorMessage(error), errorTrackId)'));
       expect(lx, contains('网络连接失败，请检查网络后重试'));
-      expect(service, contains('onPlaybackError = { message -> onNativePlaybackError(message) }'));
-      expect(service, contains('private fun onNativePlaybackError(message: String)'));
+      expect(service, contains('onPlaybackError = { message, trackId -> onNativePlaybackError(message, trackId) }'));
+      expect(service, contains('private fun onNativePlaybackError(message: String, trackId: String)'));
       expect(service, contains('cloudFromDart = fromDart'));
+    });
+  });
+
+  group('2026-12-19 豆包审阅修复（P0/P1）', () {
+    test('「已缓存」标签 native 下不再扫旧 Dart 缓存', () {
+      final provider = read('lib/providers/music_player_provider.dart');
+      if (provider.isEmpty) return;
+      expect(provider, contains('final useNative = !kIsWeb && Platform.isAndroid && _isNativeEngine;'));
+      expect(provider, contains('if (!useNative) {'));
+      expect(provider, contains('if (useNative) {'));
+    });
+
+    test('异步换票 / 错误回调带曲目与代次守卫，失败收尾改名 failNativePlayback', () {
+      final service = read(
+        'android/app/src/main/kotlin/com/lx/app/MusicPlaybackService.kt',
+      );
+      final lx = read(
+        'android/app/src/main/kotlin/com/lx/app/LxNativePlayer.kt',
+      );
+      final bridge = read(
+        'android/app/src/main/kotlin/com/lx/app/MusicNotificationBridge.kt',
+      );
+      final dart = read('lib/services/music_notification_service.dart');
+      final provider = read('lib/providers/music_player_provider.dart');
+      if (service.isEmpty || lx.isEmpty || bridge.isEmpty || dart.isEmpty || provider.isEmpty) {
+        return;
+      }
+      expect(service, contains('private fun failNativePlayback(message: String, trackId: String, fromDart: Boolean)'));
+      expect(service, isNot(contains('failCloudPlayback(')));
+      expect(service, contains('onTrackChanged = { cloudRequestSeq++ }'));
+      expect(service, contains('private fun onCloudTicketExpired(errorTrackId: String)'));
+      expect(service, contains('if (seq != cloudRequestSeq) return@post'));
+      expect(lx, contains('private val onTrackChanged: () -> Unit = {}'));
+      expect(lx, contains('onTrackChanged()'));
+      expect(lx, contains('val autoplay = player.playWhenReady'));
+      expect(bridge, contains('fun sendEngineError(message: String, trackId: String = "")'));
+      expect(dart, contains("raw['trackId']"));
+      expect(provider, contains('if (trackId.isNotEmpty && trackId != curId)'));
+    });
+
+    test('原生歌词：加载失败不伪装成没有歌词，样式只在首次 / 变更时设置', () {
+      final lyrics = read('android/app/src/main/kotlin/com/lx/app/NativeLyrics.kt');
+      if (lyrics.isEmpty) return;
+      expect(lyrics, contains('loadFailed -> "歌词加载失败"'));
+      expect(lyrics, contains('if (!wasShowing || scale != appliedTextScale)'));
+      expect(lyrics, contains('if (!wasShowing || color != appliedColor)'));
+      expect(lyrics, contains('if (err == "这首歌没有歌词") return null'));
     });
   });
 

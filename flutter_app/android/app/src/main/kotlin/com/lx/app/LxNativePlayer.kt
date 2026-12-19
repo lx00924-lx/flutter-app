@@ -347,8 +347,12 @@ object NativePlaybackStore {
 class LxNativePlayer(
     context: Context,
     private val onStateChanged: () -> Unit,
-    private val onTicketExpired: () -> Unit = {},
-    private val onPlaybackError: (String) -> Unit = {},
+    /** 401/403 票据失效。参数 = 报错时那一首的 trackId（2026-12-19：异步换票回来要核对是否还是它）。 */
+    private val onTicketExpired: (String) -> Unit = {},
+    /** 非票据错误（断网 / 坏文件等）。参数 = 可读原因 + 报错时那一首的 trackId（同上）。 */
+    private val onPlaybackError: (String, String) -> Unit = {},
+    /** 当前曲目换了（切歌 / 自动续播 / 换票重建队列都会走）。2026-12-19：服务据此作废在途的换票回调。 */
+    private val onTrackChanged: () -> Unit = {},
     /** 每次状态 / 每秒位置快照都先回调（2026-12-19：原生歌词按位置算当前句）。 */
     private val onSnapshot: (Long) -> Unit = {},
 ) {
@@ -482,6 +486,8 @@ class LxNativePlayer(
                 // ③-A：换歌先把「当前曲目」写回 SP，再推快照 —— trackKey / index 读的是 SP，
                 // 顺序反了 Dart 会收到「新位置 + 旧曲目」的一帧。强停后续播也靠这里写的 lastPath。
                 if (mediaItem != null) {
+                    // 2026-12-19：曲目一换，上一首还在途的换票 / 报错回调就作废（先递增代次再写 SP）。
+                    onTrackChanged()
                     val md = mediaItem.mediaMetadata
                     // 2026-12-11（小组件闪一下）：必须在 saveTrack 之前读旧 trackId —— 写完就分不出是不是同一首了。
                     // 强停后点小组件续播走 playFile，mediaId 就是 lastTrackId，这里为 true。
@@ -556,8 +562,10 @@ class LxNativePlayer(
                 // 只有 HTTP 401/403 才算「票的问题」；其它错不重试（用户定过：不要自动恢复/跳过）。
                 // 2026-12-19：非票据错误（如断网 ConnectException）也必须让界面看见，
                 // 否则只 publish 一个暂停态，App/用户只看到「点了没反应」。
-                if (isTicketHttpError(error)) onTicketExpired()
-                else onPlaybackError(playbackErrorMessage(error))
+                // 2026-12-19：回调带上报错这一刻的 trackId，服务 / Dart 据此核对是否仍是当前曲目。
+                val errorTrackId = currentTrackId()
+                if (isTicketHttpError(error)) onTicketExpired(errorTrackId)
+                else onPlaybackError(playbackErrorMessage(error), errorTrackId)
             }
         })
     }
@@ -568,6 +576,22 @@ class LxNativePlayer(
             "ERROR_CODE_IO_NETWORK_CONNECTION_FAILED",
             "ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT" -> "网络连接失败，请检查网络后重试"
             "ERROR_CODE_IO_BAD_HTTP_STATUS" -> "服务器返回错误，请稍后重试"
+            "ERROR_CODE_TIMEOUT" -> "加载超时，请检查网络后重试"
+            "ERROR_CODE_IO_UNSPECIFIED" -> "读取音频失败，请检查文件或网络"
+            "ERROR_CODE_IO_FILE_NOT_FOUND" -> "文件不存在或已被删除"
+            "ERROR_CODE_IO_NO_PERMISSION" -> "没有读取该文件的权限"
+            "ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED" -> "系统不允许不加密的播放地址"
+            "ERROR_CODE_PARSING_CONTAINER_MALFORMED",
+            "ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED",
+            "ERROR_CODE_PARSING_MANIFEST_MALFORMED",
+            "ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED" -> "音频格式不支持或文件已损坏"
+            "ERROR_CODE_DECODER_INIT_FAILED",
+            "ERROR_CODE_DECODER_QUERY_FAILED",
+            "ERROR_CODE_DECODING_FAILED",
+            "ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES",
+            "ERROR_CODE_DECODING_FORMAT_UNSUPPORTED" -> "音频解码失败（格式不支持或文件损坏）"
+            "ERROR_CODE_AUDIO_TRACK_INIT_FAILED",
+            "ERROR_CODE_AUDIO_TRACK_WRITE_FAILED" -> "音频输出初始化失败"
             else -> "原生播放失败：${error.errorCodeName}"
         }
 
@@ -598,6 +622,15 @@ class LxNativePlayer(
             (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING)
 
     val positionMs: Long get() = player.currentPosition.coerceAtLeast(0L)
+
+    /** 当前 MediaItem 的 trackId（= Dart 的 track.id）；没有项时退回 SP 里的 lastTrackId。 */
+    fun currentTrackId(): String =
+        player.currentMediaItem?.mediaId?.takeIf { it.isNotBlank() }
+            ?: NativePlaybackStore.lastTrackId(app)
+
+    /** 当前 MediaItem 若是云歌返回它的 serverId；本地曲目 / 没有项返回空串。 */
+    fun currentCloudServerId(): String =
+        player.currentMediaItem?.mediaMetadata?.extras?.getString(EXTRA_SERVER_ID) ?: ""
 
     /** 返回 false = 没能开始播放（路径空 / 文件不在 / 异常），调用方必须兜底，不许静默。 */
     fun playFile(path: String, startMs: Long): Boolean {
@@ -724,12 +757,21 @@ class LxNativePlayer(
      * 2026-12-18（B 队列）：当前云歌的票过期（401/403）后，拿新 URL 只替换当前这一条，队列其余项和下标不动。
      * 不能调用 playCloud —— 那会把整个队列压成一首。
      */
-    fun retryCurrentCloudTicket(url: String, sha256: String): Boolean {
+    fun retryCurrentCloudTicket(
+        url: String,
+        sha256: String,
+        expectedTrackId: String = "",
+        expectedServerId: String = "",
+    ): Boolean {
         val idx = player.currentMediaItemIndex
         if (idx < 0 || idx >= player.mediaItemCount) return false
         val old = player.getMediaItemAt(idx)
         val serverId = old.mediaMetadata.extras?.getString(EXTRA_SERVER_ID) ?: ""
         if (serverId.isBlank() || url.isBlank()) return false
+        // 2026-12-19：只给「当初报错的那一首」换票。异步换票回来时当前项可能已经变了
+        // （用户切到本地歌 / 下一首），对不上直接返回 false —— 调用方按过期丢弃，不报错也不停播。
+        if (expectedTrackId.isNotBlank() && old.mediaId != expectedTrackId) return false
+        if (expectedServerId.isNotBlank() && serverId != expectedServerId) return false
         val fresh = buildCloudItem(
             old.mediaId, serverId, sha256, url,
             old.mediaMetadata.title?.toString() ?: "",
@@ -738,8 +780,10 @@ class LxNativePlayer(
         val items = ArrayList<MediaItem>(player.mediaItemCount)
         for (j in 0 until player.mediaItemCount) items.add(if (j == idx) fresh else player.getMediaItemAt(j))
         val pos = positionMs
-        val ok = setQueue(items, idx, pos, autoplay = true)
-        if (ok) Log.i(TAG, "云歌换票后继续: serverId=$serverId @${pos}ms")
+        // 2026-12-19：按原意图继续 —— 暂停态（prepare / seek 时撞上 401/403）换票回来不该自己出声。
+        val autoplay = player.playWhenReady
+        val ok = setQueue(items, idx, pos, autoplay = autoplay)
+        if (ok) Log.i(TAG, "云歌换票后继续: serverId=$serverId @${pos}ms autoplay=$autoplay")
         return ok
     }
 

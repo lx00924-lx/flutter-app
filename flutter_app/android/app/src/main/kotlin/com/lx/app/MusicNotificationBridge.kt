@@ -236,12 +236,18 @@ object MusicNotificationBridge {
         }
     }
 
-    /** 原生引擎的明确失败（不是静默丢事件）：Dart 收到就设 _error 并提示。 */
-    fun sendEngineError(message: String) {
+    /**
+     * 原生引擎的明确失败（不是静默丢事件）：Dart 收到就设 _error 并提示。
+     *
+     * 2026-12-19：带上报错时那一首的 trackId（Dart 的 track.id）。异步换票失败可能晚到，
+     * Dart 只在它仍是当前曲目时才显示；空串 = 老格式（Dart 仍按原样显示）。
+     */
+    fun sendEngineError(message: String, trackId: String = "") {
         val ch = channel ?: return
+        val payload = mapOf("message" to message, "trackId" to trackId)
         Handler(Looper.getMainLooper()).post {
             try {
-                ch.invokeMethod(METHOD_ENGINE_ERROR, message)
+                ch.invokeMethod(METHOD_ENGINE_ERROR, payload)
             } catch (e: Exception) {
                 Log.w(TAG, "推送引擎错误失败: ${e.localizedMessage}")
             }

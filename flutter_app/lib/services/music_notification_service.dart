@@ -220,7 +220,17 @@ class MusicNotificationService {
       return null;
     } else if (call.method == 'onEngineError') {
       // 2026-12-18（B 切片）：原生云歌换票失败等明确错误，必须让界面看得见。
-      onEngineError?.call(call.arguments?.toString() ?? '原生播放引擎出错');
+      // 2026-12-19：原生改传 {message, trackId}（带曲目守卫）；纯字符串老格式仍兼容。
+      final raw = call.arguments;
+      var message = '原生播放引擎出错';
+      var trackId = '';
+      if (raw is Map) {
+        message = raw['message']?.toString() ?? message;
+        trackId = raw['trackId']?.toString() ?? '';
+      } else if (raw != null) {
+        message = raw.toString();
+      }
+      onEngineError?.call(message, trackId);
       return null;
     } else if (call.method != 'onMusicCommand') {
       return null;
@@ -520,7 +530,10 @@ class MusicNotificationService {
   void Function(MusicEngineSnapshot snapshot)? onStateSnapshot;
 
   /// 2026-12-18（B 切片）：原生引擎的明确错误（云歌换票失败等）。
-  void Function(String message)? onEngineError;
+  ///
+  /// 2026-12-19：第二个参数是报错时那一首的 `track.id`（空串 = 老格式没带）——
+  /// 调用方据此忽略晚到的旧曲目错误，别把它显示到刚切过去的新歌上。
+  void Function(String message, String trackId)? onEngineError;
 
   /// 把**桌面歌词开关的当前状态**推给原生，让「词」按钮显示成开/关。
   ///

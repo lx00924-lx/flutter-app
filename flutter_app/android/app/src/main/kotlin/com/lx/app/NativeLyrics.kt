@@ -6,6 +6,7 @@ import android.os.Looper
 import android.util.Log
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -241,49 +242,61 @@ object NativeLyricsLoader {
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 20_000
 
+    /**
+     * 返回 null = **加载失败**（网络 / HTTP / 读盘异常，界面要显示「歌词加载失败」）；
+     * 返回 [NativeLyrics.EMPTY] = 明确没有歌词（本地没有 .lrc，或服务端 404 + error=这首歌没有歌词）。
+     * ⚠️ 2026-12-19：以前失败也返回 EMPTY，浮窗就显示「没有歌词」—— 把断网 / 500 伪装成没词，不允许。
+     */
     fun load(
         ctx: Context,
         trackId: String,
         serverId: String,
         sha256: String,
         audioPath: String,
-    ): NativeLyrics {
+    ): NativeLyrics? {
         return try {
             if (serverId.isNotBlank()) loadCloud(ctx, serverId, sha256)
             else loadLocal(ctx, trackId, audioPath)
         } catch (e: Exception) {
             Log.w(TAG, "加载歌词异常 track=$trackId: ${e.message}")
-            NativeLyrics.EMPTY
+            null
         }
     }
 
-    private fun loadLocal(ctx: Context, trackId: String, audioPath: String): NativeLyrics {
+    private fun loadLocal(ctx: Context, trackId: String, audioPath: String): NativeLyrics? {
         if (audioPath.isNotBlank()) {
             val sep = audioPath.lastIndexOf('/')
             val dot = audioPath.lastIndexOf('.')
             val stem = if (dot > sep) audioPath.substring(0, dot) else audioPath
             val sidecar = File("$stem.lrc")
             if (sidecar.isFile) {
-                return NativeLyricsParser.parseFile(sidecar) ?: NativeLyrics.EMPTY
+                return NativeLyricsParser.parseFile(sidecar)
             }
         }
         val picked = NativeLyricsSettings.localPathFor(ctx, trackId)
         if (picked != null) {
             val f = File(picked)
-            if (f.isFile) return NativeLyricsParser.parseFile(f) ?: NativeLyrics.EMPTY
+            if (f.isFile) return NativeLyricsParser.parseFile(f)
         }
         return NativeLyrics.EMPTY
     }
 
-    private fun loadCloud(ctx: Context, serverId: String, sha256: String): NativeLyrics {
+    private fun loadCloud(ctx: Context, serverId: String, sha256: String): NativeLyrics? {
         val dir = File(ctx.filesDir, "music_cache")
         val fresh = File(dir, "lyrics_$serverId.lrc")
-        if (fresh.isFile) return NativeLyricsParser.parseFile(fresh) ?: NativeLyrics.EMPTY
+        if (fresh.isFile) return NativeLyricsParser.parseFile(fresh)
         val legacyKey = if (sha256.isNotBlank()) sha256 else "id_$serverId"
         val legacy = File(dir, "$legacyKey.lrc")
-        if (legacy.isFile) return NativeLyricsParser.parseFile(legacy) ?: NativeLyrics.EMPTY
+        if (legacy.isFile) return NativeLyricsParser.parseFile(legacy)
 
-        val lrc = fetchLyrics(ctx, serverId) ?: return NativeLyrics.EMPTY
+        // 2026-12-19：只有服务端明确说没有歌词才返回 null（→ EMPTY）；其它错误抛到这里变成加载失败（返回 null），
+        // 不写缓存 —— 下次 reload / 换歌还会再试。
+        val lrc = try {
+            fetchLyrics(ctx, serverId)
+        } catch (e: Exception) {
+            Log.w(TAG, "取歌词失败 $serverId: ${e.message}")
+            return null
+        } ?: return NativeLyrics.EMPTY
         try {
             dir.mkdirs()
             fresh.writeText(lrc, Charsets.UTF_8)
@@ -293,12 +306,18 @@ object NativeLyricsLoader {
         return NativeLyricsParser.parse(lrc)
     }
 
+    /**
+     * 取云歌歌词。返回 null = 服务端明确说「这首歌没有歌词」（404 + error=="这首歌没有歌词"，
+     * 与 Dart `music_api_service.dart` 的 getLyrics 同口径）；其它 HTTP / 网络 / 未登录一律抛异常。
+     */
     private fun fetchLyrics(ctx: Context, serverId: String): String? {
         val userId = NativePlaybackStore.authUserId(ctx).trim()
         val sessionId = NativePlaybackStore.authSessionId(ctx).trim()
         val base = NativePlaybackStore.authBaseUrl(ctx).trim().trimEnd('/')
         val device = NativePlaybackStore.authDeviceType(ctx).trim().ifBlank { "mobile" }
-        if (userId.isEmpty() || sessionId.isEmpty() || base.isEmpty()) return null
+        if (userId.isEmpty() || sessionId.isEmpty() || base.isEmpty()) {
+            throw IOException("未登录或缺少服务器地址")
+        }
         val url = URL(
             "$base/api/music/${URLEncoder.encode(serverId, "UTF-8")}/lyrics?userId=" +
                 URLEncoder.encode(userId, "UTF-8")
@@ -314,19 +333,22 @@ object NativeLyricsLoader {
         }
         try {
             val code = conn.responseCode
-            if (code == 404) return null
-            if (code !in 200..299) {
-                Log.w(TAG, "取歌词失败 $serverId: HTTP $code")
-                return null
+            if (code == 404) {
+                val body = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                val err = try {
+                    JSONObject(body).optString("error", "")
+                } catch (e: Exception) {
+                    ""
+                }
+                if (err == "这首歌没有歌词") return null
+                throw IOException("HTTP 404（$err）")
             }
+            if (code !in 200..299) throw IOException("HTTP $code")
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val lrc = JSONObject(body).optString("lrc", "")
             if (lrc.isBlank()) return null
             Log.i(TAG, "原生取歌词成功 track=$serverId bytes=${lrc.toByteArray(Charsets.UTF_8).size}")
             return lrc
-        } catch (e: Exception) {
-            Log.w(TAG, "取歌词异常 $serverId: ${e.message}")
-            return null
         } finally {
             conn.disconnect()
         }
@@ -351,9 +373,14 @@ class NativeLyricsController(
     private var activeTrackId = ""
     private var generation = 0
     private var loaded = false
+    /** 2026-12-19：本次加载失败（网络 / HTTP / 读盘），与「明确没有歌词」区分开显示。 */
+    private var loadFailed = false
     private var lyrics: NativeLyrics = NativeLyrics.EMPTY
     private var lastDesktopText: String? = null
     private var lastDesktopNext: String? = null
+    /** 已应用到浮窗的字号 / 颜色（Int.MIN_VALUE = 还没应用过；首次显示时必设一次）。 */
+    private var appliedTextScale = Int.MIN_VALUE
+    private var appliedColor = Int.MIN_VALUE
 
     /** 由 LxNativePlayer.pushSnapshot 的每秒 / 每次状态变化回调。 */
     fun onPositionChanged(posMs: Long) {
@@ -362,6 +389,7 @@ class NativeLyricsController(
         if (id != activeTrackId) {
             activeTrackId = id
             loaded = false
+            loadFailed = false
             lyrics = NativeLyrics.EMPTY
             generation++
             // 换歌先清掉上一首的字（保留浮窗位置），加载完再显示新句。
@@ -390,6 +418,7 @@ class NativeLyricsController(
         val id = NativePlaybackStore.lastTrackId(app)
         activeTrackId = id
         loaded = false
+        loadFailed = false
         lyrics = NativeLyrics.EMPTY
         generation++
         applyDisplay(positionMs())
@@ -405,7 +434,14 @@ class NativeLyricsController(
                 val loadedLyrics = NativeLyricsLoader.load(app, id, serverId, sha, path)
                 handler.post {
                     if (released || gen != generation) return@post
-                    lyrics = loadedLyrics
+                    // 2026-12-19：null = 加载失败（不是「没有歌词」）；EMPTY 才是明确没有歌词。
+                    if (loadedLyrics == null) {
+                        lyrics = NativeLyrics.EMPTY
+                        loadFailed = true
+                    } else {
+                        lyrics = loadedLyrics
+                        loadFailed = false
+                    }
                     loaded = true
                     applyDisplay(positionMs())
                 }
@@ -418,7 +454,8 @@ class NativeLyricsController(
     private fun applyDisplay(posMs: Long) {
         val desktopOn = NativeLyricsSettings.desktopLyricsEnabled(app)
         val widgetOn = NativeLyricsSettings.widgetLyricEnabled(app)
-        val hasLines = loaded && !lyrics.isEmpty
+        // 2026-12-19：加载失败时不能显示成「没有歌词」—— hasLines 为 false，浮窗文案走「歌词加载失败」。
+        val hasLines = loaded && !loadFailed && !lyrics.isEmpty
         val found = if (loaded) lyrics.activeIndex(posMs) else -1
         val index = if (found < 0) 0 else found
         // 小组件 / 快照用「真正唱到的那句」：还没到首句时为空（与 Dart `_currentLyricLine` 一致）；
@@ -451,9 +488,14 @@ class NativeLyricsController(
             return
         }
 
-        val text = if (hasLines) line else "没有歌词"
+        val text = when {
+            hasLines -> line
+            loadFailed -> "歌词加载失败"
+            else -> "没有歌词"
+        }
         val nextText = if (hasLines) next else ""
-        if (DesktopLyrics.isShowing) {
+        val wasShowing = DesktopLyrics.isShowing
+        if (wasShowing) {
             if (text != lastDesktopText || nextText != lastDesktopNext) {
                 DesktopLyrics.update(text, nextText)
             }
@@ -462,10 +504,19 @@ class NativeLyricsController(
         }
         lastDesktopText = text
         lastDesktopNext = nextText
-        // 每次 applyDisplay 都重设一次（同一 Looper FIFO）：首次 show 的视图刚建好，
-        // 这时字号 / 颜色不会像旧实现那样落在 null TextView 上。
-        DesktopLyrics.setTextScale(NativeLyricsSettings.textScale(app))
-        DesktopLyrics.setColor(NativeLyricsSettings.color(app))
+        // 2026-12-19：只在首次显示 / 设置值真的变了才重设字号颜色（以前每秒 applyDisplay 都调一次）。
+        // 首次 show 的 createView 已排进同一个主线程 Looper 队列，这里紧接着排的 setTextScale/setColor
+        // 在它后面执行，视图已建好 —— 不会像旧实现那样落在 null TextView 上。
+        val scale = NativeLyricsSettings.textScale(app)
+        val color = NativeLyricsSettings.color(app)
+        if (!wasShowing || scale != appliedTextScale) {
+            DesktopLyrics.setTextScale(scale)
+            appliedTextScale = scale
+        }
+        if (!wasShowing || color != appliedColor) {
+            DesktopLyrics.setColor(color)
+            appliedColor = color
+        }
     }
 
     fun release() {
