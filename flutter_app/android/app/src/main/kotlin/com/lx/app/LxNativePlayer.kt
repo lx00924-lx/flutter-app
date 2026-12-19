@@ -348,6 +348,8 @@ class LxNativePlayer(
     private val onStateChanged: () -> Unit,
     private val onTicketExpired: () -> Unit = {},
     private val onPlaybackError: (String) -> Unit = {},
+    /** 每次状态 / 每秒位置快照都先回调（2026-12-19：原生歌词按位置算当前句）。 */
+    private val onSnapshot: (Long) -> Unit = {},
 ) {
     /** [parseQueue] 的结果：items 与 ids 一一对应，startIndex 已按过滤后的下标算好。 */
     class ParsedQueue(val items: List<MediaItem>, val startIndex: Int)
@@ -1004,6 +1006,8 @@ class LxNativePlayer(
      * Dart 侧不许抄它，否则会打乱 Dart 自己的播放状态 —— 由 ② UI 那一笔按引擎模式挡掉。
      */
     private fun pushSnapshot(pos: Long = positionMs) {
+        // 先让歌词控制器按本次位置算行；它写回的 bridge.lyricLine / lyricNext 要进同一帧。
+        onSnapshot(pos)
         val d = player.duration
         MusicNotificationBridge.pushSnapshot(
             mapOf(
@@ -1022,6 +1026,10 @@ class LxNativePlayer(
                     else -> "off"
                 },
                 "queueVersion" to NativePlaybackStore.queueVersion(app),
+                // 2026-12-19：原生算出的当前句 / 下一句，给 Dart 状态与回归核对用。
+                "lyricLine" to MusicNotificationBridge.lyricLine,
+                "lyricNext" to MusicNotificationBridge.lyricNext,
+                "lyricIndex" to MusicNotificationBridge.lyricIndex,
             )
         )
     }

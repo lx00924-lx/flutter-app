@@ -403,6 +403,25 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
             redrawAll(app)
         }
 
+        /**
+         * 2026-12-19：native 模式由原生歌词控制器写这两键。
+         * Dart 的 `syncLyricOnly` 不再写（否则两边抢同一个词）；仍走同一份 HomeWidgetPreferences。
+         * 只有值变了才落盘 / 重画；等封面时只落盘，随封面那帧一起画，避免无封面闪帧。
+         */
+        fun pushLyricsFromNative(context: Context, lyric: String, lyricsOn: Boolean) {
+            val app = context.applicationContext
+            val sp = app.getSharedPreferences("HomeWidgetPreferences", Context.MODE_PRIVATE)
+            if (sp.getString(KEY_LYRIC, "") == lyric &&
+                sp.getBoolean(KEY_LYRICS_ON, false) == lyricsOn
+            ) return
+            sp.edit()
+                .putString(KEY_LYRIC, lyric)
+                .putBoolean(KEY_LYRICS_ON, lyricsOn)
+                .apply()
+            if (pendingRedraw) return
+            redrawAll(app)
+        }
+
         /** 四个尺寸全部重画（同 Dart 侧 updateAll 的理由：只刷一个，另一个就一直是旧数据）。 */
         private fun redrawAll(app: Context) {
             val mgr = AppWidgetManager.getInstance(app)

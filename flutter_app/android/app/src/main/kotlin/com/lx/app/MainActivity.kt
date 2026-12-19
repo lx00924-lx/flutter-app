@@ -367,11 +367,53 @@ class MainActivity: FlutterActivity() {
                         result.success(true)
                     }
                     "setTextScale" -> {
-                        DesktopLyrics.setTextScale(call.argument<Int>("percent") ?: 100)
+                        DesktopLyrics.setTextScale(
+                            (call.argument<Number>("percent") ?: 100).toInt()
+                        )
                         result.success(true)
                     }
                     "setColor" -> {
-                        DesktopLyrics.setColor(call.argument<Int>("color") ?: 0xFFFFFFFF.toInt())
+                        // Dart 的 ARGB 常量是 0xFFFFFFFF（4294967295）→ 走 Int64；必须按 Number 读，
+                        // 原来 argument<Int> 会 ClassCastException，颜色设置其实一直没落到原生。
+                        DesktopLyrics.setColor(
+                            (call.argument<Number>("color") ?: 0xFFFFFFFFL).toLong().toInt()
+                        )
+                        result.success(true)
+                    }
+                    // 2026-12-19：native 歌词的显示设置镜像（强停后服务读得到）。
+                    "syncNativeSettings" -> {
+                        val changed = NativeLyricsSettings.applyFromDart(
+                            this,
+                            widgetLyricEnabled = call.argument<Boolean>("widgetLyricEnabled") ?: false,
+                            desktopLyricsEnabled = call.argument<Boolean>("desktopLyricsEnabled") ?: false,
+                            textScale = (call.argument<Number>("textScale") ?: 100).toInt(),
+                            color = (call.argument<Number>("color") ?: 0xFFFFFFFFL).toLong().toInt(),
+                        )
+                        MusicNotificationBridge.applyLyricsOn(
+                            NativeLyricsSettings.desktopLyricsEnabled(this)
+                        )
+                        MusicPlaybackService.refresh(this)
+                        if (changed) MusicPlaybackService.lyricsSettingsChanged()
+                        result.success(true)
+                    }
+                    // Dart 的 Hive 存了用户手动选的本地歌词路径；原生没有 Hive，镜像成小 JSON。
+                    "setLocalLyricPaths" -> {
+                        val raw = call.argument<Map<*, *>>("paths")
+                        val paths = HashMap<String, String>()
+                        if (raw != null) {
+                            for ((k, v) in raw) {
+                                if (k is String && v is String && k.isNotBlank() && v.isNotBlank()) {
+                                    paths[k] = v
+                                }
+                            }
+                        }
+                        if (NativeLyricsSettings.setLocalPaths(this, paths)) {
+                            MusicPlaybackService.lyricsFilesChanged()
+                        }
+                        result.success(true)
+                    }
+                    "reloadLyrics" -> {
+                        MusicPlaybackService.lyricsFilesChanged()
                         result.success(true)
                     }
                     else -> result.notImplemented()

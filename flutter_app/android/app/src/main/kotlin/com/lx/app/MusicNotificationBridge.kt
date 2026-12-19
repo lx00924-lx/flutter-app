@@ -103,6 +103,10 @@ object MusicNotificationBridge {
     @Volatile
     var lyricNext: String = ""
 
+    /** 2026-12-19：原生算出的当前歌词行下标（-1 = 还没到第一句 / 没词），随快照给 Dart。 */
+    @Volatile
+    var lyricIndex: Int = -1
+
     /** 桌面歌词当前是否开着 —— 只用来决定「词」按钮画成开还是关。 */
     @Volatile
     var lyricsOn: Boolean = false
@@ -259,6 +263,7 @@ object MusicNotificationBridge {
         artwork = null
         lyricLine = ""
         lyricNext = ""
+        lyricIndex = -1
         lyricsOn = false
     }
 }

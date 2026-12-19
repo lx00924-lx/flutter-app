@@ -180,6 +180,8 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 2026-12-18（B 缓存合并）：原生引擎下换到新曲目时触发一次已缓存标签重扫（每首一次）。
   String? _cacheFlagsTrackId;
   bool _lyricsLoading = false;
+  /// 2026-12-19：原生歌词控制器随快照给的当前行下标（-1 = 没词/未到首句）。
+  int _nativeLyricIndex = -1;
 
   List<MusicTrack> get tracks => List.unmodifiable(_tracks);
 
@@ -236,6 +238,9 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   /// 正在读歌词文件。
   bool get lyricsLoading => _lyricsLoading;
+
+  /// native 模式下歌词高亮以原生服务算出的下标为准；Dart 回退返回 null，沿用本地算法。
+  int? get nativeLyricIndex => _isNativeEngine ? _nativeLyricIndex : null;
 
   /// 当前账号能不能用服务器曲库（没登录 / 没会话 id 就只能播本地文件）。
   bool get hasServerAccess =>
@@ -1568,7 +1573,8 @@ class MusicPlayerProvider extends ChangeNotifier {
     // 「收尾」照跑 —— 理由见下面「这三样必须一起收」那段注释。
     if (_isNativeEngine) {
       unawaited(_forwardToEngine(kCmdStop));
-      await DesktopLyricsService.instance.hide();
+      // 2026-12-19：浮窗改由 NativeLyricsController 在 releaseNative 里收，
+      // 不在这里和服务的停止帧抢着 hide（否则会闪一下又显示）。
       // 2026-12-17 用户实测：点通知栏 × 后小组件不该变成「没有正在播放」。
       // 原生 stop 那一帧已推 isPlaying=false，曲目和进度保留；不 clear 小组件。
       return;
@@ -2344,6 +2350,7 @@ class MusicPlayerProvider extends ChangeNotifier {
     _currentIndex = idx;
     _playing = s.isPlaying;
     _position = Duration(milliseconds: s.positionMs);
+    _nativeLyricIndex = s.lyricIndex;
     if (s.durationMs > 0) _duration = Duration(milliseconds: s.durationMs);
     if (!justSwitched) {
       _shuffle = s.shuffle;
@@ -2456,6 +2463,9 @@ class MusicPlayerProvider extends ChangeNotifier {
       }
       await svc.setEngineMode('native');
       _engineMode = 'native';
+      // 2026-12-19：native 服务一接手就要用歌词设置 / 本地歌词路径；先把镜像写进去。
+      await DesktopLyricsService.instance.syncNativeSettings(_settings.settings);
+      await _pushNativeLyricPaths();
       // native 下 _updatePositionSaveTimer 只 cancel、不重启（源头停调）。
       _updatePositionSaveTimer();
       _engineSwitchTimer = Timer(const Duration(seconds: 3),
@@ -2580,8 +2590,11 @@ class MusicPlayerProvider extends ChangeNotifier {
         pickedLocalPath: track.isServer
             ? null
             : MusicLibraryService.instance.lyricPathFor(track.id),
-        onPickedPathMissing: () =>
-            unawaited(MusicLibraryService.instance.removeLyricPath(track.id)),
+        onPickedPathMissing: () {
+          unawaited(MusicLibraryService.instance.removeLyricPath(track.id).then((_) {
+            return _pushNativeLyricPaths();
+          }));
+        },
       );
       // 读的过程中用户可能又切歌了 —— 过期结果不能盖掉新的。
       if (_lyricsTrackId != track.id) return;
@@ -2593,6 +2606,11 @@ class MusicPlayerProvider extends ChangeNotifier {
       if (_lyricsTrackId == track.id) {
         _lyricsLoading = false;
         notifyListeners();
+        // 2026-12-19：native 模式下歌词显示由服务算；Dart 刚拉到 / 更新完同一份歌词后，
+        // 让服务重读一次缓存（上传 / 删除 / 手动导入都经这条链）。
+        if (_isNativeEngine) {
+          unawaited(DesktopLyricsService.instance.reloadNativeLyrics());
+        }
       }
     }
   }
@@ -2610,6 +2628,12 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 没变，`_onPosition` 不会被触发，浮窗就一直不出现。服务内部有判重，
   /// 同一句重复调是安全的。
   Future<void> pushDesktopLyricsNow() async {
+    if (_isNativeEngine) {
+      // 2026-12-19：native 模式下浮窗由服务画；重新同步设置并让服务按当前位置刷新。
+      await DesktopLyricsService.instance.syncNativeSettings(_settings.settings);
+      await DesktopLyricsService.instance.reloadNativeLyrics();
+      return;
+    }
     await DesktopLyricsService.instance.sync(
       lyrics: _lyrics,
       position: _position,
@@ -2634,6 +2658,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     if (_lyricsTrackId == track.id) {
       _lyrics = lyrics;
       notifyListeners();
+    }
+    if (_isNativeEngine) {
+      unawaited(DesktopLyricsService.instance.reloadNativeLyrics());
     }
     return lyrics.length;
   }
@@ -2701,6 +2728,7 @@ class MusicPlayerProvider extends ChangeNotifier {
       if (!ok) return '写入本地歌词缓存失败';
     } else {
       await MusicLibraryService.instance.setLyricPath(track.id, picked.path!);
+      await _pushNativeLyricPaths();
     }
     if (_lyricsTrackId == track.id) await _loadLyrics(track);
     return '已在这个设备上使用（未上传到服务器）';
@@ -2745,6 +2773,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     if (ok && _lyricsTrackId == track.id) {
       _lyrics = Lyrics.empty;
       notifyListeners();
+      if (_isNativeEngine) {
+        unawaited(DesktopLyricsService.instance.reloadNativeLyrics());
+      }
     }
     return ok;
   }
@@ -2776,15 +2807,10 @@ class MusicPlayerProvider extends ChangeNotifier {
     // 2026-12-11（现象 B / C）：engine=native 时小组件归原生写（LxNativePlayer.publish /
     // loadArtwork）。Dart 这时的 _playing 来自闲置的 just_audio、封面缓存也是空的，
     // 照写会把原生刚写好的「在播 / 循环 / 随机 / 封面」盖回旧值 —— 冷启动那句 _syncWidget() 就是这么盖掉的。
-    // 2026-12-11 修正（收尾②）：原来整段 return，把歌词行和「词」按钮也一起拦掉了；这两样原生算不出来，
-    // 只有 Dart 能给。现在 native 下只写这两个键（syncLyricOnly），上面四样仍然不碰。
-    if (_isNativeEngine) {
-      unawaited(MusicWidgetService.instance.syncLyricOnly(
-        lyric: _settings.settings.musicWidgetLyric ? _currentLyricLine : '',
-        lyricsOn: _settings.settings.desktopLyricsEnabled,
-      ));
-      return;
-    }
+    // 2026-12-19：native 模式下小组件的歌词行和「词」按钮也已归原生
+    // NativeLyricsController 写（见 pushLyricsFromNative）。Dart 再写会抢同一个键，
+    // 所以这里整个 return —— 原来那两键靠 Dart syncLyricOnly 的时代结束了。
+    if (_isNativeEngine) return;
     unawaited(MusicWidgetService.instance.sync(
       track: currentTrack,
       isPlaying: _playing,
@@ -3003,7 +3029,11 @@ class MusicPlayerProvider extends ChangeNotifier {
     final next = !_settings.settings.desktopLyricsEnabled;
     _settings.setDesktopLyricsEnabled(next);
     if (!next) {
-      await DesktopLyricsService.instance.hide();
+      if (_isNativeEngine) {
+        await DesktopLyricsService.instance.syncNativeSettings(_settings.settings);
+      } else {
+        await DesktopLyricsService.instance.hide();
+      }
       _syncNotification(force: true);
       return;
     }
@@ -3018,12 +3048,17 @@ class MusicPlayerProvider extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    await DesktopLyricsService.instance.applyStyle(_settings.settings);
-    await DesktopLyricsService.instance.sync(
-      lyrics: _lyrics,
-      position: _position,
-      settings: _settings.settings,
-    );
+    if (_isNativeEngine) {
+      await DesktopLyricsService.instance.syncNativeSettings(_settings.settings);
+      await DesktopLyricsService.instance.reloadNativeLyrics();
+    } else {
+      await DesktopLyricsService.instance.applyStyle(_settings.settings);
+      await DesktopLyricsService.instance.sync(
+        lyrics: _lyrics,
+        position: _position,
+        settings: _settings.settings,
+      );
+    }
     _syncNotification(force: true);
   }
 
@@ -3221,12 +3256,17 @@ class MusicPlayerProvider extends ChangeNotifier {
     // 2026-12-18（B 切片）：登录态 / 服务器地址 / 缓存上限变了都同步给原生。
     // 原生换票只认这份（clientSessionId + 用户名），不存密码。
     await _pushNativeAuth();
+    // 2026-12-19：歌词显示设置和手动选的本地歌词路径也镜像给原生（Hive 原生读不到）。
+    await DesktopLyricsService.instance.syncNativeSettings(_settings.settings);
+    await _pushNativeLyricPaths();
     await MusicNotificationService.instance
         .setLockScreenVisible(_settings.settings.musicShowOnLockScreen);
     await _enforceCacheCap();
     // 封面开关同理：关掉要让它立刻消失，而不是留到下一首歌。
     // 这里顺带把「词」按钮的开关状态也推一次（桌面歌词开关变了要反映到那颗按钮上）。
     _syncNotification(force: true);
+    // 2026-12-19：native 模式下歌词显示（小组件行 / 桌面浮窗）归服务，Dart 不再推。
+    if (_isNativeEngine) return;
     // 桌面歌词：开关关了要立刻收起来，字号/颜色改了要立刻应用。
     if (_settings.settings.desktopLyricsEnabled) {
       await DesktopLyricsService.instance.applyStyle(_settings.settings);
@@ -3238,6 +3278,13 @@ class MusicPlayerProvider extends ChangeNotifier {
     } else {
       await DesktopLyricsService.instance.hide();
     }
+  }
+
+  Future<void> _pushNativeLyricPaths() async {
+    if (!Platform.isAndroid) return;
+    await DesktopLyricsService.instance.syncNativeLyricPaths(
+      MusicLibraryService.instance.lyricPathsSnapshot(),
+    );
   }
 
   /// 2026-12-18（B 切片）：把 Dart 的登录态 / 地址 / 缓存上限同步给原生。

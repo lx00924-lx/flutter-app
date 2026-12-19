@@ -128,6 +128,18 @@ class MusicLibraryService {
     return v is String && v.isNotEmpty ? v : null;
   }
 
+  /// 2026-12-19：把整张「本地曲目 → 手动选过的歌词路径」镜像给原生。
+  /// 原生没有 Hive，但强停后下一首如果是本地歌，需要这张表找用户选过的 `.lrc`。
+  Map<String, String> lyricPathsSnapshot() {
+    final m = _box?.get(_lyricPathsKey);
+    if (m is! Map) return const <String, String>{};
+    final out = <String, String>{};
+    m.forEach((k, v) {
+      if (v is String && v.isNotEmpty) out[k.toString()] = v;
+    });
+    return out;
+  }
+
   Future<void> setLyricPath(String trackId, String path) async {
     await init();
     final raw = _box?.get(_lyricPathsKey);

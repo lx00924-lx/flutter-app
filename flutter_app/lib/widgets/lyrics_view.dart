@@ -28,6 +28,7 @@ class LyricsView extends StatefulWidget {
     super.key,
     required this.lyrics,
     required this.position,
+    this.activeIndexOverride,
     this.onSeek,
     this.emptyPlaceholder,
     this.textAlign = TextAlign.center,
@@ -38,6 +39,9 @@ class LyricsView extends StatefulWidget {
 
   /// 当前播放位置。**必须来自真实播放器**，不要自己造。
   final Duration position;
+
+  /// 2026-12-19：native 模式下由原生服务算出的当前行下标；null 才用 [position] 自己算。
+  final int? activeIndexOverride;
 
   /// 「从这一句开始播放」：传给右侧播放按钮的回调（2026-12-16 晚新交互）。
   ///
@@ -146,7 +150,14 @@ class _LyricsViewState extends State<LyricsView> {
 
   /// 当前唱到第几行。**算法在 `activeLyricIndex` 里，只有那一份** ——
   /// 桌面歌词浮窗用的是同一条。这里只负责把位置传进去。
-  int get _activeIndex => activeLyricIndex(widget.lyrics, widget.position);
+  int get _activeIndex {
+    final override = widget.activeIndexOverride;
+    if (override != null) {
+      // 原生刚换歌时可能短暂还是上一首的行号；夹到当前歌词列表范围内，绝不 RangeError。
+      return override.clamp(-1, widget.lyrics.lines.length - 1).toInt();
+    }
+    return activeLyricIndex(widget.lyrics, widget.position);
+  }
 
   void _followIfNeeded() {
     // 用户正在翻的地方，播放进度每换一句都不许把视图拽回去。

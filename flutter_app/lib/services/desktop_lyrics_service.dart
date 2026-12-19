@@ -162,6 +162,33 @@ class DesktopLyricsService {
     await _safe('setColor', {'color': settings.desktopLyricsColor});
   }
 
+  /// 2026-12-19：把歌词显示设置镜像给原生歌词控制器。
+  ///
+  /// native 模式下歌词由服务自己按播放位置算，不再需要 Dart 的 `sync`；强停后服务
+  /// 从这份镜像读开关 / 字号 / 颜色（Dart 的 AppSettings 存在 Hive，原生读不到）。
+  Future<void> syncNativeSettings(AppSettings settings) async {
+    if (!Platform.isAndroid) return;
+    await _safe('syncNativeSettings', {
+      'widgetLyricEnabled': settings.musicWidgetLyric,
+      'desktopLyricsEnabled': settings.desktopLyricsEnabled,
+      'textScale': settings.desktopLyricsTextScale,
+      // 0xFFFFFFFF 这类 ARGB 值超出 Kotlin Int；按有符号 32 位传，避免 Number 类型错。
+      'color': settings.desktopLyricsColor.toSigned(32),
+    });
+  }
+
+  /// 手动选过的本地歌词路径映射（Hive 在 Dart 这边，原生没有）。
+  Future<void> syncNativeLyricPaths(Map<String, String> paths) async {
+    if (!Platform.isAndroid) return;
+    await _safe('setLocalLyricPaths', {'paths': paths});
+  }
+
+  /// 歌词导入 / 删除 / 重新读取后，让原生重读当前曲目。
+  Future<void> reloadNativeLyrics() async {
+    if (!Platform.isAndroid) return;
+    await _safe('reloadLyrics');
+  }
+
   Future<void> hide() async {
     if (!Platform.isAndroid) return;
     _lastText = '';

@@ -234,6 +234,16 @@ class MusicPlaybackService : Service() {
                 ?: Log.d(TAG, "音乐服务未运行，忽略刷新")
         }
 
+        /** 2026-12-19：Dart 把歌词设置镜像过来后，让当前浮窗 / 小组件立刻按新设置重画。 */
+        fun lyricsSettingsChanged() {
+            instance?.nativeLyrics?.refreshNow()
+        }
+
+        /** 2026-12-19：手动选本地歌词 / 删除 / 新导入后，让原生重读当前曲目的歌词文件。 */
+        fun lyricsFilesChanged() {
+            instance?.nativeLyrics?.reloadNow()
+        }
+
         /** 用户划掉通知 / 停止播放时调用：撤通知并结束服务。 */
         fun dismiss(context: Context) {
             instance?.releaseNative()
@@ -315,6 +325,9 @@ class MusicPlaybackService : Service() {
     /** 只在 owner == NATIVE 时非空。 */
     private var player: LxNativePlayer? = null
 
+    /** 2026-12-19：native 模式下的歌词显示控制器（只在 startNativePlayback 里创建）。 */
+    private var nativeLyrics: NativeLyricsController? = null
+
     // 2026-12-18（B 方案纵向切片）：云歌换票在后台线程做，结果回主线程处理。
     private val mainHandler = Handler(Looper.getMainLooper())
     private val cloudExecutor = Executors.newSingleThreadExecutor()
@@ -380,6 +393,11 @@ class MusicPlaybackService : Service() {
         cloudStart: Boolean = false,
     ) {
         val ctx = applicationContext
+        if (nativeLyrics == null) {
+            nativeLyrics = NativeLyricsController(this) {
+                player?.positionMs ?: NativePlaybackStore.lastPositionMs(applicationContext)
+            }
+        }
         // 2026-12-19：fromDart 也要覆盖队列播放路径（过去只有 !cloudStart 分支才写），
         // 否则 App 内切歌失败会拿到旧的 false，错误走「拉起 App」而不是推给界面。
         cloudFromDart = fromDart
@@ -390,6 +408,7 @@ class MusicPlaybackService : Service() {
             isPlaying = false,
             durationMs = 0L,
             positionMs = NativePlaybackStore.lastPositionMs(ctx),
+            lyricsOn = NativeLyricsSettings.desktopLyricsEnabled(ctx),
         )
         startForegroundCompat()
 
@@ -400,6 +419,7 @@ class MusicPlaybackService : Service() {
                     onStateChanged = { refreshNotification() },
                     onTicketExpired = { onCloudTicketExpired() },
                     onPlaybackError = { message -> onNativePlaybackError(message) },
+                    onSnapshot = { pos -> nativeLyrics?.onPositionChanged(pos) },
                 )
             } catch (e: Exception) {
                 Log.w(TAG, "创建原生播放器失败: $e")
@@ -618,6 +638,9 @@ class MusicPlaybackService : Service() {
      * 再 stop 会把 SP 里的正确位置覆盖成 0。只在仍在播放时补存一次（onDestroy 被系统回收、没人先 stop 的情况）。
      */
     private fun releaseNative(): Long? {
+        // 2026-12-19：原生歌词控制器跟播放器同生共死；浮窗由它收，别留到 Dart 交棒之后。
+        nativeLyrics?.release()
+        nativeLyrics = null
         val p = player ?: return null
         val pos = p.positionMs
         if (p.isPlaying) NativePlaybackStore.savePosition(applicationContext, pos)

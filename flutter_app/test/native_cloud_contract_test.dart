@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lxai_app/services/music_notification_service.dart';
 
 /// 2026-12-18（B 方案纵向切片）的**跨语言契约**测试。
 ///
@@ -217,6 +218,88 @@ void main() {
       expect(service, contains('onPlaybackError = { message -> onNativePlaybackError(message) }'));
       expect(service, contains('private fun onNativePlaybackError(message: String)'));
       expect(service, contains('cloudFromDart = fromDart'));
+    });
+  });
+
+  group('2026-12-19 歌词归原生（第 9 块剩余项）', () {
+    test('原生歌词控制器：同源缓存 + 原生取歌词 + 同口径解析', () {
+      final lyrics = read('android/app/src/main/kotlin/com/lx/app/NativeLyrics.kt');
+      if (lyrics.isEmpty) return;
+      expect(lyrics, contains('object NativeLyricsParser'));
+      expect(lyrics, contains('fun parse(raw: String): NativeLyrics'));
+      expect(lyrics, contains('fun activeIndex(positionMs: Long): Int'));
+      expect(lyrics, contains(r'"lyrics_$serverId.lrc"'));
+      expect(lyrics, contains('/api/music/'));
+      expect(lyrics, contains('/lyrics?userId='));
+      expect(lyrics, contains('object NativeLyricsSettings'));
+      expect(lyrics, contains('class NativeLyricsController'));
+      expect(lyrics, contains('fun onPositionChanged(posMs: Long)'));
+      expect(lyrics, contains('MusicNotificationBridge.lyricIndex = if (hasLines) found else -1'));
+    });
+
+    test('native 模式 Dart 不再推歌词，原生服务驱动浮窗/小组件/快照', () {
+      final provider = read('lib/providers/music_player_provider.dart');
+      final widget = read('android/app/src/main/kotlin/com/lx/app/LxMusicWidgetProvider.kt');
+      final service = read('android/app/src/main/kotlin/com/lx/app/MusicPlaybackService.kt');
+      final player = read('android/app/src/main/kotlin/com/lx/app/LxNativePlayer.kt');
+      final main = read('android/app/src/main/kotlin/com/lx/app/MainActivity.kt');
+      if (provider.isEmpty || widget.isEmpty || service.isEmpty || player.isEmpty || main.isEmpty) {
+        return;
+      }
+      expect(provider, contains('await DesktopLyricsService.instance.syncNativeSettings'));
+      expect(provider, contains('await _pushNativeLyricPaths()'));
+      expect(provider, contains('reloadNativeLyrics()'));
+      expect(provider, isNot(contains('MusicWidgetService.instance.syncLyricOnly(')));
+      expect(widget, contains('fun pushLyricsFromNative('));
+      expect(service, contains('NativeLyricsController(this)'));
+      expect(service, contains('onSnapshot = { pos -> nativeLyrics?.onPositionChanged(pos) }'));
+      expect(service, contains('lyricsOn = NativeLyricsSettings.desktopLyricsEnabled(ctx)'));
+      expect(service, contains('nativeLyrics?.release()'));
+      expect(player, contains('private val onSnapshot: (Long) -> Unit = {}'));
+      expect(player, contains('onSnapshot(pos)'));
+      expect(player, contains('"lyricIndex" to MusicNotificationBridge.lyricIndex'));
+      expect(main, contains('"syncNativeSettings"'));
+      expect(main, contains('"setLocalLyricPaths"'));
+      expect(main, contains('"reloadLyrics"'));
+    });
+
+    test('快照里的原生歌词字段可解析，旧快照缺字段仍兼容', () {
+      final raw = <String, Object?>{
+        'owner': 'NATIVE',
+        'index': 1,
+        'isPlaying': true,
+        'positionMs': 12000,
+        'durationMs': 240000,
+        'trackKey': 'server:abc',
+        'shuffle': false,
+        'repeatMode': 'all',
+        'queueVersion': 3,
+      };
+      final old = MusicEngineSnapshot.tryParse(raw);
+      expect(old, isNotNull);
+      expect(old!.lyricLine, '');
+      expect(old.lyricNext, '');
+      expect(old.lyricIndex, -1);
+
+      final parsed = MusicEngineSnapshot.tryParse({
+        ...raw,
+        'lyricLine': '第一句',
+        'lyricNext': '第二句',
+        'lyricIndex': 2,
+      });
+      expect(parsed, isNotNull);
+      expect(parsed!.lyricLine, '第一句');
+      expect(parsed.lyricNext, '第二句');
+      expect(parsed.lyricIndex, 2);
+    });
+
+    test('App 内歌词高亮在 native 下优先用原生下标，越界有保护', () {
+      final view = read('lib/widgets/lyrics_view.dart');
+      final screen = read('lib/screens/music_screen.dart');
+      if (view.isEmpty || screen.isEmpty) return;
+      expect(view, contains('this.activeIndexOverride'));
+      expect(view, contains('override.clamp(-1, widget.lyrics.lines.length - 1)'));
+      expect(screen, contains('activeIndexOverride: player.nativeLyricIndex'));
     });
   });
 }

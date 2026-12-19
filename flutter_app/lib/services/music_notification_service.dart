@@ -75,6 +75,9 @@ class MusicEngineSnapshot {
     required this.shuffle,
     required this.repeatMode,
     required this.queueVersion,
+    this.lyricLine = '',
+    this.lyricNext = '',
+    this.lyricIndex = -1,
   });
 
   /// `NONE` / `DART` / `NATIVE`（Kotlin `PlaybackOwner.name`）。
@@ -92,6 +95,12 @@ class MusicEngineSnapshot {
   final String repeatMode;
   final int queueVersion;
 
+  /// 2026-12-19：原生歌词控制器算出的当前句 / 下一句 / 行下标（-1 = 没词或未到首句）。
+  /// 只读状态；App 内歌词列表仍由 Dart 自己加载，这三项是当前行的权威来源。
+  final String lyricLine;
+  final String lyricNext;
+  final int lyricIndex;
+
   /// 字段缺失或类型不对返回 null（调用方只记 WARN，不往下传）。
   static MusicEngineSnapshot? tryParse(Object? raw) {
     if (raw is! Map) return null;
@@ -104,6 +113,9 @@ class MusicEngineSnapshot {
     final shuffle = raw['shuffle'];
     final repeatMode = raw['repeatMode'];
     final queueVersion = raw['queueVersion'];
+    final lyricLine = raw['lyricLine'];
+    final lyricNext = raw['lyricNext'];
+    final lyricIndex = raw['lyricIndex'];
     if (owner is! String ||
         index is! num ||
         isPlaying is! bool ||
@@ -125,6 +137,9 @@ class MusicEngineSnapshot {
       shuffle: shuffle,
       repeatMode: repeatMode,
       queueVersion: queueVersion.toInt(),
+      lyricLine: lyricLine is String ? lyricLine : '',
+      lyricNext: lyricNext is String ? lyricNext : '',
+      lyricIndex: lyricIndex is num ? lyricIndex.toInt() : -1,
     );
   }
 }

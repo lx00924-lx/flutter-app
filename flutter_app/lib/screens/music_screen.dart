@@ -1344,6 +1344,7 @@ class _LyricsSheet extends StatelessWidget {
               lyrics: player.lyrics,
               // 时钟用真实播放位置。暂停时它不动，歌词也就停住 —— 这是对的。
               position: player.position,
+              activeIndexOverride: player.nativeLyricIndex,
               onSeek: (at) async {
                 await player.seek(at);
                 await player.play();
@@ -4705,6 +4706,7 @@ class _LyricsScreen extends StatelessWidget {
                   : LyricsView(
                       lyrics: player.lyrics,
                       position: player.position,
+                      activeIndexOverride: player.nativeLyricIndex,
                       // 2026-12-16 晚：只有右侧「从此句播放」按钮才调它；
                       // 单击歌词行留给外层 GestureDetector → 返回沉浸页。
                       onSeek: (at) async {
