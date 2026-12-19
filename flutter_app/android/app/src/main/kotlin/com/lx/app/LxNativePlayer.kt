@@ -162,12 +162,13 @@ object NativePlaybackStore {
     /**
      * 2026-12-19 用户拍板：默认改用原生播放引擎；Dart 回退先保留，以后要不要删再提醒他。
      *
-     * 改默认值前真机已过：云歌原生队列 / 切歌 / 自动续播、原生缓存与封面、强停恢复、
-     * Dart→原生与原生→Dart 双向切换、小组件 PendingIntent。仍未验的是 403 换票、断网提示、
-     * shuffle/repeat 跨云歌和冷缓存原生封面 —— 用户知道后仍决定先按原生。
-     *
      * 只影响「从没写过 engine_mode」的安装；用户亲手切过 Dart 的，K_ENGINE 仍是 dart，
      * 不强行改回。Dart 回退与旧 `music_cache` 都没有删。
+     *
+     * 为什么保留 Dart 回退（2026-12-19 22:55 用户确认继续保留）：Android 上 just_audio 底层
+     * 同样是 ExoPlayer，所以它不是第二个解码引擎，而是**应急逃生舱 / 对照实现** ——
+     * 某些 ROM 限制原生前台服务、MediaSession 或音频焦点出问题时，仍可手动切回 Dart 在 App 内播。
+     * 别把它当死代码删；以后要删时先提醒用户，而且只删 Android 的旧播放路径（Windows 仍靠 Dart just_audio）。
      */
     private const val ENGINE_DEFAULT = ENGINE_NATIVE
 

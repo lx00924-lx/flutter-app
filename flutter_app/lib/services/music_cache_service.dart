@@ -16,6 +16,11 @@ import '../models/music_track.dart';
 /// 缓存键用 `sha256`（服务端算好的内容哈希），不是曲目 id。这样同一首歌在
 /// 两台设备、甚至删了重传之后，仍然命中同一份缓存；而用 id 的话重传一次就白下。
 ///
+/// ⚠️ 2026-12-19：Android 默认 `engine_mode=native` 后，云歌播放缓存已换成原生
+/// `native_music_cache`（SimpleCache）；这里的 `music_cache` **只服务于 Dart 回退和 Windows**。
+/// 旧文件保留在盘上但**不参与当前原生配额、不自动淘汰/清理，也不算进设置页「音乐缓存」**。
+/// 用户 22:55 决定 Dart 回退先保留；以后要删这份旧缓存或这段 Dart 缓存逻辑时先提醒用户。
+///
 /// ⚠️ 放 `getApplicationSupportDirectory()` 而不是 `getTemporaryDirectory()`：
 /// 后者在 Windows 上是全用户共享的 `%TEMP%`（见 storage_path_service 的注释），
 /// 在 Android 上也会被系统"存储空间不足"时优先清掉 —— 缓存被清是小事，

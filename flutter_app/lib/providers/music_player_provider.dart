@@ -33,9 +33,14 @@ import 'settings_provider.dart';
 
 enum MusicRepeatMode { all, one, off }
 
-/// 音乐模块的唯一状态源。
+/// 音乐模块的唯一状态源（界面读它；Android 出声方见下）。
 ///
-/// 界面、通知栏、桌面歌词、小组件以后都从这里读状态，谁都不直接操作播放器。
+/// Android 默认走原生 ExoPlayer 服务（`engine_mode=native`）：队列 / 播放 / 缓存 / 换票 /
+/// 通知 / 小组件 / 桌面歌词 / 歌词行都归原生，本类从服务快照抄状态、把用户操作转过去。
+/// **Dart 的 `just_audio` 旧路径仍保留**（2026-12-19 22:55 用户确认暂不删）：在 Android 上
+/// 它是手动切回 `engine_mode=dart` 时的应急回退 / 对照实现，在 Windows 上则一直是唯一播放路径。
+/// `just_audio` 在 Android 底层同样是 ExoPlayer，留它不是多一个解码引擎，而是留逃生舱；
+/// 删除 Android 旧路前要先提醒用户，且不要动 Windows 的 Dart 播放与语音消息 / TTS 的 AudioPlayer。
 ///
 /// 为什么从 `audioplayers` 换到 `just_audio`：需要 **边播边缓存** 这件事。
 /// `just_audio` 的 LockCachingAudioSource 能在播放的同时把整首下到本地文件，
@@ -69,6 +74,8 @@ class MusicPlayerProvider extends ChangeNotifier {
   final SettingsProvider _settings;
   final MusicLibraryService _library = MusicLibraryService.instance;
   final MusicCacheService _cache = MusicCacheService.instance;
+  /// Dart 播放器：Windows 的唯一播放器；Android 仅 `engine=dart` 回退时启用，native 下闲置。
+  /// 保留它是有意的（见类注释），别顺手删或改成只在 Windows 才创建 —— 手动切回 Dart 要靠它。
   final AudioPlayer _player = AudioPlayer();
 
   /// 「音频输出断开」事件的订阅（耳机拔了 / 蓝牙断了）。
@@ -105,12 +112,14 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 2026-12-19 用户拍板默认 native；这里放和原生 ENGINE_DEFAULT 一致的占位，
   /// initialize 读到原生 SP 后仍以它为准（用户手动切过 Dart 的保持 dart）。
   String _engineMode = 'native';
+  /// true = Android 原生服务持有播放；false = Dart `just_audio` 回退（设置里可手动切回）。
+  /// 两条路径**只允许一条写通知 / 小组件 / 歌词**，判断全看这里（Windows 恒为 false）。
   bool get _isNativeEngine => _engineMode == 'native';
 
   /// [_engineMode] 是否已从原生 SP 读出（2026-12-11，小组件「没有正在播放」）。
   /// 构造函数里同步订阅的 playerStateStream 会在 initialize() 读出引擎模式之前吐一帧 idle，
   /// 那时若按占位值走 [_syncWidget] 的全量分支，会把 has_track=false 写进小组件，
-  /// 而 native 分支之后只写歌词、再也不会写回。读出之前 [_syncWidget] 一律不写。
+  /// 而 native 分支之后整个 return、Dart 再也不会写回（歌词也已归原生）。读出之前 [_syncWidget] 一律不写。
   bool _engineModeLoaded = false;
 
   /// engine=native 时把界面按钮转给原生。状态不在这里改，等快照回来再抄。

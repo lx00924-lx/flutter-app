@@ -13,6 +13,10 @@ import 'lyrics_service.dart';
 /// - **原生**（`DesktopLyrics.kt`）只负责画两行字、跟手拖动、贴边；
 /// - **这里**负责决定「现在该显示哪一行」，并且**只在换行时**才推 update。
 ///
+/// ⚠️ 2026-12-19：Android `engine_mode=native` 时「算当前句 / 推浮窗」已经搬进原生
+/// （`NativeLyricsController`），Dart 的 `sync` **只在 Dart 回退时用**；native 下本服务只镜像
+/// 设置 / 路径并通知原生重读。两条路径不要同时推，否则同一句会被两边抢着写。
+///
 /// 逐帧推进位置的活儿交给播放器与原生显示，不走通道 —— 一秒几十次跨
 /// MethodChannel 会掉帧，也和通知栏那边「指纹不含 positionMs」同一个原则。
 ///

@@ -111,11 +111,12 @@ class MusicWidgetService {
 
   String _lastLyricFingerprint = '';
 
-  /// engine=native 时只写歌词行和「词」按钮这两个键（2026-12-11，收尾②）。
+  /// 旧版在 engine=native 下用来只写歌词行和「词」按钮这两个键（2026-12-11）。
   ///
-  /// 播放态 / 循环 / 随机 / 封面 / 曲目这时归原生写（LxNativePlayer.publish / loadArtwork /
-  /// pushTrackFromNative），这里一个都不碰，否则会把原生刚写好的值盖回 Dart 的旧值。
-  /// updateAll 重画时读的是整份 SP，原生写的那几键照样生效。
+  /// ⚠️ 2026-12-19 起 **native 下已不再调用它**：歌词行 / 「词」键也归原生
+  /// （`LxMusicWidgetProvider.pushLyricsFromNative`），所以 `MusicPlayerProvider._syncWidget`
+  /// 在 native 下直接 return，避免和原生抢同一个键。保留此方法供 Dart 回退 / 排查用，
+  /// 别在 native 模式重新启用；Dart 回退走全量 [sync]，播放态 / 封面等这才是唯一写入方。
   Future<void> syncLyricOnly({
     required String lyric,
     required bool lyricsOn,
