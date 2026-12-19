@@ -191,8 +191,8 @@ class AppSettings {
   bool autoStartBridgeOnLaunch;
 
   // --- 打包固件常量 (随每次打包发布更新，不可被缓存篡改) ---
-  static const String currentVersion = '1.0.1';
-  static const int currentBuildNumber = 101;
+  static const String currentVersion = '1.1.0';
+  static const int currentBuildNumber = 110;
 
   /// 仓库归属（用于更新检查与「关于」页展示）。
   ///

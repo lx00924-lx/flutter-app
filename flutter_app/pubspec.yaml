@@ -1,7 +1,7 @@
 name: lxai_app
 description: "LxAI - a cross-platform native AI assistant powered by Flutter: multi-provider LLMs, reasoning chains, and a local agent bridge."
 publish_to: 'none'
-version: 1.0.1+101
+version: 1.1.0+110
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
@@ -115,4 +115,3 @@ flutter:
     - assets/legal/
     # Windows 托盘 4 态图标（idle/message/question/offline）
     - assets/icons/tray/
-

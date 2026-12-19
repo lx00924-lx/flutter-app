@@ -387,7 +387,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                     color: isDark ? const Color(0xFF1E293B) : const Color(0xFFE2E8F0),
                     borderRadius: BorderRadius.circular(12),
                   ),
-                  child: const Text('v1.0.1', style: TextStyle(fontSize: 12)),
+                  child: Text('v${AppSettings.currentVersion}', style: const TextStyle(fontSize: 12)),
                 ),
               ],
             ),
