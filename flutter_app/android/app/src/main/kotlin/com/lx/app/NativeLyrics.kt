@@ -284,13 +284,13 @@ object NativeLyricsLoader {
         if (legacy.isFile) return NativeLyricsParser.parseFile(legacy) ?: NativeLyrics.EMPTY
 
         val lrc = fetchLyrics(ctx, serverId) ?: return NativeLyrics.EMPTY
-        return try {
+        try {
             dir.mkdirs()
             fresh.writeText(lrc, Charsets.UTF_8)
         } catch (e: Exception) {
             Log.w(TAG, "写歌词缓存失败 $serverId: ${e.message}")
         }
-        NativeLyricsParser.parse(lrc)
+        return NativeLyricsParser.parse(lrc)
     }
 
     private fun fetchLyrics(ctx: Context, serverId: String): String? {
