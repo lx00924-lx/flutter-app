@@ -7,6 +7,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
 import '../services/storage_path_service.dart';
+import '../services/image_storage_service.dart';
 
 /// `compute` 入口：把图片解码后压进"字节预算"里。
 ///
@@ -480,5 +481,16 @@ class ImagePickerHelper {
       } catch (_) {}
     }
     return null;
+  }
+
+  /// 解析附件里的本地原图路径，并兼容 #70 之前的旧路径。
+  ///
+  /// 老消息的 `#localPath=` 存的是旧 `cache/images/...` 绝对路径；迁移把文件移到
+  /// `${support}/images` 后原路径已不存在。这里统一兜底到新目录（只在原路径不
+  /// 存在、且新目录确实有同名文件时才换），调用方可以继续用 File.existsSync 判断。
+  static String? extractResolvedLocalPathFromAttachment(String attachment) {
+    final raw = extractLocalPathFromAttachment(attachment);
+    if (raw == null || raw.isEmpty) return raw;
+    return ImageStorageService.instance.resolveExistingPath(raw) ?? raw;
   }
 }

@@ -1550,7 +1550,7 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
                           final isImg = !isFile && !att.startsWith('data:audio/');
 
                           if (isImg) {
-                            final localPath = ImagePickerHelper.extractLocalPathFromAttachment(att);
+                            final localPath = ImagePickerHelper.extractResolvedLocalPathFromAttachment(att);
                             final hasLocalFile = localPath != null && localPath.isNotEmpty && File(localPath).existsSync();
                             final previewBytes = hasLocalFile ? null : ImagePickerHelper.decodeBase64Image(att);
                             if (!hasLocalFile && previewBytes == null) return const SizedBox.shrink();

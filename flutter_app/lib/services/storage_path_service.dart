@@ -100,14 +100,45 @@ class StoragePathService {
     return await _defaultCacheRoot();
   }
 
-  /// 获取本地原图专用存储目录
+  /// 获取本地原图专用存储目录（**持久目录，不是缓存**）。
+  ///
+  /// 2026-12-21（#70）：原图原先放在 `getActiveCacheDirectory()/images`，Android 默认是
+  /// App 的 cache 目录、桌面默认是 `support/cache/images`，系统或第三方清理工具一清就丢；
+  /// 改缓存路径时还会被一起搬走而消息里的旧绝对路径对不上。现在固定放
+  /// `${getApplicationSupportDirectory()}/images`：
+  /// - Android 实际是 `/data/user/0/<pkg>/files/images`（support 本身已是 files）；
+  /// - Windows 是 `%APPDATA%\LxAI Team\LxAI\images`。
+  /// 不跟 `customDataPath` 走，`clearCache()` 与缓存路径迁移也都不碰它。
   Future<Directory> getImagesDirectory() async {
-    final baseDir = await getActiveCacheDirectory();
-    final imagesDir = Directory('${baseDir.path}/images');
+    final support = await getApplicationSupportDirectory();
+    final imagesDir = Directory('${support.path}${Platform.pathSeparator}images');
     if (!await imagesDir.exists() && !kIsWeb) {
       await imagesDir.create(recursive: true);
     }
     return imagesDir;
+  }
+
+  /// 旧版原图可能所在的位置（只用于 #70 一次性迁移，不再用于新写入）。
+  ///
+  /// 包括当前 active cache（默认或自定义路径）、默认 cache 根、以及临时目录；
+  /// 不存在的目录会被跳过，重复路径会去重。
+  Future<List<Directory>> getLegacyImageDirectories() async {
+    final out = <Directory>[];
+    final seen = <String>{};
+    Future<void> addRoot(Future<Directory> Function() resolve) async {
+      try {
+        final root = await resolve();
+        final dir = Directory('${root.path}${Platform.pathSeparator}images');
+        final key = Platform.isWindows ? dir.path.toLowerCase() : dir.path;
+        if (seen.add(key)) out.add(dir);
+      } catch (_) {}
+    }
+    await addRoot(getActiveCacheDirectory);
+    await addRoot(_defaultCacheRoot);
+    if (!kIsWeb) {
+      await addRoot(getTemporaryDirectory);
+    }
+    return out;
   }
 
   /// 将拍摄或选取的原图无损保存到本地自定义存储目录，返回持久化文件绝对路径
@@ -159,23 +190,15 @@ class StoragePathService {
     }
   }
 
-  /// 清空当前缓存目录下的音视频、临时文件及本地原图缓存（保留聊天记录中的缩略图正常回显）
+  /// 清空当前缓存目录下的音视频、临时文件（保留聊天记录缩略图与原图正常回显）
+  ///
+  /// #70 起原图在持久目录 `${support}/images`，不在 active cache 下，本方法不会碰到；
+  /// 这里还显式跳过 `images/` 子树，防止迁移未完成时把旧缓存里仅存的原图清掉。
   Future<void> clearCache() async {
     if (kIsWeb) return;
     try {
       final dir = await getActiveCacheDirectory();
-      if (await dir.exists()) {
-        await for (final entity in dir.list(recursive: true, followLinks: false)) {
-          if (entity is File) {
-            final name = entity.path.toLowerCase();
-            if (_isCacheFile(name)) {
-              try {
-                await entity.delete();
-              } catch (_) {}
-            }
-          }
-        }
-      }
+      await clearCacheFilesInDirectory(dir);
     } catch (e) {
       debugPrint('清空缓存失败: $e');
     }
@@ -466,6 +489,7 @@ class StoragePathService {
         await for (final entity in targetDir.list(recursive: true, followLinks: false)) {
           if (entity is! File) continue;
           final relativePath = entity.path.substring(targetDir.path.length);
+          if (isLegacyImagesSubtree(relativePath)) continue;
           // 只搬"我们自己认得的缓存文件"，别动用户放在那个目录里的其它东西
           if (!_isCacheFile(relativePath)) continue;
           try {
@@ -489,18 +513,7 @@ class StoragePathService {
 
   /// 判断是否属于缓存与临时多媒体文件
   bool _isCacheFile(String name) {
-    final lower = name.toLowerCase();
-    return lower.endsWith('.m4a') ||
-        lower.endsWith('.mp3') ||
-        lower.endsWith('.wav') ||
-        lower.endsWith('.tmp') ||
-        lower.endsWith('.jpg') ||
-        lower.endsWith('.jpeg') ||
-        lower.endsWith('.png') ||
-        lower.endsWith('.webp') ||
-        lower.contains('audio_msg_') ||
-        lower.contains('tts_output_') ||
-        lower.contains('raw_img_');
+    return isCacheFileName(name);
   }
 
   /// 迁移时是否跳过这个文件（传**相对路径**即可）。
@@ -513,10 +526,57 @@ class StoragePathService {
   ///    其余情况（App 独占目录）**整份搬**。
   bool _shouldSkipInMigration(String relativePath, bool oldDirIsSharedTemp) {
     final lower = relativePath.toLowerCase().replaceAll('\\', '/');
+    // #70：原图目录由 ImageStorageService 的专用迁移负责，缓存路径迁移不能把
+    // 它先搬去自定义缓存目录，否则两边抢文件、旧消息路径也会绕晕。
+    if (isLegacyImagesSubtree(lower)) return true;
     for (final marker in const ['/file_picker/', '/flutter_', '/.trash/']) {
       if (lower.contains(marker)) return true;
     }
     if (oldDirIsSharedTemp) return !_isCacheFile(lower);
     return false;
   }
+
+}
+
+/// 相对路径是否指向缓存根下的 `images` 子树（#70 原图目录）。
+bool isLegacyImagesSubtree(String relativePath) {
+  final lower = relativePath.toLowerCase().replaceAll('\\', '/');
+  return lower == '/images' ||
+      lower.startsWith('/images/') ||
+      lower == 'images' ||
+      lower.startsWith('images/');
+}
+
+/// 清掉 [dir] 下的临时缓存文件，但显式跳过 `images/` 子树。
+///
+/// 单独提成顶层函数是为了能直接对临时目录做单元测试；[StoragePathService.clearCache]
+/// 只负责解析当前 active cache 目录。
+Future<void> clearCacheFilesInDirectory(Directory dir) async {
+  if (!await dir.exists()) return;
+  await for (final entity in dir.list(recursive: true, followLinks: false)) {
+    if (entity is! File) continue;
+    final relative = entity.path.substring(dir.path.length).replaceAll('\\', '/');
+    if (isLegacyImagesSubtree(relative)) continue;
+    if (isCacheFileName(entity.path)) {
+      try {
+        await entity.delete();
+      } catch (_) {}
+    }
+  }
+}
+
+/// 判断是否属于缓存与临时多媒体文件。
+bool isCacheFileName(String name) {
+  final lower = name.toLowerCase();
+  return lower.endsWith('.m4a') ||
+      lower.endsWith('.mp3') ||
+      lower.endsWith('.wav') ||
+      lower.endsWith('.tmp') ||
+      lower.endsWith('.jpg') ||
+      lower.endsWith('.jpeg') ||
+      lower.endsWith('.png') ||
+      lower.endsWith('.webp') ||
+      lower.contains('audio_msg_') ||
+      lower.contains('tts_output_') ||
+      lower.contains('raw_img_');
 }

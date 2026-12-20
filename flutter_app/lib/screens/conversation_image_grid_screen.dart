@@ -58,7 +58,7 @@ class _ConversationImageGridScreenState
         final Uint8List? thumbnailBytes =
             ImagePickerHelper.decodeBase64Image(attachment);
         final localPath =
-            ImagePickerHelper.extractLocalPathFromAttachment(attachment);
+            ImagePickerHelper.extractResolvedLocalPathFromAttachment(attachment);
         final localFile = localPath == null || localPath.isEmpty
             ? null
             : File(localPath);

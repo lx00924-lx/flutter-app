@@ -170,7 +170,7 @@ class ChatMessage {
         if (att.startsWith('data:audio/') || att.startsWith('data:application/octet-stream')) {
           return att;
         }
-        final localPath = ImagePickerHelper.extractLocalPathFromAttachment(att);
+        final localPath = ImagePickerHelper.extractResolvedLocalPathFromAttachment(att);
         if (localPath != null && localPath.isNotEmpty && !kIsWeb) {
           try {
             final f = File(localPath);

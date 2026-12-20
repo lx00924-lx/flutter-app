@@ -8,6 +8,7 @@ import 'package:uuid/uuid.dart';
 import '../models/app_settings.dart';
 import '../services/storage_service.dart';
 import '../services/storage_path_service.dart';
+import '../services/image_storage_service.dart';
 import '../services/sync_service.dart';
 import '../services/settings_media_cache.dart';
 import '../services/keep_alive_service.dart';
@@ -67,6 +68,8 @@ class SettingsProvider extends ChangeNotifier {
         _defaultsForCurrentAccount(authSettings);
     _updateImageCache();
     StoragePathService.instance.setCustomPath(_settings.customDataPath);
+    // #70：原图从旧 cache/images 一次性搬进持久目录；没有旧文件时零开销。
+    unawaited(ImageStorageService.instance.startStartupMigration());
     // 上次的缓存迁移可能没跑完（App 被强杀 / 电脑断电）→ 这里接手：
     // 能前滚就前滚（补完并把设置切到新路径），否则回滚到原目录。
     unawaited(_recoverInterruptedCacheMigration());

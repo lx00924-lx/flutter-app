@@ -12,9 +12,11 @@ import 'providers/music_player_provider.dart';
 import 'screens/log_console_screen.dart';
 import 'screens/splash_screen.dart';
 import 'services/notification_service.dart';
+import 'services/image_storage_service.dart';
 import 'services/storage_service.dart';
 import 'services/tray_service.dart';
 import 'services/widget_deep_link_service.dart';
+import 'widgets/image_migration_overlay.dart';
 
 /// 全局导航 Key，供服务层在收到顶号通知时安全弹窗与跳转
 final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
@@ -99,6 +101,14 @@ void main() async {
   // 代价只是一个 IPC 往返（冷启动多几毫秒），换掉一个必现的竞态，值得。
   // 桌面端 / 单测里这条会抛 MissingPluginException，服务内部已吞掉。
   await WidgetDeepLinkService.instance.init();
+
+  // #70：先把原图持久目录解析好（不阻塞在这里搬文件），这样启动早期渲染
+  // 历史消息时同步路径解析就能把旧 cache/images 路径映射到新目录。
+  try {
+    await ImageStorageService.instance.ensureInitialized();
+  } catch (e) {
+    debugPrint('原图目录初始化失败: $e');
+  }
 
   runApp(
     MultiProvider(
@@ -267,6 +277,9 @@ class LxaiApp extends StatelessWidget {
       //    就跳回聊天界面」（待办 #19）。统一先挂 SplashScreen：它在 initState 里
       //    自己判断开关和登录态，关了才零延迟跳到 Chat/Login。
       home: const SplashScreen(),
+      builder: (context, child) => ImageMigrationOverlay(
+        child: child ?? const SizedBox.shrink(),
+      ),
     );
   }
 }

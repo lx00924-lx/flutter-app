@@ -87,7 +87,7 @@ class MessageBubble extends StatelessWidget {
   }
 
   static ImageProvider? _getImageProvider(String att) {
-    final localPath = ImagePickerHelper.extractLocalPathFromAttachment(att);
+    final localPath = ImagePickerHelper.extractResolvedLocalPathFromAttachment(att);
     final isLocalFilePresent = localPath != null && localPath.isNotEmpty && File(localPath).existsSync();
     if (isLocalFilePresent) {
       return _imageProviderCache.putIfAbsent(localPath, () => FileImage(File(localPath)));
@@ -421,7 +421,7 @@ class MessageBubble extends StatelessWidget {
 
   /// 渲染单张图片附件（优先加载本地原图，原图被清理或不存在时优雅回显缩略图并标注状态）
   Widget _buildImageAttachmentWidget(BuildContext context, String att, bool hasImagesOnly, bool isUser) {
-    final localPath = ImagePickerHelper.extractLocalPathFromAttachment(att);
+    final localPath = ImagePickerHelper.extractResolvedLocalPathFromAttachment(att);
     final isLocalFilePresent = localPath != null && localPath.isNotEmpty && File(localPath).existsSync();
     final imgProvider = _getImageProvider(att);
 
@@ -507,7 +507,7 @@ class MessageBubble extends StatelessWidget {
 
           if (candidate == att) initialIndex = imageProviders.length;
           imageProviders.add(candidateProvider);
-          final candidatePath = ImagePickerHelper.extractLocalPathFromAttachment(candidate);
+          final candidatePath = ImagePickerHelper.extractResolvedLocalPathFromAttachment(candidate);
           localOriginalFlags.add(
             candidatePath != null &&
                 candidatePath.isNotEmpty &&
