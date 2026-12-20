@@ -240,6 +240,18 @@ class MusicLibraryService {
 
   static const _foldersKey = 'folders';
 
+  /// 默认文件夹（手机 Music + Music/lx、电脑系统音乐下 LxAI）只在首次升级/安装时
+  /// 自动导入一次；之后用户手动删歌不会被每次启动重新塞回来。
+  /// 设备级（和 `folders` / `tracks` 一样，不带账号后缀）。
+  static const _defaultFoldersSeededKey = 'defaultFoldersSeeded_v1';
+
+  bool get defaultFoldersSeeded => _box?.get(_defaultFoldersSeededKey) == true;
+
+  Future<void> markDefaultFoldersSeeded() async {
+    await init();
+    await _box?.put(_defaultFoldersSeededKey, true);
+  }
+
   List<String> loadFolders() {
     final value = _box?.get(_foldersKey);
     if (value is! List) return [];

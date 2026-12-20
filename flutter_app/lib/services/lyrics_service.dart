@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../models/music_track.dart';
 import 'music_cache_service.dart';
+import 'text_encoding_service.dart';
 
 /// 歌词里的一段「词块」。只有增强型 LRC（A2）才有逐字时间。
 class LyricWord {
@@ -164,7 +165,7 @@ class LyricsService {
 
     try {
       final bytes = await file.readAsBytes();
-      final text = _decodeBytes(bytes);
+      final text = await _decodeBytes(bytes);
       final lyrics = parse(text, sourcePath: path);
       _cache[track.id] = _CacheEntry(stamp: stamp, lyrics: lyrics);
       return lyrics;
@@ -229,8 +230,8 @@ class LyricsService {
   }
 
   /// 把一段 `.lrc` 字节解成文本（上传前的编码检查也走这里）。
-  /// 非 UTF-8 抛 [LyricsEncodingException]。
-  String decodeLrcBytes(Uint8List bytes) => _decodeBytes(bytes);
+  /// UTF-8 优先，失败后由平台解 GB18030；两者都失败抛 [LyricsEncodingException]。
+  Future<String> decodeLrcBytes(Uint8List bytes) => _decodeBytes(bytes);
 
   /// 直接把文本写进云端曲目的本地缓存（上传成功 / 「只在本设备使用」时用）。
   Future<bool> writeServerCache(MusicTrack track, String lrc) async {
@@ -272,15 +273,11 @@ class LyricsService {
   /// 把 LRC 字节解成文本。
   ///
   /// 先去掉 UTF-8 BOM（Windows 记事本存出来的都有，留着会让第一个 `[ti:]`
-  /// 标签解析不出来），再按**严格** UTF-8 解；解不动抛 [LyricsEncodingException]，
-  /// 由 [loadFor] 接住转成带 error 的空歌词（不会把播放页带崩）。
-  ///
-  /// ⚠️ **已知限制：GBK 编码的 LRC 不支持（#75）。** 国内歌词站确实有大量 GBK
-  /// 文件，但 `dart:convert` 只有 utf8/latin1/ascii，解 GBK 要引第三方码表包
-  /// （用户定过：引新依赖要先问）。2026-12-13 起不再用 `allowMalformed` 吞成一堆
-  /// `�`，改为明确报「不是 UTF-8」—— 宁可明确失败，不要静默假成功，
-  /// 用户把文件另存为 UTF-8 即可。真要支持 GBK 时在这里加一个解码分支。
-  String _decodeBytes(Uint8List bytes) {
+  /// 标签解析不出来），再按**严格** UTF-8 解；失败后按 GB18030 兜底（#75，
+  /// 2026-12-20：Dart 没码表，走平台自带编码库，不引第三方包）；两者都解不动
+  /// 才抛 [LyricsEncodingException]，由 [loadFor] 接住转成带 error 的空歌词
+  /// （不会把播放页带崩，也不会用 `allowMalformed` 吐一屏 `�`）。
+  Future<String> _decodeBytes(Uint8List bytes) async {
     var data = bytes;
     if (data.length >= 3 &&
         data[0] == 0xEF &&
@@ -291,9 +288,14 @@ class LyricsService {
     try {
       return utf8.decode(data);
     } on FormatException {
-      debugPrint('[lyrics] 不是合法 UTF-8（可能是 GBK），明确拒绝');
+      final gbk = await TextEncodingService.decodeGbkBytes(data);
+      if (gbk != null && gbk.isNotEmpty) {
+        debugPrint('[lyrics] 不是 UTF-8，已按 GBK/GB18030 解码');
+        return gbk;
+      }
+      debugPrint('[lyrics] 既不是合法 UTF-8 也不是 GBK，明确拒绝');
       throw const LyricsEncodingException(
-          '这个歌词文件不是 UTF-8 编码（可能是 GBK），暂时无法显示');
+          '这个歌词文件不是 UTF-8 或 GBK 编码，暂时无法显示');
     }
   }
 }
@@ -380,7 +382,8 @@ Lyrics parse(String raw, {String? sourcePath}) {
     return Lyrics(lines: const <LyricLine>[], sourcePath: sourcePath, title: title, artist: artist);
   }
 
-  // offset 是「正数让歌词提前」，所以要从每行时间上减掉。
+  // offset 是「正数让歌词提前」（LRC 规范/主流实现；#88 2026-12-20 复核不是 bug），
+  // 所以要从每行时间上减掉。
   final shift = offset;
   final lines = collected
       .map((r) => LyricLine(

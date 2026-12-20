@@ -484,7 +484,8 @@ class MusicApiService {
   ///
   /// 编码检查复用 [LyricsService.decodeLrcBytes]，不另写一套：播放时和上传时
   /// 对「什么算合法 LRC」的判断必须是同一份，否则会出现「能传上去但显示不了」。
-  /// 本批不做 GBK 兼容（#75，要引码表包），非 UTF-8 就是明确失败。
+  /// 2026-12-20：不是 UTF-8 时由 [LyricsService.decodeLrcBytes] 走平台 GBK 兜底；
+  /// 两者都不是才明确失败。
   Future<String?> uploadLyricsFile({
     required String userId,
     required String clientSessionId,
@@ -495,9 +496,9 @@ class MusicApiService {
     final String text;
     try {
       final bytes = await File(lrcPath).readAsBytes();
-      text = LyricsService.instance.decodeLrcBytes(bytes);
+      text = await LyricsService.instance.decodeLrcBytes(bytes);
     } on LyricsEncodingException {
-      return '不是 UTF-8';
+      return '不是 UTF-8 或 GBK 编码';
     } catch (e) {
       return '读取歌词文件失败：$e';
     }

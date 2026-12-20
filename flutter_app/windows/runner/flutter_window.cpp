@@ -78,6 +78,25 @@ std::wstring TrimWide(std::wstring value) {
   return value.substr(begin, end - begin);
 }
 
+// #75：GBK（GB18030 超集）歌词兜底解码。Dart 没有 GBK 码表，又不引第三方包，
+// 由 Windows 自带 API 解；非法字节返回空串（调用方当失败，不硬吐乱码）。
+std::string DecodeGbkBytes(const std::vector<uint8_t>& bytes) {
+  if (bytes.empty()) return std::string();
+  const char* src = reinterpret_cast<const char*>(bytes.data());
+  const int len = static_cast<int>(bytes.size());
+  // 54936 = GB18030（覆盖 GBK）；937/936 兼容子集但不含扩展
+  const UINT cp = 54936;
+  const int wide_len =
+      ::MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, src, len, nullptr, 0);
+  if (wide_len <= 0) return std::string();
+  std::wstring wide(static_cast<size_t>(wide_len), L'\0');
+  const int written = ::MultiByteToWideChar(
+      cp, MB_ERR_INVALID_CHARS, src, len, wide.data(), wide_len);
+  if (written <= 0) return std::string();
+  wide.resize(static_cast<size_t>(written));
+  return WideToUtf8(wide);
+}
+
 std::wstring LowerWide(std::wstring value) {
   for (auto& ch : value) {
     if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
@@ -236,6 +255,23 @@ bool FlutterWindow::OnCreate() {
         } else if (call.method_name() == "getSystemHttpProxy") {
           // 只给 App 内更新用（2026-12-20 选项 A），没开代理返回空串。
           result->Success(flutter::EncodableValue(ReadSystemHttpProxy()));
+        } else if (call.method_name() == "decodeGbkBytes") {
+          // #75：歌词 GBK/GB18030 兜底解码；参数 {bytes: Uint8List}，失败回 null。
+          std::string decoded;
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (args != nullptr) {
+            const auto it = args->find(flutter::EncodableValue("bytes"));
+            if (it != args->end()) {
+              const auto* bytes = std::get_if<std::vector<uint8_t>>(&it->second);
+              if (bytes != nullptr) decoded = DecodeGbkBytes(*bytes);
+            }
+          }
+          if (decoded.empty()) {
+            result->Success(flutter::EncodableValue());
+          } else {
+            result->Success(flutter::EncodableValue(decoded));
+          }
         } else {
           result->NotImplemented();
         }

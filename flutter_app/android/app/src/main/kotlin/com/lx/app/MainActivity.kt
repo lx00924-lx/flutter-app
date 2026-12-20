@@ -21,6 +21,9 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterEngineCache
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 
 class MainActivity: FlutterActivity() {
     private val CHANNEL = "com.lx.app/app_launcher"
@@ -433,6 +436,12 @@ class MainActivity: FlutterActivity() {
                 "getSystemHttpProxy" -> {
                     result.success(systemHttpProxyAddress())
                 }
+                // 歌词 GBK/GB18030 兜底解码（#75）：Dart 没有 GBK 码表，用系统自带
+                // 编码库解；只读字节，不写文件。失败返回 null，由 Dart 明确报错。
+                "decodeGbkBytes" -> {
+                    val bytes = call.argument<ByteArray>("bytes")
+                    result.success(if (bytes == null) null else decodeGbkBytes(bytes))
+                }
                 "requestNotificationPermission" -> {
                     val granted = requestNotificationPermissionIfNeeded()
                     result.success(granted)
@@ -621,6 +630,20 @@ class MainActivity: FlutterActivity() {
         val port = value.substring(sep + 1).toIntOrNull() ?: return null
         if (host.isEmpty() || host.any { it.isWhitespace() } || port !in 1..65535) return null
         return "$host:$port"
+    }
+
+    /** GBK 的超集 GB18030；遇到非法字节返回 null，不替调用方吞成乱码。 */
+    private fun decodeGbkBytes(bytes: ByteArray): String? {
+        if (bytes.isEmpty()) return null
+        return try {
+            Charset.forName("GB18030").newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString()
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /**

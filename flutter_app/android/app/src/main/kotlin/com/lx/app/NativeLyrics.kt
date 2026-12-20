@@ -11,6 +11,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.ByteBuffer
+import java.nio.charset.Charset
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.util.concurrent.Executors
@@ -74,7 +75,8 @@ object NativeLyricsParser {
 
     /**
      * 与 Dart parse 同义：兼容一行多个时间标签、增强型 LRC 的逐字标签、[offset:]。
-     * offset 沿用 Dart 当前口径「正数让歌词提前」（start - offset；#88 尚未改，不能单边改）。
+     * offset 与 Dart 口径一致：「正数让歌词提前」（start - offset）。
+     * 2026-12-20 复核 LRC 规范/主流实现后确认此方向正确（#88 不是 bug）。
      */
     fun parse(raw: String): NativeLyrics {
         var offsetMs = 0L
@@ -125,9 +127,9 @@ object NativeLyricsParser {
         if (!file.isFile) return null
         return try {
             val bytes = file.readBytes()
-            val raw = decodeUtf8Strict(bytes)
+            val raw = decodeUtf8Strict(bytes) ?: decodeGbk(bytes)
             if (raw == null) {
-                Log.w(TAG, "歌词不是合法 UTF-8，按 Dart 同规则拒绝：${file.path}")
+                Log.w(TAG, "歌词既不是合法 UTF-8 也不是 GBK，按 Dart 同规则拒绝：${file.path}")
                 NativeLyrics.EMPTY
             } else {
                 parse(raw)
@@ -138,7 +140,7 @@ object NativeLyricsParser {
         }
     }
 
-    /** 与 Dart `_decodeBytes` 一样先去 UTF-8 BOM，再严格解码；GBK 明确失败而不是乱码。 */
+    /** 与 Dart `_decodeBytes` 一样先去 UTF-8 BOM，再严格解码。 */
     private fun decodeUtf8Strict(bytes: ByteArray): String? {
         val start = if (bytes.size >= 3 &&
             bytes[0] == 0xEF.toByte() &&
@@ -151,6 +153,19 @@ object NativeLyricsParser {
         return try {
             decoder.decode(ByteBuffer.wrap(bytes, start, bytes.size - start)).toString()
         } catch (e: CharacterCodingException) {
+            null
+        }
+    }
+
+    /** #75：非 UTF-8 时按 GB18030（GBK 超集）兜底；解不动返回 null，不吐乱码。 */
+    private fun decodeGbk(bytes: ByteArray): String? {
+        return try {
+            Charset.forName("GB18030").newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString()
+        } catch (_: Exception) {
             null
         }
     }

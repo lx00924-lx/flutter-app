@@ -648,6 +648,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     }());
     // 「本地已有」索引：不阻塞启动（扫盘在慢盘上可能要几秒）。
     unawaited(_rebuildLocalIndex());
+    // 2026-12-20：手机默认添加 Music 与 Music/lx 两个文件夹、电脑默认添加系统
+    // 「音乐」下的 LxAI（只做一次，不阻塞启动）。
+    unawaited(_ensureDefaultFolders());
     // 恢复「上次在放的那首」，但**不自动播** —— 冷启动后应该是
     // 「停在它上面、按播放键才出声」，而不是清空成「暂无正在播放的音乐」。
     //
@@ -1746,7 +1749,11 @@ class MusicPlayerProvider extends ChangeNotifier {
       _indexRebuildTimer?.cancel();
       _indexRebuildTimer = Timer(const Duration(milliseconds: 150), () {
         _indexRebuildTimer = null;
-        if (!_disposed) unawaited(_rebuildLocalIndex());
+        if (!_disposed) {
+          unawaited(_rebuildLocalIndex());
+          // 刚下完的文件也在默认文件夹里 → 同步进本地曲库的文件夹分组。
+          unawaited(_importDownloadedFolder());
+        }
       });
       return;
     }
@@ -1757,6 +1764,62 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   Timer? _indexRebuildTimer;
+
+  /// 2026-12-20：首次启动把平台默认文件夹加入本地曲库。
+  ///
+  /// - Android：`Music`（旧下载/手动放入）与 `Music/lx`（新默认下载目录）
+  /// - Windows：系统「音乐」目录下的 `LxAI`（Known Folder，见 [_resolveDownloadDir]）
+  ///
+  /// 只执行一次（`defaultFoldersSeeded_v1`）：之后用户删掉的歌不会被重启重新
+  /// 导入。两个目录都记进 `folders`（本地已有索引也扫），存在的目录按
+  /// `importFolder` 递归导入（同文件按路径去重，不会重复）。
+  Future<void> _ensureDefaultFolders() async {
+    try {
+      if (kIsWeb) return;
+      if (!Platform.isAndroid && !Platform.isWindows) return;
+      if (_library.defaultFoldersSeeded) return;
+
+      final roots = <String>[];
+      if (Platform.isAndroid) {
+        roots.add(androidMusicRoot);
+        roots.add('$androidMusicRoot/lx');
+      } else {
+        roots.add(await _resolveDownloadDir());
+      }
+
+      var addedTotal = 0;
+      for (final root in roots) {
+        await _library.addFolder(root);
+        if (!Directory(root).existsSync()) continue;
+        final added = await _library.importFolder(root);
+        addedTotal += added.length;
+      }
+      await _library.markDefaultFoldersSeeded();
+      if (addedTotal > 0 && !_disposed) {
+        _tracks = _library.loadTracks();
+        notifyListeners();
+      }
+      if (!_disposed) unawaited(_rebuildLocalIndex());
+      debugPrint('[Music] 默认文件夹已加入：$roots（新增 $addedTotal 首）');
+    } catch (e) {
+      debugPrint('[Music] 默认文件夹加入失败: $e');
+    }
+  }
+
+  /// 下载完成后把下载目录里的新文件补进本地曲库（文件夹 Tab 能直接看到）。
+  Future<void> _importDownloadedFolder() async {
+    try {
+      final dir = await _resolveDownloadDir();
+      if (!Directory(dir).existsSync()) return;
+      final added = await _library.importFolder(dir);
+      if (added.isNotEmpty && !_disposed) {
+        _tracks = _library.loadTracks();
+        notifyListeners();
+      }
+    } catch (e) {
+      debugPrint('[Music] 下载目录导入本地曲库失败: $e');
+    }
+  }
 
   /// 已经为哪些下载任务安排过「下完立刻重建索引」，避免同一条反复触发。
   final Set<String> _indexDoneSeen = <String>{};
@@ -2695,7 +2758,7 @@ class MusicPlayerProvider extends ChangeNotifier {
         // 和服务端 256 KB 上限一致；本地也拦，防误选大文件。
         return (path: null, lrc: null, message: '歌词文件过大（超过 256 KB）');
       }
-      final lrc = LyricsService.instance.decodeLrcBytes(bytes);
+      final lrc = await LyricsService.instance.decodeLrcBytes(bytes);
       return (path: path, lrc: lrc, message: null);
     } on LyricsEncodingException catch (e) {
       return (path: null, lrc: null, message: e.message);
