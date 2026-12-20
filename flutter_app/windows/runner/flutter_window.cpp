@@ -1,6 +1,7 @@
 #include "flutter_window.h"
 
 #include <shlobj.h>
+#include <winreg.h>
 
 #include <optional>
 #include <string>
@@ -59,6 +60,114 @@ std::string WideToUtf8(const std::wstring& w) {
   WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
                       out.data(), n, nullptr, nullptr);
   return out;
+}
+
+std::wstring TrimWide(std::wstring value) {
+  size_t begin = 0;
+  while (begin < value.size() &&
+         (value[begin] == L' ' || value[begin] == L'\t' ||
+          value[begin] == L'\r' || value[begin] == L'\n')) {
+    ++begin;
+  }
+  size_t end = value.size();
+  while (end > begin &&
+         (value[end - 1] == L' ' || value[end - 1] == L'\t' ||
+          value[end - 1] == L'\r' || value[end - 1] == L'\n')) {
+    --end;
+  }
+  return value.substr(begin, end - begin);
+}
+
+std::wstring LowerWide(std::wstring value) {
+  for (auto& ch : value) {
+    if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+  }
+  return value;
+}
+
+// 读取 Windows 当前用户系统代理（只读，不改 Internet Settings）。
+//
+// 给 App 内「检查更新 / 下载更新包」用（2026-12-20 选项 A）：只有 GitHub 域名会
+// 用它，业务中继 / 本机服务保持 DIRECT。ProxyEnable=0 或只有 PAC / SOCKS 时返回
+// 空串，由 Dart 按直连处理；ProxyServer 可能是 "host:port" 或
+// "http=host:port;https=host:port;socks=..."，优先拿 https（更新全是 https）。
+std::string ReadSystemHttpProxy() {
+  HKEY key = nullptr;
+  const wchar_t* kInternetSettings =
+      L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+  if (::RegOpenKeyExW(HKEY_CURRENT_USER, kInternetSettings, 0, KEY_QUERY_VALUE, &key) !=
+      ERROR_SUCCESS) {
+    return std::string();
+  }
+  DWORD enabled = 0;
+  DWORD enabled_size = sizeof(enabled);
+  DWORD enabled_type = 0;
+  const LONG enable_r = ::RegQueryValueExW(
+      key, L"ProxyEnable", nullptr, &enabled_type,
+      reinterpret_cast<LPBYTE>(&enabled), &enabled_size);
+  if (enable_r != ERROR_SUCCESS || enabled_type != REG_DWORD || enabled == 0) {
+    ::RegCloseKey(key);
+    return std::string();
+  }
+
+  DWORD type = 0;
+  DWORD bytes = 0;
+  const LONG size_r = ::RegQueryValueExW(key, L"ProxyServer", nullptr, &type, nullptr, &bytes);
+  if (size_r != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+      bytes < sizeof(wchar_t)) {
+    ::RegCloseKey(key);
+    return std::string();
+  }
+  std::wstring raw(bytes / sizeof(wchar_t), L'\0');
+  DWORD read_bytes = bytes;
+  const LONG read_r = ::RegQueryValueExW(
+      key, L"ProxyServer", nullptr, &type,
+      reinterpret_cast<LPBYTE>(raw.data()), &read_bytes);
+  ::RegCloseKey(key);
+  if (read_r != ERROR_SUCCESS) return std::string();
+  while (!raw.empty() && raw.back() == L'\0') raw.pop_back();
+  raw = TrimWide(raw);
+  if (raw.empty()) return std::string();
+
+  std::wstring chosen;
+  if (raw.find(L'=') != std::wstring::npos) {
+    std::wstring http_val;
+    std::wstring https_val;
+    std::wstring first_val;
+    size_t start = 0;
+    while (start <= raw.size()) {
+      const size_t semi = raw.find(L';', start);
+      std::wstring part = raw.substr(
+          start, semi == std::wstring::npos ? std::wstring::npos : semi - start);
+      const size_t eq = part.find(L'=');
+      if (eq != std::wstring::npos) {
+        const std::wstring name = LowerWide(TrimWide(part.substr(0, eq)));
+        const std::wstring val = TrimWide(part.substr(eq + 1));
+        if (!val.empty() && first_val.empty()) first_val = val;
+        if (name == L"https") https_val = val;
+        else if (name == L"http") http_val = val;
+      } else {
+        const std::wstring val = TrimWide(part);
+        if (!val.empty() && first_val.empty()) first_val = val;
+      }
+      if (semi == std::wstring::npos) break;
+      start = semi + 1;
+    }
+    chosen = !https_val.empty() ? https_val : (!http_val.empty() ? http_val : first_val);
+  } else {
+    chosen = raw;
+  }
+  if (chosen.empty()) return std::string();
+  const std::wstring head = LowerWide(chosen);
+  if (head.rfind(L"http://", 0) == 0) {
+    chosen = chosen.substr(7);
+  } else if (head.rfind(L"https://", 0) == 0) {
+    chosen = chosen.substr(8);
+  } else if (head.rfind(L"socks", 0) == 0) {
+    // Dart HttpClient 的 PROXY 只接 HTTP CONNECT 代理，SOCKS 不能直接喂
+    return std::string();
+  }
+  return WideToUtf8(TrimWide(chosen));
 }
 
 }  // namespace
@@ -124,6 +233,9 @@ bool FlutterWindow::OnCreate() {
           } else {
             result->Success(flutter::EncodableValue(WideToUtf8(dir)));
           }
+        } else if (call.method_name() == "getSystemHttpProxy") {
+          // 只给 App 内更新用（2026-12-20 选项 A），没开代理返回空串。
+          result->Success(flutter::EncodableValue(ReadSystemHttpProxy()));
         } else {
           result->NotImplemented();
         }

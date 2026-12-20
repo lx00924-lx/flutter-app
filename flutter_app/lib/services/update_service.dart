@@ -55,7 +55,9 @@ class UpdateService {
         receiveTimeout: const Duration(seconds: 30),
       ),
     );
-    HttpClientHelper.configureProxy(dio);
+    // 2026-12-20 选项 A：只有更新检查/下载在 GitHub 域名上读系统 HTTP 代理，
+    // 其余请求（及 GitHub 之外的任何主机）仍 DIRECT，业务中继/模型不受影响。
+    HttpClientHelper.configureUpdateProxy(dio);
     return dio;
   }();
 
@@ -164,43 +166,66 @@ class UpdateService {
         await tempFile.delete();
       }
 
+      // 每次下载前重新读一次系统代理（代理可能刚开/刚关/换端口）。
+      await HttpClientHelper.refreshUpdateProxy();
+
       int lastNotificationTime = 0;
       int lastNotificationProgress = -1;
 
-      final response = await _dio.download(
-        downloadUrl,
-        tempPath,
-        cancelToken: _activeCancelToken,
-        onReceiveProgress: (received, total) {
-          if (total > 0) {
-            final progress = received / total;
-            downloadProgressNotifier.value = progress;
-            final receivedMb = (received / 1024 / 1024).toStringAsFixed(1);
-            final totalMb = (total / 1024 / 1024).toStringAsFixed(1);
-            final percentInt = (progress * 100).toInt();
+      Future<Response<dynamic>> downloadWithFallback() async {
+        final cancelToken = _activeCancelToken!;
+        Future<Response<dynamic>> run() => _dio.download(
+              downloadUrl,
+              tempPath,
+              cancelToken: cancelToken,
+              onReceiveProgress: (received, total) {
+                if (total > 0) {
+                  final progress = received / total;
+                  downloadProgressNotifier.value = progress;
+                  final receivedMb = (received / 1024 / 1024).toStringAsFixed(1);
+                  final totalMb = (total / 1024 / 1024).toStringAsFixed(1);
+                  final percentInt = (progress * 100).toInt();
 
-            downloadStatusNotifier.value = '$receivedMb MB / $totalMb MB ($percentInt%)';
+                  downloadStatusNotifier.value = '$receivedMb MB / $totalMb MB ($percentInt%)';
 
-            // 节流更新系统通知栏（至少间隔 350ms 或进度递增 ≥ 2%）
-            final now = DateTime.now().millisecondsSinceEpoch;
-            if (percentInt != lastNotificationProgress &&
-                (percentInt - lastNotificationProgress >= 2 || now - lastNotificationTime > 350)) {
-              lastNotificationTime = now;
-              lastNotificationProgress = percentInt;
+                  // 节流更新系统通知栏（至少间隔 350ms 或进度递增 ≥ 2%）
+                  final now = DateTime.now().millisecondsSinceEpoch;
+                  if (percentInt != lastNotificationProgress &&
+                      (percentInt - lastNotificationProgress >= 2 || now - lastNotificationTime > 350)) {
+                    lastNotificationTime = now;
+                    lastNotificationProgress = percentInt;
 
-              UrlLauncherHelper.showDownloadNotification(
-                progress: percentInt,
-                max: 100,
-                title: '正在下载 LxAI v${result.latestVersion}',
-                content: '$receivedMb MB / $totalMb MB ($percentInt%)',
-              );
-            }
-          } else {
-            final receivedMb = (received / 1024 / 1024).toStringAsFixed(1);
-            downloadStatusNotifier.value = '已下载 $receivedMb MB';
-          }
-        },
-      );
+                    UrlLauncherHelper.showDownloadNotification(
+                      progress: percentInt,
+                      max: 100,
+                      title: '正在下载 LxAI v${result.latestVersion}',
+                      content: '$receivedMb MB / $totalMb MB ($percentInt%)',
+                    );
+                  }
+                } else {
+                  final receivedMb = (received / 1024 / 1024).toStringAsFixed(1);
+                  downloadStatusNotifier.value = '已下载 $receivedMb MB';
+                }
+              },
+            );
+        try {
+          return await run();
+        } catch (e) {
+          // 代理不可用（没开、端口变了、节点断了）时回落直连一次；取消不重试。
+          if (cancelToken.isCancelled || !HttpClientHelper.hasUpdateProxy) rethrow;
+          debugPrint('[Update] 走系统代理下载失败，清理半成品后回落直连: $e');
+          HttpClientHelper.clearUpdateProxy();
+          try {
+            final partial = File(tempPath);
+            if (await partial.exists()) await partial.delete();
+          } catch (_) {}
+          downloadProgressNotifier.value = 0.0;
+          downloadStatusNotifier.value = '代理下载失败，正在尝试直连...';
+          return await run();
+        }
+      }
+
+      final response = await downloadWithFallback();
 
       if (response.statusCode == 200 || response.statusCode == 206) {
         // 下载完成，原子重命名为正式目标文件
@@ -251,8 +276,23 @@ class UpdateService {
     final repo = AppSettings.officialGithubRepo;
     final apiUrl = 'https://api.github.com/repos/$owner/$repo/releases/latest';
 
+    // 2026-12-20 选项 A：每次检查前刷新系统 HTTP 代理缓存；只有 GitHub 域名会走它。
+    await HttpClientHelper.refreshUpdateProxy();
+
     try {
-      final response = await _dio.get(apiUrl);
+      Future<Response<dynamic>> fetchRelease() async {
+        try {
+          return await _dio.get(apiUrl);
+        } catch (e) {
+          // 系统代理不可用则回落直连再试一次（取消/无代理时直接抛出给外层报错）。
+          if (!HttpClientHelper.hasUpdateProxy) rethrow;
+          debugPrint('[Update] 走系统代理检查失败，回落直连: $e');
+          HttpClientHelper.clearUpdateProxy();
+          return await _dio.get(apiUrl);
+        }
+      }
+
+      final response = await fetchRelease();
       if (response.statusCode != 200 || response.data == null) {
         return UpdateCheckResult(
           isSuccess: false,

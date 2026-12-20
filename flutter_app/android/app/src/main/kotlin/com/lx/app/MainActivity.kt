@@ -7,6 +7,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -426,6 +427,12 @@ class MainActivity: FlutterActivity() {
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
+                // 只给 App 内「检查更新 / 下载更新包」用（2026-12-20 选项 A）：
+                // Dart HttpClient 不会自己读 Android 的 Wi-Fi HTTP 代理，这里把系统当前
+                // 代理地址（host:port；没开返回 null）交出去，只命中 GitHub 域名才使用。
+                "getSystemHttpProxy" -> {
+                    result.success(systemHttpProxyAddress())
+                }
                 "requestNotificationPermission" -> {
                     val granted = requestNotificationPermissionIfNeeded()
                     result.success(granted)
@@ -567,6 +574,53 @@ class MainActivity: FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    /**
+     * 读取当前系统 HTTP 代理（只读，不改设置）。
+     *
+     * ① 先看当前活动网络（ConnectivityManager → LinkProperties.httpProxy）——
+     *    Wi‑Fi 设置里填的代理、部分代理工具设置的网络级代理走这里；
+     * ② 再兜底 Settings.Global 的 `http_proxy`（有些工具只改这个全局项）。
+     * 读不到/格式不对返回 null，由 Dart 侧按直连处理（读不到代理不该让更新失败）。
+     * 不限 Android 版本，现有 minSdk 24 上 API 均可用。
+     */
+    private fun systemHttpProxyAddress(): String? {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val network = cm?.activeNetwork
+            val proxyInfo = if (network != null) cm?.getLinkProperties(network)?.httpProxy else null
+            val host = proxyInfo?.host?.trim()
+            val port = proxyInfo?.port ?: 0
+            if (!host.isNullOrEmpty() && port in 1..65535) return "$host:$port"
+        } catch (_: Exception) {
+            // 某些 ROM 上拿 LinkProperties 可能抛 SecurityException；继续兜底
+        }
+        try {
+            return normalizeHttpProxyAddress(
+                Settings.Global.getString(contentResolver, "http_proxy")
+            )
+        } catch (_: Exception) {
+            return null
+        }
+    }
+
+    private fun normalizeHttpProxyAddress(raw: String?): String? {
+        var value = raw?.trim().orEmpty()
+        if (value.isEmpty()) return null
+        if (value.equals("null", true) || value.equals("direct", true) ||
+            value.equals("default", true) || value == ":0") return null
+        if (value.startsWith("http://", true)) value = value.substring(7)
+        else if (value.startsWith("https://", true)) value = value.substring(8)
+        val slash = value.indexOf('/')
+        if (slash >= 0) value = value.substring(0, slash)
+        value = value.trim()
+        val sep = value.lastIndexOf(':')
+        if (sep <= 0 || sep == value.length - 1) return null
+        val host = value.substring(0, sep).trim()
+        val port = value.substring(sep + 1).toIntOrNull() ?: return null
+        if (host.isEmpty() || host.any { it.isWhitespace() } || port !in 1..65535) return null
+        return "$host:$port"
     }
 
     /**
