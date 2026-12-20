@@ -370,6 +370,10 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
     if (contentDelta.isNotEmpty) answer.content += contentDelta;
+    if (contentDelta.isNotEmpty &&
+        settingsProvider.settings.autoSpeakResponse) {
+      TtsService.instance.feedResponseDelta(contentDelta);
+    }
     if (reasoningDelta.isNotEmpty) {
       answer.reasoningContent = (answer.reasoningContent ?? '') + reasoningDelta;
     }
@@ -1084,6 +1088,8 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     _cancelToken?.cancel('interrupted by user');
     _cancelToken = null;
     _isGenerating = false;
+    // 插话会开新一轮：旧朗读立即停，队列清空（新轮若开自动朗读会重新 begin）。
+    unawaited(TtsService.instance.stop());
 
     if (streaming != null) {
       final hasContent = streaming.content.trim().isNotEmpty ||
@@ -2162,6 +2168,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
           cancelToken: cancelToken,
         );
 
+        if (settingsProvider.settings.autoSpeakResponse) {
+          TtsService.instance.beginResponseStream(settingsProvider.settings);
+        }
         _streamSub = stream.listen(
           (chunk) {
             // 过期轮次的事件直接丢弃（插话后旧流可能还会吐 done/error）
@@ -2330,8 +2339,17 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
               final spokenText = doneAnswerId.isNotEmpty
                   ? (chunk['answerContent']?.toString() ?? '').trim()
                   : assistantMsg.content.trim();
-              if (settingsProvider.settings.autoSpeakResponse && spokenText.isNotEmpty) {
-                TtsService.instance.speak(spokenText, settingsProvider.settings);
+              if (settingsProvider.settings.autoSpeakResponse) {
+                final hasStream = TtsService.instance.streamHasInput;
+                if (doneAnswerId.isNotEmpty && hasStream) {
+                  // 回答气泡的增量已经边到边读；这里只把最后半句冲出来，不重读整段。
+                  TtsService.instance.finishResponseStream();
+                } else if (spokenText.isNotEmpty) {
+                  // 没走增量（如润色关闭、只有过程正文、或服务端只在 done 补全文）→ 回退整段读。
+                  TtsService.instance.speak(spokenText, settingsProvider.settings);
+                } else {
+                  TtsService.instance.stop();
+                }
               }
               return;
             }
@@ -2397,6 +2415,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
           cancelToken: cancelToken,
         );
 
+        if (settingsProvider.settings.autoSpeakResponse) {
+          TtsService.instance.beginResponseStream(settingsProvider.settings);
+        }
         _streamSub = stream.listen(
           (chunk) {
             if (chunk['done'] == true) {
@@ -2413,9 +2434,18 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
               _cancelToken = null;
               notifyListeners();
 
-              // 若开启了自动朗读，自动朗读本次回复内容
-              if (settingsProvider.settings.autoSpeakResponse && assistantMsg.content.trim().isNotEmpty) {
-                TtsService.instance.speak(assistantMsg.content.trim(), settingsProvider.settings);
+              // 若开启了自动朗读：流式时已逐句读的就收尾；没喂到内容则回退整段读。
+              if (settingsProvider.settings.autoSpeakResponse) {
+                if (TtsService.instance.streamHasInput) {
+                  TtsService.instance.finishResponseStream();
+                } else if (assistantMsg.content.trim().isNotEmpty) {
+                  TtsService.instance.speak(
+                    assistantMsg.content.trim(),
+                    settingsProvider.settings,
+                  );
+                } else {
+                  TtsService.instance.stop();
+                }
               }
 
               // 异步后台检测是否触发上下文滑动截断与自动摘要生成
@@ -2431,6 +2461,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
             }
             if (contentDelta.isNotEmpty) {
               assistantMsg.content += contentDelta;
+              if (settingsProvider.settings.autoSpeakResponse) {
+                TtsService.instance.feedResponseDelta(contentDelta);
+              }
             }
             notifyListeners();
           },
@@ -3006,6 +3039,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
           cancelToken: cancelToken,
         );
 
+        if (settingsProvider.settings.autoSpeakResponse) {
+          TtsService.instance.beginResponseStream(settingsProvider.settings);
+        }
         _streamSub = stream.listen(
           (chunk) {
             // 过期轮次的事件直接丢弃（插话后旧流可能还会吐 done/error）
@@ -3170,8 +3206,22 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
               _cancelToken = null;
               notifyListeners();
 
-              if (settingsProvider.settings.autoSpeakResponse && assistantMsg.content.trim().isNotEmpty) {
-                TtsService.instance.speak(assistantMsg.content.trim(), settingsProvider.settings);
+              final spokenText = doneAnswerId.isNotEmpty
+                  ? (chunk['answerContent']?.toString() ?? '').trim()
+                  : assistantMsg.content.trim();
+              if (settingsProvider.settings.autoSpeakResponse) {
+                if (doneAnswerId.isNotEmpty &&
+                    TtsService.instance.streamHasInput) {
+                  // 回答气泡的增量已边到边读；这里只冲最后半句。
+                  TtsService.instance.finishResponseStream();
+                } else if (spokenText.isNotEmpty) {
+                  TtsService.instance.speak(
+                    spokenText,
+                    settingsProvider.settings,
+                  );
+                } else {
+                  TtsService.instance.stop();
+                }
               }
               return;
             }
@@ -3235,6 +3285,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
           cancelToken: cancelToken,
         );
 
+        if (settingsProvider.settings.autoSpeakResponse) {
+          TtsService.instance.beginResponseStream(settingsProvider.settings);
+        }
         _streamSub = stream.listen(
           (chunk) {
             if (chunk['done'] == true) {
@@ -3251,8 +3304,17 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
               _cancelToken = null;
               notifyListeners();
 
-              if (settingsProvider.settings.autoSpeakResponse && assistantMsg.content.trim().isNotEmpty) {
-                TtsService.instance.speak(assistantMsg.content.trim(), settingsProvider.settings);
+              if (settingsProvider.settings.autoSpeakResponse) {
+                if (TtsService.instance.streamHasInput) {
+                  TtsService.instance.finishResponseStream();
+                } else if (assistantMsg.content.trim().isNotEmpty) {
+                  TtsService.instance.speak(
+                    assistantMsg.content.trim(),
+                    settingsProvider.settings,
+                  );
+                } else {
+                  TtsService.instance.stop();
+                }
               }
 
               _checkAndTriggerBackgroundSummary();
@@ -3267,6 +3329,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
             }
             if (contentDelta.isNotEmpty) {
               assistantMsg.content += contentDelta;
+              if (settingsProvider.settings.autoSpeakResponse) {
+                TtsService.instance.feedResponseDelta(contentDelta);
+              }
             }
             notifyListeners();
           },
@@ -3375,6 +3440,8 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     _streamSub?.cancel();
     _streamSub = null;
     _isGenerating = false;
+    // 停止生成时连同朗读队列一起停掉；否则点停止后还会把残留句子念完。
+    unawaited(TtsService.instance.stop());
     if (_messages.isNotEmpty && _messages.last.isStreaming) {
       _messages.last.isStreaming = false;
       // 手动停止也要把这一轮已经跑过的执行步骤固化下来：否则卡片里只剩思考、
