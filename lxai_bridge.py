@@ -3414,6 +3414,7 @@ _dsh_sync_state = {
     "last_seq": {},         # dsh sessionId -> 已处理到的 seq（含被压制跳过的）
     "suppress_until": {},   # dsh sessionId -> 压制到期时间（float("inf") = 派发中）
     "skip_to_latest": set(),  # 压制结束后需要把游标直接推到最新、不导入的会话
+    "was_running": set(),   # 上一轮 running=true 的会话：跑完那一轮还要再补拉一次事件
 }
 _DSH_SYNC_TASK = None
 
@@ -3563,7 +3564,10 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
         proj = ((it.get("projections") or {}).get("values") or {})
         title = str(proj.get("title") or "电脑端会话")
         prev_updated = state["seen_updated"].get(sid)
+        running = bool(it.get("running"))
+        was_running = sid in state["was_running"]
         mode = None
+        session_dirty = False
         if sid in state["skip_to_latest"]:
             mode = "cursor_only"
         elif prev_updated is None:
@@ -3572,8 +3576,19 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
                 mode = "cursor_only"
             else:
                 mode = "backfill"
+            session_dirty = True
         elif updated > prev_updated:
             mode = "incremental"
+            session_dirty = True
+        elif running or was_running:
+            # ⚠️ DSH 的 session/list.updatedAt 只在**新的用户输入**时变（实测：助手还在跑时
+            #    它一直停在用户那条消息的时间）。助手这一轮还在跑（running=true）或刚跑完
+            #    （上一轮 was_running），要靠 session/events 的 cursor 是否前进判断有没有新内容。
+            mode = "incremental"
+        if running:
+            state["was_running"].add(sid)
+        else:
+            state["was_running"].discard(sid)
         if mode is None:
             continue
 
@@ -3588,6 +3603,7 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
                     state["last_seq"][sid] = max(int(state["last_seq"].get(sid, -1)), cur)
                 state["seen_updated"][sid] = updated
                 state["skip_to_latest"].discard(sid)
+                state["was_running"].discard(sid)
                 continue
 
             if mode == "backfill":
@@ -3657,13 +3673,14 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
                 continue
             new_events = [ev for ev in collected if isinstance(ev.get("seq"), int) and ev["seq"] > last_seq]
             msgs = dsh_sync_messages_from_events(sid, new_events)
-            if msgs:
-                posted = await dsh_sync_post_import(server_base, token, [session_row], msgs)
+            if msgs or session_dirty:
+                posted = await dsh_sync_post_import(
+                    server_base, token, [session_row] if session_dirty else [], msgs
+                )
                 if not posted:
                     continue  # 没送达：游标不动，下一轮重试（消息 id 幂等）
+            if msgs:
                 print(f"\033[96m[DSH同步] 「{title[:20]}」新增 {len(msgs)} 条\033[0m")
-            else:
-                await dsh_sync_post_import(server_base, token, [session_row], [])
             state["seen_updated"][sid] = updated
             if hit_cap and collected:
                 first_kept = collected[0].get("seq")
