@@ -1208,8 +1208,10 @@ const MEDIA_MAX_BYTES = 30 * 1024 * 1024;
 const MEDIA_UNREFERENCED_GRACE_MS = 24 * 60 * 60 * 1000;
 const MEDIA_ID_IN_ATTACHMENT = /mediaId=([0-9a-f]{64})/g;
 
-/** 按文件头认图片类型 —— 不信任客户端报的 Content-Type。 */
-const sniffImageMime = (buf: Buffer): string => {
+/** 按文件头认图片类型 —— 不信任客户端报的 Content-Type。
+ *  名字带 Media 前缀：startServer 里已有一个同名的封面嗅探函数（返回 string|null），
+ *  同名会被它的函数声明遮蔽（踩过：垃圾字节被当合法图片存了下来）。 */
+const sniffMediaMime = (buf: Buffer): string => {
   if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
   if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
   if (
@@ -5925,7 +5927,7 @@ async function startServer() {
         const buf: Buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
         if (!buf.length) return res.status(400).json({ error: "EMPTY_MEDIA" });
         if (buf.length > MEDIA_MAX_BYTES) return res.status(413).json({ error: "MEDIA_TOO_LARGE" });
-        const mime = sniffImageMime(buf);
+        const mime = sniffMediaMime(buf);
         if (mime === "application/octet-stream") {
           return res.status(415).json({ error: "UNSUPPORTED_MEDIA_TYPE" });
         }
@@ -5964,7 +5966,7 @@ async function startServer() {
       const full = path.join(MEDIA_ORIGINALS_DIR, mediaId);
       try {
         const buf = await fs.readFile(full);
-        res.setHeader("Content-Type", sniffImageMime(buf));
+        res.setHeader("Content-Type", sniffMediaMime(buf));
         res.setHeader("Cache-Control", "private, max-age=86400");
         res.send(buf);
       } catch {
