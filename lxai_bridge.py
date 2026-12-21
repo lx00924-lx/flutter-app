@@ -239,6 +239,67 @@ def dsh_ws_connect(ws_url: str, **kwargs):
     return websockets.connect(ws_url, **kwargs)
 
 
+async def dsh_remote_rpc(harness_url: str, endpoint: str, args: dict, timeout: float = 6.0):
+    """
+    调用 DSH 0.3 的 HTTP unary Remote RPC（POST /api/<endpoint>）。
+
+    与旧版本地 WS 的 client-request 不同：0.3 的 unary 方法（如 session/create、
+    session/rename）由 Connection 的 /api FetchHandler 承载，请求体必须是
+    {type:"client-request", rpcId, method, payload:{args:{...}}}，响应是
+    {type:"server-response", rpcId, result:{ok:true,value}|{ok:false,error}}。
+    返回 (ok, value_or_error_message)。
+    """
+    harness_base = harness_url.rstrip("/")
+    url = f"{harness_base}/api/{endpoint}"
+    rpc_id = f"rpc_{endpoint.replace('/', '_')}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+    envelope = {
+        "type": "client-request",
+        "rpcId": rpc_id,
+        "method": endpoint,
+        "payload": {"args": args},
+    }
+    loop = asyncio.get_running_loop()
+
+    def do_post():
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(envelope, ensure_ascii=False).encode("utf-8"),
+            headers=dsh_headers(url, {"Content-Type": "application/json; charset=utf-8"}),
+            method="POST",
+        )
+        try:
+            with GLOBAL_HTTP_CLIENT.direct_opener.open(req, timeout=timeout) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as he:
+            try:
+                body = he.read().decode("utf-8", "replace")
+            except Exception:
+                body = ""
+            return he.code, body
+
+    try:
+        status, raw = await loop.run_in_executor(None, do_post)
+    except Exception as e:
+        return False, f"本地宿主无法连接（{e!r}）"
+
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return False, f"宿主返回非 JSON（HTTP {status}）: {raw[:200]}"
+    result = data.get("result") if isinstance(data, dict) else None
+    if isinstance(result, dict) and result.get("ok") is True:
+        return True, result.get("value")
+    err = result.get("error") if isinstance(result, dict) else None
+    if isinstance(err, dict):
+        code = str(err.get("code") or "")
+        msg = str(err.get("message") or "")
+        detail = f"{code}: {msg}".strip(": ")
+        return False, detail or f"宿主返回错误（HTTP {status}）"
+    if status != 200:
+        return False, f"宿主返回 HTTP {status}: {raw[:200]}"
+    return False, "宿主返回格式异常"
+
+
 def dsh_auth_status():
     """返回 (是否可用, 说明)，供启动自检打印。"""
     secret = _read_dsh_browser_session_secret()
@@ -2300,6 +2361,50 @@ async def create_dsh_session_explicit(harness_url: str, workspace: str = "", tit
     # 不再回退到本地并不存在的 "deepseek-agent"：留空表示用宿主的默认工作区
     target_ws = (workspace or "").strip()
 
+    # DSH 0.3：新建会话是 HTTP unary Remote RPC（POST /api/session/create），
+    # 请求体是 {type:"client-request", rpcId, method:"session/create", payload:{args:{request:{...}}}}；
+    # 旧的本地 WS session.create 在 0.3 已失效，只留给旧宿主兜底。
+    create_request = {"cwd": target_ws} if target_ws else {}
+    rpc_ok, rpc_val = await dsh_remote_rpc(
+        harness_url,
+        "session/create",
+        {"request": create_request},
+        timeout=6.0,
+    )
+    if rpc_ok and isinstance(rpc_val, dict) and rpc_val.get("sessionId"):
+        sid = str(rpc_val["sessionId"])
+        # session/create 不接受标题；用 0.3 的 session/rename 补上（失败不影响会话已创建）。
+        rename_ok, rename_val = await dsh_remote_rpc(
+            harness_url,
+            "session/rename",
+            {"request": {"sessionId": sid, "title": session_title}},
+            timeout=3.0,
+        )
+        if not rename_ok:
+            print(f"[create_session] 会话 {sid} 已创建但重命名失败: {rename_val}", flush=True)
+        session_info = {
+            "id": sid,
+            "sessionId": sid,
+            "title": session_title,
+            "workspace": target_ws,
+            "updatedAt": int(time.time() * 1000)
+        }
+        if rpc_val.get("agentPreset") is not None:
+            session_info["agentPreset"] = rpc_val.get("agentPreset")
+        LOCAL_SESSION_CACHE = [session_info] + [s for s in LOCAL_SESSION_CACHE if (s.get("sessionId") or s.get("id")) != sid]
+        return True, sid, session_info
+
+    legacy_allowed = True
+    if not rpc_ok:
+        rpc_msg = str(rpc_val or "")
+        print(f"[create_session] /api/session/create 失败: {rpc_msg}", flush=True)
+        # 只有宿主明显没有新接口或连不上时才试旧 WS；业务拒绝（workspace/cwd 不合法等）直接失败。
+        if "HTTP 404" not in rpc_msg and "无法连接" not in rpc_msg:
+            legacy_allowed = False
+    else:
+        print(f"[create_session] /api/session/create 未返回 sessionId: {rpc_val!r}", flush=True)
+        legacy_allowed = False
+
     # 只有在确实知道工作区时才带上它；留空则让宿主用默认工作区，
     # 避免拿一个空字符串（或以前那个并不存在的 deepseek-agent）去建会话。
     create_payloads = []
@@ -2338,8 +2443,8 @@ async def create_dsh_session_explicit(harness_url: str, workspace: str = "", tit
         "payload": {}
     })
 
-    # 首先通过本地 WebSocket 创建会话 (宿主 Local Cordis RPC 核心通道)
-    if HAS_WEBSOCKETS and not harness_base.startswith("https://"):
+    # 旧版宿主兜底：通过本地 WebSocket 创建会话（0.3 正常走上面的 /api/session/create）
+    if legacy_allowed and HAS_WEBSOCKETS and not harness_base.startswith("https://"):
         ws_probe_urls = [
             f"{harness_base.replace('http://', 'ws://')}/v1/agent",
             f"{harness_base.replace('http://', 'ws://')}/agent",
