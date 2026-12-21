@@ -9,6 +9,7 @@ import '../models/chat_message.dart';
 import '../models/chat_session.dart';
 import '../services/api_service.dart';
 import '../services/asr_service.dart';
+import '../services/media_sync_service.dart';
 import '../services/notification_service.dart';
 import '../services/storage_service.dart';
 import '../services/sync_service.dart';
@@ -516,6 +517,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         !_sameMessages(oldMessages, _messages)) {
       notifyListeners();
     }
+    _prefetchMediaForCurrentSession();
   }
 
   /// 断流后向电脑端"取回结果"：**分多次**，而不是打一枪就走。
@@ -1765,8 +1767,26 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
             !_sameMessages(oldMessages, _messages)) {
           notifyListeners();
         }
+        // #17：另一端发来的图片可能只带着 mediaId（本机还没原图），后台取回来
+        _prefetchMediaForCurrentSession();
       },
     );
+  }
+
+  /// #17 跨端原图：当前会话里带 mediaId 但本机还没原图文件的图片，后台取回；
+  /// 取到后刷新一次界面（气泡里的「原图」标记与查看器会自动用上本地文件）。
+  void _prefetchMediaForCurrentSession() {
+    final snapshot = List<ChatMessage>.from(_messages);
+    if (snapshot.isEmpty) return;
+    unawaited(MediaSyncService.instance
+        .prefetchForMessages(
+          snapshot,
+          userId: settingsProvider.syncUserId,
+          clientSessionId: settingsProvider.clientSessionId,
+        )
+        .then((changed) {
+      if (changed && !_isDisposed) notifyListeners();
+    }));
   }
 
   void createNewSession({String? title}) {
@@ -1832,6 +1852,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     _currentSession = session;
     _messages = _storage.getMessagesForSession(session.id);
     notifyListeners();
+    _prefetchMediaForCurrentSession();
     _silentSyncFromServer();
     // 切回一个还有轮次在跑的会话时，把服务端挂着的选择框/授权重新拉回来
     // （切走时本地清过，不主动拉它不会自己回来，任务会一直卡着等回答）。

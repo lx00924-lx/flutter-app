@@ -458,9 +458,9 @@ class ImagePickerHelper {
     if (source == null || source.trim().isEmpty) return null;
     try {
       String cleanBase64 = source.trim();
-      if (cleanBase64.contains('#localPath=')) {
-        cleanBase64 = cleanBase64.split('#localPath=').first;
-      }
+      // 附件串可能在 base64 后面挂任意个 # 片段（#localPath= / #mediaId=，#17 起）
+      final hashAt = cleanBase64.indexOf('#');
+      if (hashAt >= 0) cleanBase64 = cleanBase64.substring(0, hashAt);
       if (cleanBase64.contains(',')) {
         cleanBase64 = cleanBase64.split(',').last;
       }
@@ -474,13 +474,26 @@ class ImagePickerHelper {
 
   /// 解析附件字符串中的本地原图路径
   static String? extractLocalPathFromAttachment(String attachment) {
-    if (attachment.contains('#localPath=')) {
+    // 用正则截到下一个 # 为止：`#mediaId=` 会挂在 `#localPath=` 后面（#17）
+    final m = RegExp(r'#localPath=([^#]+)').firstMatch(attachment);
+    if (m != null) {
       try {
-        final encodedPath = attachment.split('#localPath=').last;
-        return Uri.decodeComponent(encodedPath);
+        return Uri.decodeComponent(m.group(1)!);
       } catch (_) {}
     }
     return null;
+  }
+
+  /// 解析附件串里挂的跨端原图 id（`#mediaId=<sha256>`，#17）。
+  static String? extractMediaIdFromAttachment(String attachment) {
+    final m = RegExp(r'#mediaId=([0-9a-f]{64})').firstMatch(attachment);
+    return m?.group(1);
+  }
+
+  /// 在附件串末尾挂上 mediaId（保留原来的缩略图与 localPath 片段不动）。
+  static String appendMediaIdToAttachment(String attachment, String mediaId) {
+    if (extractMediaIdFromAttachment(attachment) != null) return attachment;
+    return '$attachment#mediaId=$mediaId';
   }
 
   /// 解析附件里的本地原图路径，并兼容 #70 之前的旧路径。
@@ -490,7 +503,17 @@ class ImagePickerHelper {
   /// 存在、且新目录确实有同名文件时才换），调用方可以继续用 File.existsSync 判断。
   static String? extractResolvedLocalPathFromAttachment(String attachment) {
     final raw = extractLocalPathFromAttachment(attachment);
-    if (raw == null || raw.isEmpty) return raw;
-    return ImageStorageService.instance.resolveExistingPath(raw) ?? raw;
+    String? resolved = raw;
+    if (raw != null && raw.isNotEmpty) {
+      resolved = ImageStorageService.instance.resolveExistingPath(raw) ?? raw;
+      if (File(resolved).existsSync()) return resolved;
+    }
+    // #17：本机没有原图文件时，看按 mediaId 缓存的跨端原图在不在
+    final mediaId = extractMediaIdFromAttachment(attachment);
+    if (mediaId != null) {
+      final cached = ImageStorageService.instance.resolveMediaPathSync(mediaId);
+      if (cached != null) return cached;
+    }
+    return resolved;
   }
 }

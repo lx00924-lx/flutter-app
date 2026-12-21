@@ -1188,6 +1188,89 @@ const MEDIA_RETENTION_DAYS = Number((process.env.MEDIA_RETENTION_DAYS ?? "90").t
 /** 清理巡检间隔（6 小时）；首次在启动 60 秒后跑，避免和启动流程抢 IO。 */
 const RETENTION_SWEEP_MS = 6 * 60 * 60 * 1000;
 
+// ==================== #17 跨端原图（内容寻址） ====================
+//
+// 口径（2026-10-23 定、2026-12-22 实现）：
+//   · 聊天图片的**原图**存在服务器，按 mediaId = 原图字节的 sha256（hex）内容寻址；
+//     消息里的 attachments 仍是原来的字符串（缩略图 base64 + #localPath=...），
+//     只在末尾多挂一个 `#mediaId=<sha256>`。另一台设备靠它按需取回原图。
+//   · 文字 / 语音引用仍是完整快照（不动）；只有图片走 id。
+//   · 清理走**标记清除**：扫所有存活消息的 attachments 收集 mediaId，目录里没人引用
+//     且超过宽限期的文件才删。删消息 / 删会话 / 消息保留期清理之后各跑一次；
+//     宽限期（24h）是防"刚传完原图、消息还没写进库"的窗口期误删。
+//   · 原图放在 messages_media/originals/ 子目录：既有的 90 天媒体清理只扫
+//     UPLOADS_DIR 顶层的普通文件（stat.isFile 为 false 的目录会跳过），不会误删原图；
+//     原图什么时候删只由引用关系决定 —— 消息满 180 天被清掉后，没人引用的原图
+//     会在下一次清理时跟着消失，不会永久保存。
+const MEDIA_ORIGINALS_DIR = path.join(UPLOADS_DIR, "originals");
+const MEDIA_ID_PATTERN = /^[0-9a-f]{64}$/;
+const MEDIA_MAX_BYTES = 30 * 1024 * 1024;
+const MEDIA_UNREFERENCED_GRACE_MS = 24 * 60 * 60 * 1000;
+const MEDIA_ID_IN_ATTACHMENT = /mediaId=([0-9a-f]{64})/g;
+
+/** 按文件头认图片类型 —— 不信任客户端报的 Content-Type。 */
+const sniffImageMime = (buf: Buffer): string => {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  if (buf.length >= 6 && buf.subarray(0, 4).toString("ascii") === "GIF8") return "image/gif";
+  return "application/octet-stream";
+};
+
+/** 扫所有用户的存活消息，收集被引用的 mediaId。 */
+const collectReferencedMediaIds = (all: Record<string, any[]>): Set<string> => {
+  const ids = new Set<string>();
+  for (const list of Object.values(all || {})) {
+    if (!Array.isArray(list)) continue;
+    for (const m of list) {
+      const atts = m?.attachments;
+      if (!Array.isArray(atts)) continue;
+      for (const a of atts) {
+        if (typeof a !== "string") continue;
+        MEDIA_ID_IN_ATTACHMENT.lastIndex = 0;
+        let hit: RegExpExecArray | null;
+        while ((hit = MEDIA_ID_IN_ATTACHMENT.exec(a))) ids.add(hit[1]);
+      }
+    }
+  }
+  return ids;
+};
+
+/** 标记清除：删掉没有任何消息引用、且超过宽限期的原图文件。 */
+const sweepUnreferencedOriginals = async (opts?: { graceMs?: number }): Promise<number> => {
+  const graceMs = opts?.graceMs ?? MEDIA_UNREFERENCED_GRACE_MS;
+  let removed = 0;
+  try {
+    const referenced = collectReferencedMediaIds(await loadMessages());
+    const entries = await fs.readdir(MEDIA_ORIGINALS_DIR).catch(() => [] as string[]);
+    const now = Date.now();
+    for (const name of entries) {
+      if (!MEDIA_ID_PATTERN.test(name)) continue;
+      if (referenced.has(name)) continue;
+      const full = path.join(MEDIA_ORIGINALS_DIR, name);
+      try {
+        const stat = await fs.stat(full);
+        if (!stat.isFile()) continue;
+        if (now - stat.mtimeMs < graceMs) continue;
+        await fs.unlink(full);
+        removed++;
+      } catch {
+        /* 单个文件失败不影响整体 */
+      }
+    }
+    if (removed > 0) console.log(`[Media] 已清理 ${removed} 个无引用的原图`);
+  } catch (err: any) {
+    console.error("[Media] 原图清理失败:", err?.message ?? err);
+  }
+  return removed;
+};
+
 const retentionSweep = async (): Promise<void> => {
   const dayMs = 24 * 60 * 60 * 1000;
 
@@ -1217,6 +1300,9 @@ const retentionSweep = async (): Promise<void> => {
       console.error("[Retention] 消息清理失败:", err?.message ?? err);
     }
   }
+
+  // 1b) 消息清理后，按引用关系清掉没人要的原图（#17 标记清除）
+  await sweepUnreferencedOriginals();
 
   // 2) 媒体文件：按文件修改时间清理（图片 / 文件 / 语音）
   if (Number.isFinite(MEDIA_RETENTION_DAYS) && MEDIA_RETENTION_DAYS > 0) {
@@ -4854,6 +4940,8 @@ async function startServer() {
       io.to(`user_${userId}`).emit("message_deleted", messageId);
       // 与删会话同理：广播之外再落一条信号，让"当时不在线"的另一端也能收敛。
       await appendDeletionSignal(userId, String(messageId).trim(), "message");
+      // #17：消息删了以后，没被任何存活消息引用的原图交给标记清除（有 24h 宽限）
+      void sweepUnreferencedOriginals();
       res.json({ success: true });
     } catch (error) {
       console.error("Delete message error:", error);
@@ -4902,6 +4990,8 @@ async function startServer() {
       // 看到自己有的 id 就删本地。重复拉到是幂等的，信号 7 天后清理，
       // 不需要 ACK 也不需要墓碑参与会话表合并。
       await appendDeletionSignal(userId, cleanSessionId, "session");
+      // #17：会话连带的消息删完后，回收没人引用的原图
+      void sweepUnreferencedOriginals();
       res.json({ success: true });
     } catch (error) {
       console.error("Delete session error:", error);
@@ -5817,6 +5907,72 @@ async function startServer() {
       }
       console.error("[upload] 失败:", err?.message ?? err);
       res.status(500).json({ error: "上传失败" });
+    }
+  });
+
+  // ── #17 跨端原图：上传 / 下载（内容寻址，见文件上方 MEDIA_ORIGINALS_DIR 注释）──
+  //
+  // 上传：App 发**原始字节**（Content-Type: application/octet-stream），userId 走 query。
+  //       服务端算 sha256 当 mediaId；同内容重复上传是幂等的（已有就不再写盘）。
+  // 下载：GET /api/media/:mediaId?userId=...  —— 同样必须过 verifyUserIdentity。
+  app.post(
+    "/api/media/upload",
+    express.raw({ type: () => true, limit: MEDIA_MAX_BYTES }),
+    async (req: any, res: any) => {
+      try {
+        const claimed = String(req.query?.userId || req.headers["x-user-id"] || "").trim();
+        if (!(await verifyUserIdentity(req, res, claimed, "上传原图"))) return;
+        const buf: Buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (!buf.length) return res.status(400).json({ error: "EMPTY_MEDIA" });
+        if (buf.length > MEDIA_MAX_BYTES) return res.status(413).json({ error: "MEDIA_TOO_LARGE" });
+        const mime = sniffImageMime(buf);
+        if (mime === "application/octet-stream") {
+          return res.status(415).json({ error: "UNSUPPORTED_MEDIA_TYPE" });
+        }
+        const mediaId = createHash("sha256").update(buf).digest("hex");
+        await fs.mkdir(MEDIA_ORIGINALS_DIR, { recursive: true });
+        const target = path.join(MEDIA_ORIGINALS_DIR, mediaId);
+        try {
+          const st = await fs.stat(target).catch(() => null);
+          if (st && st.isFile() && st.size === buf.length) {
+            // 已有同内容：刷新 mtime，别让"重新上传"的图被宽限期清理当成陈旧文件
+            await fs.utimes(target, new Date(), new Date()).catch(() => {});
+          } else {
+            // 先写临时文件再 rename：避免半截文件被下载请求读到
+            const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+            await fs.writeFile(tmp, buf);
+            await fs.rename(tmp, target);
+          }
+        } catch (e: any) {
+          console.error("[Media] 原图写入失败:", e?.message ?? e);
+          return res.status(500).json({ error: "MEDIA_STORE_FAILED" });
+        }
+        res.json({ success: true, mediaId, size: buf.length, mime });
+      } catch (err: any) {
+        console.error("[Media] 上传异常:", err?.message ?? err);
+        res.status(500).json({ error: "MEDIA_UPLOAD_FAILED" });
+      }
+    },
+  );
+
+  app.get("/api/media/:mediaId", async (req: any, res: any) => {
+    try {
+      const claimed = String(req.query?.userId || req.headers["x-user-id"] || "").trim();
+      if (!(await verifyUserIdentity(req, res, claimed, "读取原图"))) return;
+      const mediaId = String(req.params.mediaId || "").toLowerCase();
+      if (!MEDIA_ID_PATTERN.test(mediaId)) return res.status(400).json({ error: "INVALID_MEDIA_ID" });
+      const full = path.join(MEDIA_ORIGINALS_DIR, mediaId);
+      try {
+        const buf = await fs.readFile(full);
+        res.setHeader("Content-Type", sniffImageMime(buf));
+        res.setHeader("Cache-Control", "private, max-age=86400");
+        res.send(buf);
+      } catch {
+        res.status(404).json({ error: "MEDIA_NOT_FOUND" });
+      }
+    } catch (err: any) {
+      console.error("[Media] 下载异常:", err?.message ?? err);
+      res.status(500).json({ error: "MEDIA_DOWNLOAD_FAILED" });
     }
   });
 
@@ -10061,6 +10217,7 @@ if %errorlevel% neq 0 (
           }
         });
         io.to(`user_${userId}`).emit("message_deleted", messageId);
+        void sweepUnreferencedOriginals();
       } catch (error) {
         console.error("Socket error deleting message:", error);
       }
@@ -10103,6 +10260,7 @@ if %errorlevel% neq 0 (
 
         console.log(`[Socket] Messages updated for user: ${userId}`);
         io.to(`user_${userId}`).emit("messages_updated", updatedUserMessages);
+        void sweepUnreferencedOriginals();
       } catch (error) {
         console.error("Socket error deleting messages range:", error);
       }

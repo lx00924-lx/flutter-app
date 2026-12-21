@@ -376,6 +376,14 @@ class ImageStorageService extends ChangeNotifier {
   ImageMigrationStatus _status = const ImageMigrationStatus();
   Future<void>? _inFlight;
 
+  // ── #17 跨端原图缓存：按 mediaId 命名（media_<sha256>.<ext>）──
+  //
+  // 存在同一份持久目录里（不是缓存目录，清缓存不会丢），文件名带 media_ 前缀，
+  // 和本机自己选图落盘的 raw_/gallery_ 文件互不冲突。
+  final Map<String, String> _mediaPathIndex = <String, String>{};
+  bool _mediaIndexLoaded = false;
+  static final RegExp _mediaIdPattern = RegExp(r'^[0-9a-f]{64}$');
+
   ImageMigrationStatus get status => _status;
   bool get isInitialized => _imagesDir != null;
 
@@ -383,6 +391,58 @@ class ImageStorageService extends ChangeNotifier {
     if (_imagesDir != null) return;
     final dir = await StoragePathService.instance.getImagesDirectory();
     _imagesDir = dir;
+  }
+
+  void _ensureMediaIndex() {
+    if (_mediaIndexLoaded) return;
+    final dir = _imagesDir;
+    if (dir == null) return;
+    _mediaIndexLoaded = true;
+    try {
+      for (final entity in dir.listSync()) {
+        if (entity is! File) continue;
+        final name = entity.path.split(Platform.pathSeparator).last;
+        if (!name.startsWith('media_')) continue;
+        final rest = name.substring(6);
+        final dot = rest.indexOf('.');
+        final id = dot < 0 ? rest : rest.substring(0, dot);
+        if (_mediaIdPattern.hasMatch(id)) _mediaPathIndex[id] = entity.path;
+      }
+    } catch (_) {}
+  }
+
+  /// 本地是否已经有这张跨端原图；有就返回路径（同步，UI 构建时可用）。
+  String? resolveMediaPathSync(String mediaId) {
+    _ensureMediaIndex();
+    final path = _mediaPathIndex[mediaId];
+    if (path == null) return null;
+    if (File(path).existsSync()) return path;
+    _mediaPathIndex.remove(mediaId);
+    return null;
+  }
+
+  /// 保存下载回来的原图，按字节头选扩展名。
+  Future<String?> saveMediaBytes(String mediaId, Uint8List bytes) async {
+    await ensureInitialized();
+    final dir = _imagesDir;
+    if (dir == null) return null;
+    _ensureMediaIndex();
+    final path = '${dir.path}${Platform.pathSeparator}media_$mediaId${_imageExtFromMagic(bytes)}';
+    await File(path).writeAsBytes(bytes, flush: true);
+    _mediaPathIndex[mediaId] = path;
+    return path;
+  }
+
+  static String _imageExtFromMagic(Uint8List b) {
+    if (b.length >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff) return '.jpg';
+    if (b.length >= 8 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4e && b[3] == 0x47) return '.png';
+    if (b.length >= 12 &&
+        b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 &&
+        b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50) {
+      return '.webp';
+    }
+    if (b.length >= 6 && b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x38) return '.gif';
+    return '.img';
   }
 
   /// 当前生效的原图目录（只应在 ensureInitialized 之后调用）。

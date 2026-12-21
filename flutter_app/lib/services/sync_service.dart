@@ -11,6 +11,7 @@ import '../config/app_config.dart';
 import '../models/chat_message.dart';
 import '../models/chat_session.dart';
 import '../utils/http_client_helper.dart';
+import '../utils/image_picker_helper.dart';
 import 'storage_service.dart';
 import 'sync_debug.dart';
 
@@ -1171,6 +1172,8 @@ class SyncService {
           await storage.saveSession(match);
         }
       }
+      // #17：消息先带着缩略图上云（不卡发送），原图在后台补传；传完会再推一次带 mediaId 的版本
+      unawaited(_uploadPendingOriginals(messages, cleanUserId, clientSessionId));
       return true;
     } catch (e) {
       _checkAndTriggerForceLogout(e);
@@ -1178,6 +1181,94 @@ class SyncService {
       // 关键：以前这里只打一行日志，消息就永远上不了云。现在记下来，同步时补推。
       await StorageService.instance.addPendingPushMessageIds(pushIds);
       return false;
+    }
+  }
+
+  // ==================== #17 跨端原图：上传 / 下载 ====================
+  //
+  // 消息里的图片附件串仍是「缩略图 base64#localPath=...#mediaId=<sha256>」：
+  //   · 上传：pushMessages 成功后，后台把本机还存在的原图字节 POST /api/media/upload，
+  //     拿到 mediaId 挂回附件串、落盘、再推一次这条消息（另一台设备就能按 id 取原图）。
+  //     上传失败不阻塞消息本身，只保留缩略图，10 分钟冷却后下次推送再试。
+  //   · 下载：另一台设备看到带 mediaId 但本机没有原图文件的附件时，由
+  //     MediaSyncService 调到 fetchMediaOriginal → 存进持久 images 目录（media_<id>.<ext>）。
+  static final RegExp _mediaIdPattern = RegExp(r'^[0-9a-f]{64}$');
+  final Map<String, DateTime> _mediaUploadAttemptAt = <String, DateTime>{};
+
+  Future<void> _uploadPendingOriginals(
+    List<ChatMessage> messages,
+    String userId,
+    String? clientSessionId,
+  ) async {
+    for (final m in messages) {
+      final atts = m.attachments;
+      if (atts == null || atts.isEmpty) continue;
+      for (var i = 0; i < atts.length; i++) {
+        final att = atts[i];
+        if (!att.startsWith('data:image/')) continue;
+        if (ImagePickerHelper.extractMediaIdFromAttachment(att) != null) continue;
+        final key = '${m.id}:$i';
+        final last = _mediaUploadAttemptAt[key];
+        if (last != null && DateTime.now().difference(last) < const Duration(minutes: 10)) continue;
+        final path = ImagePickerHelper.extractResolvedLocalPathFromAttachment(att);
+        if (path == null || path.isEmpty) continue;
+        final file = File(path);
+        if (!file.existsSync()) continue;
+        final size = file.lengthSync();
+        if (size <= 0 || size > 25 * 1024 * 1024) continue;
+        _mediaUploadAttemptAt[key] = DateTime.now();
+        try {
+          final bytes = await file.readAsBytes();
+          final resp = await _dio.post(
+            '$serverBaseUrl/api/media/upload',
+            queryParameters: {'userId': userId},
+            data: bytes,
+            options: Options(
+              headers: {
+                ...?_createOptions(userId: userId, clientSessionId: clientSessionId).headers,
+                'content-type': 'application/octet-stream',
+              },
+              contentType: 'application/octet-stream',
+              sendTimeout: const Duration(minutes: 2),
+              receiveTimeout: const Duration(minutes: 2),
+            ),
+          );
+          final mediaId = resp.data is Map ? resp.data['mediaId']?.toString() : null;
+          if (mediaId == null || !_mediaIdPattern.hasMatch(mediaId)) continue;
+          atts[i] = ImagePickerHelper.appendMediaIdToAttachment(att, mediaId);
+          await StorageService.instance.saveMessage(m);
+          // 再推一次：这一版附件串带着 mediaId，另一台设备才能取到原图
+          await pushMessages(userId: userId, messages: [m], clientSessionId: clientSessionId);
+        } catch (e) {
+          debugPrint('[SyncService] 原图上传失败（保留缩略图，稍后重试）: $e');
+        }
+      }
+    }
+  }
+
+  /// 按 mediaId 取回原图字节（#17）。失败返回 null，调用方保留缩略图显示。
+  Future<Uint8List?> fetchMediaOriginal({
+    required String userId,
+    required String clientSessionId,
+    required String mediaId,
+  }) async {
+    if (!_mediaIdPattern.hasMatch(mediaId)) return null;
+    try {
+      final resp = await _dio.get<List<int>>(
+        '$serverBaseUrl/api/media/$mediaId',
+        queryParameters: {'userId': userId},
+        options: Options(
+          responseType: ResponseType.bytes,
+          headers: _createOptions(userId: userId, clientSessionId: clientSessionId).headers,
+          receiveTimeout: const Duration(minutes: 2),
+        ),
+      );
+      final data = resp.data;
+      if (data == null || data.isEmpty) return null;
+      return data is Uint8List ? data : Uint8List.fromList(data);
+    } catch (e) {
+      debugPrint('[SyncService] 取原图失败: $e');
+      return null;
     }
   }
 
