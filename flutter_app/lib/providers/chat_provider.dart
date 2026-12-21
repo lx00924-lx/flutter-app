@@ -1789,6 +1789,28 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     }));
   }
 
+  /// #7：电脑端 DSH 会话同步过来后在 App 里叫 `dsh:<dshSessionId>`。
+  bool _isDshMirrorSession(String? sessionId) =>
+      sessionId != null && sessionId.startsWith('dsh:') && sessionId.length > 4;
+
+  /// #7：在镜像会话里发消息时，agentSessionId 用镜像的真实 DSH 会话 id（续写它），
+  /// 其它会话仍用设置里选的目标会话。
+  String _effectiveAgentSessionId() {
+    final cur = _currentSession?.id ?? '';
+    if (_isDshMirrorSession(cur)) return cur.substring(4);
+    return settingsProvider.settings.targetSessionId;
+  }
+
+  /// #7：镜像会话带着电脑端会话的工作目录；没有就用设置里选的工作区。
+  String _effectiveAgentWorkspace() {
+    final cur = _currentSession;
+    if (_isDshMirrorSession(cur?.id)) {
+      final ws = (cur?.workspace ?? '').trim();
+      if (ws.isNotEmpty) return ws;
+    }
+    return settingsProvider.settings.targetWorkspace;
+  }
+
   void createNewSession({String? title}) {
     final newSession = ChatSession(
       id: const Uuid().v4(),
@@ -2111,7 +2133,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       await _storage.saveSession(_currentSession!);
     }
 
-    final isAgentMode = settingsProvider.settings.defaultAgentMode;
+    // #7：`dsh:` 开头的会话是电脑端 DSH 会话的镜像 —— 在里面发消息一律走 Agent 模式，
+    // 续写对应的 DSH 会话（否则普通 API 模式的回复会被塞进这个镜像会话里，两边对不上）。
+    final isAgentMode = settingsProvider.settings.defaultAgentMode || _isDshMirrorSession(_currentSession?.id);
     // 开新一轮：清空上一轮的思考/步骤缓冲（也含被插话打断的半截）
     _resetTurnTrace();
     final assistantMsg = ChatMessage(
@@ -2143,8 +2167,8 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       'agentMode': isAgentMode,
       'agentToken': settingsProvider.settings.harnessToken,
       'agentHarnessUrl': settingsProvider.settings.harnessServiceUrl,
-      'agentWorkspace': settingsProvider.settings.targetWorkspace,
-      'agentSessionId': settingsProvider.settings.targetSessionId,
+      'agentWorkspace': _effectiveAgentWorkspace(),
+      'agentSessionId': _effectiveAgentSessionId(),
       'agentReasoningEffort': settingsProvider.settings.agentReasoningEffort,
       'agentPermission': settingsProvider.settings.agentPermission,
       'agentModel': settingsProvider.settings.agentModel,
@@ -2606,8 +2630,8 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         'agentMode': settingsProvider.settings.defaultAgentMode,
         'agentToken': settingsProvider.settings.harnessToken,
         'agentHarnessUrl': settingsProvider.settings.harnessServiceUrl,
-        'agentWorkspace': settingsProvider.settings.targetWorkspace,
-        'agentSessionId': settingsProvider.settings.targetSessionId,
+        'agentWorkspace': _effectiveAgentWorkspace(),
+        'agentSessionId': _effectiveAgentSessionId(),
       },
     );
 
@@ -3019,8 +3043,8 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       'agentMode': isAgentMode,
       'agentToken': settingsProvider.settings.harnessToken,
       'agentHarnessUrl': settingsProvider.settings.harnessServiceUrl,
-      'agentWorkspace': settingsProvider.settings.targetWorkspace,
-      'agentSessionId': settingsProvider.settings.targetSessionId,
+      'agentWorkspace': _effectiveAgentWorkspace(),
+      'agentSessionId': _effectiveAgentSessionId(),
       'agentReasoningEffort': settingsProvider.settings.agentReasoningEffort,
       'agentPermission': settingsProvider.settings.agentPermission,
       'agentModel': settingsProvider.settings.agentModel,

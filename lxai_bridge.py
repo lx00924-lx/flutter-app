@@ -3093,6 +3093,8 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
         # ⚠️ 以前这里**根本没有 images** —— 中继明明把图下发下来了，桥接却当它不存在，
         #    于是"App 发了图、宿主完全不知道"。三处（中继 → 桥接 → 插件）缺一不可。
         images = task_data.get("images") or []
+        # #7：这一轮是 App 发起的 —— 同步循环先别导入这个会话，结果由 App 自己收
+        dsh_sync_note_dispatch(session_id, True)
 
         print(f"\n\033[94m[收到任务] TaskID: {task_id} | 工作区: {target_ws} | 图片: {len(images)} 张 | 提示词: {prompt[:40]}...\033[0m")
         steps_collected = []
@@ -3160,6 +3162,7 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
             await on_step(f"❌ 任务发生未捕获异常: {task_err}")
         finally:
             ACTIVE_SESSION_REGISTRY.pop(task_id, None)
+            dsh_sync_note_dispatch(session_id, False)
 
         status_tag = "✓ 任务完成" if success else "✗ 任务异常"
         color = "\033[92m" if success else "\033[91m"
@@ -3383,6 +3386,315 @@ async def poll_device_auth_token(server_base: str, session_code: str, timeout_se
         await asyncio.sleep(1.8)
     return None, "timeout"
 
+# ==================== #7 电脑端 DSH 对话同步到 App ====================
+#
+# DSH 0.3 提供 HTTP unary Remote RPC：session/list（会话摘要，含标题 / updatedAt）、
+# session/events（按会话读事件页，可 beforeSeq 往回翻）。没有全局的"新消息"推送流，
+# 所以这里每 DSH_SYNC_POLL_SECONDS 秒轮询一次 session/list，发现某个顶层会话的
+# updatedAt 变了，就用 session/events 拉 seq 游标之后的新事件：
+#   · 只要 source.kind == "user" 的用户消息（time-context / model-selection /
+#     plugin:* 这些注入块全部跳过）；助手只取 assistant/message 里的 text 块
+#     （reasoning / tool-call 不导入）。
+#   · 转成 App 的 ChatMessage 形状 POST 到中继 /api/agent/import-dsh；App 侧会话 id 是
+#     `dsh:<dshSessionId>`，消息 id 是 `dsh:<dshSessionId>:<seq>`（幂等）。
+#   · 首次启动：最近 7 天有活动的会话回填最近 DSH_SYNC_BACKFILL_MAX_MESSAGES 条；
+#     更老的会话只把游标记到当前位置，不灌一堆旧消息进 App。
+#   · 桥接自己往某个会话派任务（App 发起的 run_agent）时，那一轮 App 自己会收结果：
+#     dsh_sync_note_dispatch() 在派发期间压制该会话的导入，结束后把游标直接推到最新，
+#     避免同一条消息在 App 里出现两份。
+DSH_SYNC_POLL_SECONDS = 2.5
+DSH_SYNC_BACKFILL_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
+DSH_SYNC_BACKFILL_MAX_MESSAGES = 30
+DSH_SYNC_MAX_PAGES_PER_TICK = 6
+DSH_SYNC_EVENT_PAGE_MESSAGES = 60
+
+_dsh_sync_state = {
+    "initialized": False,
+    "seen_updated": {},     # dsh sessionId -> 上次看到的 updatedAt(ms)
+    "last_seq": {},         # dsh sessionId -> 已处理到的 seq（含被压制跳过的）
+    "suppress_until": {},   # dsh sessionId -> 压制到期时间（float("inf") = 派发中）
+    "skip_to_latest": set(),  # 压制结束后需要把游标直接推到最新、不导入的会话
+}
+_DSH_SYNC_TASK = None
+
+
+def dsh_sync_note_dispatch(session_id, active: bool):
+    """桥接自己在向某个 DSH 会话派任务时调用，防止同步循环把这一轮再导入一遍。"""
+    sid = str(session_id or "").strip()
+    if not sid or sid == "default_session":
+        return
+    if active:
+        _dsh_sync_state["suppress_until"][sid] = float("inf")
+    else:
+        _dsh_sync_state["suppress_until"][sid] = time.time() + 3.0
+
+
+def dsh_sync_text_of_content(content) -> str:
+    """把 DSH 消息的 content 块数组里的 text 块拼成正文（其它块一律忽略）。"""
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "text":
+            t = block.get("text")
+            if isinstance(t, str) and t.strip():
+                parts.append(t.strip())
+    return "\n\n".join(parts).strip()
+
+
+def dsh_sync_messages_from_events(session_id: str, events: list) -> list:
+    """DSH 事件 → App 消息。只留 source.kind=='user' 的用户消息与助手的 text 正文。"""
+    out = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        etype = ev.get("type")
+        seq = ev.get("seq")
+        if not isinstance(seq, int):
+            continue
+        data = ev.get("data") or {}
+        if not isinstance(data, dict):
+            continue
+        role = None
+        text = ""
+        if etype == "user/message":
+            src = data.get("source") or {}
+            if isinstance(src, dict) and src.get("kind") == "user":
+                text = dsh_sync_text_of_content(data.get("content"))
+                role = "user"
+        elif etype == "assistant/message":
+            msg = data.get("message") or {}
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                text = dsh_sync_text_of_content(msg.get("content"))
+                role = "assistant"
+        if not role or not text:
+            continue
+        ts = ev.get("time")
+        if isinstance(ts, (int, float)) and ts > 0:
+            created = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ts / 1000.0)) + ".%03dZ" % (int(ts) % 1000)
+        else:
+            created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        out.append({
+            "id": f"dsh:{session_id}:{seq}",
+            "sessionId": session_id,
+            "role": role,
+            "content": text,
+            "createdAt": created,
+        })
+    return out
+
+
+async def dsh_sync_fetch_events(harness_url: str, session_id: str, max_messages: int, before_seq=None):
+    """读一页 session/events；失败返回 None。"""
+    req = {
+        "address": {"kind": "session", "sessionId": session_id},
+        "maxMessages": int(max_messages),
+    }
+    if before_seq is not None:
+        req["beforeSeq"] = int(before_seq)
+    ok, val = await dsh_remote_rpc(harness_url, "session/events", {"request": req}, timeout=12.0)
+    if not ok or not isinstance(val, dict):
+        return None
+    return val
+
+
+def dsh_sync_collect_records(page: dict) -> list:
+    """把一页里的 records 摊平成事件列表（保持原顺序）。"""
+    out = []
+    for r in (page.get("records") or []):
+        if isinstance(r, dict) and r.get("type") == "event" and isinstance(r.get("event"), dict):
+            out.append(r["event"])
+    return out
+
+
+async def dsh_sync_post_import(server_base: str, token: str, sessions: list, messages: list) -> bool:
+    if not sessions and not messages:
+        return True
+    url = f"{server_base}/api/agent/import-dsh"
+    loop = asyncio.get_running_loop()
+    try:
+        status, body = await loop.run_in_executor(
+            None,
+            lambda: http_post_json_ex(url, {"token": token, "sessions": sessions, "messages": messages}, timeout=25),
+        )
+    except Exception as e:
+        print(f"\033[93m[DSH同步] 导入请求失败（网络）: {e!r}\033[0m")
+        return False
+    if status == 200:
+        return True
+    hint = body.get("error") if isinstance(body, dict) else str(body)[:120]
+    print(f"\033[93m[DSH同步] 导入被拒 HTTP {status}: {hint}\033[0m")
+    return False
+
+
+async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
+    """一轮同步：session/list 发现变化 → session/events 拉新事件 → 导入中继。"""
+    state = _dsh_sync_state
+    ok, val = await dsh_remote_rpc(harness_url, "session/list", {"_request": {}}, timeout=8.0)
+    if not ok or not isinstance(val, dict):
+        return
+    items = val.get("items") or []
+    now = time.time()
+
+    # 压制到期的会话 → 下一轮把游标直接推到最新（派发期间那几轮由 App 自己收，不导入）
+    for sid in list(state["suppress_until"].keys()):
+        until = state["suppress_until"].get(sid, 0)
+        if isinstance(until, (int, float)) and until > now:
+            continue
+        state["suppress_until"].pop(sid, None)
+        state["skip_to_latest"].add(sid)
+
+    first_run = not state["initialized"]
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        sid = str(it.get("sessionId") or "").strip()
+        if not sid:
+            continue
+        if it.get("parentSessionId") or it.get("origin") in ("subagent", "side"):
+            continue  # 子代理 / 旁支会话不是用户在电脑端的对话
+        if it.get("blank"):
+            continue
+        if sid in state["suppress_until"]:
+            continue  # 桥接正在替 App 跑这个会话，等跑完再说
+        updated = it.get("updatedAt") or 0
+        proj = ((it.get("projections") or {}).get("values") or {})
+        title = str(proj.get("title") or "电脑端会话")
+        prev_updated = state["seen_updated"].get(sid)
+        mode = None
+        if sid in state["skip_to_latest"]:
+            mode = "cursor_only"
+        elif prev_updated is None:
+            # 第一次见：首次启动时只回填最近的；之后新建的会话从开头（能翻到多少算多少）
+            if first_run and (now * 1000 - updated > DSH_SYNC_BACKFILL_WINDOW_MS):
+                mode = "cursor_only"
+            else:
+                mode = "backfill"
+        elif updated > prev_updated:
+            mode = "incremental"
+        if mode is None:
+            continue
+
+        session_row = {"id": sid, "title": title, "updatedAt": updated, "cwd": it.get("cwd") or ""}
+        try:
+            if mode == "cursor_only":
+                page = await dsh_sync_fetch_events(harness_url, sid, 1)
+                if page is None:
+                    continue
+                cur = page.get("cursor")
+                if isinstance(cur, int):
+                    state["last_seq"][sid] = max(int(state["last_seq"].get(sid, -1)), cur)
+                state["seen_updated"][sid] = updated
+                state["skip_to_latest"].discard(sid)
+                continue
+
+            if mode == "backfill":
+                pages = []
+                before = None
+                cursor = None
+                for _ in range(DSH_SYNC_MAX_PAGES_PER_TICK):
+                    page = await dsh_sync_fetch_events(harness_url, sid, DSH_SYNC_EVENT_PAGE_MESSAGES, before_seq=before)
+                    if page is None:
+                        break
+                    if cursor is None and isinstance(page.get("cursor"), int):
+                        cursor = page.get("cursor")
+                    recs = dsh_sync_collect_records(page)
+                    if not recs:
+                        break
+                    pages.insert(0, recs)
+                    if not page.get("hasMore"):
+                        break
+                    first_seq = recs[0].get("seq")
+                    if not isinstance(first_seq, int) or first_seq <= 0:
+                        break
+                    before = first_seq
+                if cursor is None:
+                    continue
+                events = [ev for recs in pages for ev in recs]
+                msgs = dsh_sync_messages_from_events(sid, events)
+                msgs = msgs[-DSH_SYNC_BACKFILL_MAX_MESSAGES:]
+                await dsh_sync_post_import(server_base, token, [session_row], msgs)
+                state["last_seq"][sid] = cursor
+                state["seen_updated"][sid] = updated
+                if msgs:
+                    print(f"\033[96m[DSH同步] 回填「{title[:20]}」{len(msgs)} 条\033[0m")
+                continue
+
+            # incremental：从最新一页往回翻，直到盖住 last_seq（或翻页上限）
+            last_seq = int(state["last_seq"].get(sid, -1))
+            collected = []
+            before = None
+            cursor = None
+            covered = False
+            hit_cap = False
+            for i in range(DSH_SYNC_MAX_PAGES_PER_TICK):
+                page = await dsh_sync_fetch_events(harness_url, sid, DSH_SYNC_EVENT_PAGE_MESSAGES, before_seq=before)
+                if page is None:
+                    break
+                if cursor is None and isinstance(page.get("cursor"), int):
+                    cursor = page.get("cursor")
+                recs = dsh_sync_collect_records(page)
+                if not recs:
+                    covered = True
+                    break
+                collected = recs + collected
+                first_seq = recs[0].get("seq")
+                if isinstance(first_seq, int) and first_seq <= last_seq + 1:
+                    covered = True
+                    break
+                if not page.get("hasMore"):
+                    covered = True
+                    break
+                if not isinstance(first_seq, int) or first_seq <= 0:
+                    covered = True
+                    break
+                before = first_seq
+                if i == DSH_SYNC_MAX_PAGES_PER_TICK - 1:
+                    hit_cap = True
+            if cursor is None:
+                continue
+            new_events = [ev for ev in collected if isinstance(ev.get("seq"), int) and ev["seq"] > last_seq]
+            msgs = dsh_sync_messages_from_events(sid, new_events)
+            if msgs:
+                posted = await dsh_sync_post_import(server_base, token, [session_row], msgs)
+                if not posted:
+                    continue  # 没送达：游标不动，下一轮重试（消息 id 幂等）
+                print(f"\033[96m[DSH同步] 「{title[:20]}」新增 {len(msgs)} 条\033[0m")
+            else:
+                await dsh_sync_post_import(server_base, token, [session_row], [])
+            state["seen_updated"][sid] = updated
+            if hit_cap and collected:
+                first_kept = collected[0].get("seq")
+                if isinstance(first_kept, int):
+                    state["last_seq"][sid] = max(last_seq, first_kept - 1)
+            else:
+                state["last_seq"][sid] = cursor
+        except Exception as e:
+            print(f"\033[93m[DSH同步] 会话 {sid[:16]}… 处理异常: {e!r}\033[0m")
+
+    if not state["initialized"]:
+        state["initialized"] = True
+        print("\033[96m[DSH同步] 首次扫描完成：之后电脑端新消息会同步到 App\033[0m")
+
+
+async def dsh_sync_loop(args, token: str, server_base: str):
+    harness_url = str(getattr(args, "harness_url", "") or "http://127.0.0.1:3080").rstrip("/")
+    if harness_url.endswith("/v1"):
+        harness_url = harness_url[:-3]
+    await asyncio.sleep(5)  # 等桥接先注册上线
+    print("\033[96m[DSH同步] 电脑端对话 → App 同步已启动（每 2.5 秒检查一次）\033[0m")
+    while True:
+        try:
+            await dsh_sync_tick(harness_url, server_base, token)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"\033[93m[DSH同步] 本轮异常（下一轮继续）: {e!r}\033[0m")
+        await asyncio.sleep(DSH_SYNC_POLL_SECONDS)
+
+
 async def run_bridge_client(args):
     token = (args.token or "").strip()
     server_base = normalize_server_url(args.server)
@@ -3464,6 +3776,13 @@ async def run_bridge_client(args):
 
     pair_url = f"{server_base}?agentToken={urllib.parse.quote(token)}"
     print_terminal_qr(pair_url)
+
+    # #7：电脑端 DSH 对话同步到 App（后台协程；polling / ws 两条通道都跑）
+    global _DSH_SYNC_TASK
+    try:
+        _DSH_SYNC_TASK = asyncio.create_task(dsh_sync_loop(args, token, server_base))
+    except Exception as _dsh_sync_err:
+        print(f"\033[93m[DSH同步] 启动失败（不影响主流程）: {_dsh_sync_err}\033[0m")
 
     if args.transport == "polling" or not HAS_WEBSOCKETS:
         await run_polling_bridge(args, token, server_base, concurrency_limit)
@@ -3547,6 +3866,8 @@ async def run_bridge_client(args):
                     # 图片附件（App 侧 {data, mediaType, name?}）。WS 是中继下发任务的主通道，
                     # 这一行以前不存在 —— 中继发了、桥接没接，图片就此消失。
                     images = msg.get("images") or []
+                    # #7：这一轮是 App 发起的 —— 同步循环先别导入这个会话，结果由 App 自己收
+                    dsh_sync_note_dispatch(session_id, True)
 
                     print(f"\n\033[94m[收到任务] TaskID: {task_id} | 工作区: {target_ws} | 图片: {len(images)} 张 | 提示词: {prompt[:40]}...\033[0m")
                     steps_collected = []
@@ -3634,6 +3955,7 @@ async def run_bridge_client(args):
                         await ws_step_cb(f"❌ 任务发生未捕获异常: {task_err}")
                     finally:
                         ACTIVE_SESSION_REGISTRY.pop(task_id, None)
+                        dsh_sync_note_dispatch(session_id, False)
 
                     status_tag = "✓ 任务完成" if success else "✗ 任务异常"
                     color = "\033[92m" if success else "\033[91m"
