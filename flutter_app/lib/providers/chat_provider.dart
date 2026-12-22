@@ -491,7 +491,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
           left.title != right.title ||
           left.updatedAt != right.updatedAt ||
           left.summary != right.summary ||
-          left.isSynced != right.isSynced) {
+          left.isSynced != right.isSynced ||
+          left.archived != right.archived ||
+          left.workspace != right.workspace) {
         return false;
       }
     }
@@ -825,6 +827,24 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         // 收到就立刻对一次账，不用等 12 秒一次的轮询 —— 那正是"新建了要过一会儿
         // 才在另一台出现"的来源。
         if (!_isGenerating) _silentSyncFromServer();
+        return;
+      case 'dsh_messages':
+        // 2026-12-23：电脑端 DSH 的新消息由中继实时转发过来（中继不存，直接带消息体）。
+        // 目录变化走 sessions_updated；这个事件专带消息，收到就落本地缓存。
+        final rawList = data['messages'];
+        final sid = data['sessionId']?.toString() ?? '';
+        if (sid.startsWith('dsh:') && rawList is List) {
+          final incoming = <ChatMessage>[];
+          for (final item in rawList) {
+            if (item is Map) {
+              try {
+                final m = ChatMessage.fromMap(Map<String, dynamic>.from(item));
+                if (m.id.isNotEmpty && m.content.trim().isNotEmpty) incoming.add(m);
+              } catch (_) {}
+            }
+          }
+          if (incoming.isNotEmpty) unawaited(_applyLiveDshMessages(sid, incoming));
+        }
         return;
       case 'agent_waiting_approval':
         final approval = data['approval'];
@@ -1771,6 +1791,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         _prefetchMediaForCurrentSession();
       },
     );
+    // 2026-12-23：DSH 会话的消息不存中继，靠「点开 / 回到前台 / 定时对账时向电脑端按需取」补齐。
+    // 这里只是搭车触发（带 5 秒节流与单飞，生成中不拉），失败不影响普通同步。
+    unawaited(refreshCurrentDshMirrorHistory());
   }
 
   /// #17 跨端原图：当前会话里带 mediaId 但本机还没原图文件的图片，后台取回；
@@ -1793,6 +1816,111 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   bool _isDshMirrorSession(String? sessionId) =>
       sessionId != null && sessionId.startsWith('dsh:') && sessionId.length > 4;
 
+  // ==================== DSH 镜像会话：按需历史 / 归档（2026-12-23） ====================
+  // 中继只存 DSH 的会话目录（标题/工作区/更新时间/归档），不存消息。
+  // · 打开 / 回到前台 / 定时对账时 → refreshCurrentDshMirrorHistory() 向电脑端要最近若干条，合并进本地缓存；
+  // · 电脑端有新消息 → 推送事件 dsh_messages 直接带消息体过来，落本地缓存；
+  // · 两边重复的同一条：dsh id 相同直接跳过；本机发出去还没带回 dsh id 的那条按「角色 + 时间就近」认领。
+  bool _dshHistoryFetching = false;
+  DateTime _dshHistoryFetchedAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// 向电脑端按需取当前 DSH 镜像会话的最近消息并合并进本地缓存。
+  Future<void> refreshCurrentDshMirrorHistory({bool force = false}) async {
+    final curId = _currentSession?.id;
+    if (!_isDshMirrorSession(curId)) return;
+    if (_isGenerating || _dshHistoryFetching) return;
+    final now = DateTime.now();
+    if (!force && now.difference(_dshHistoryFetchedAt).inSeconds < 5) return;
+    final token = settingsProvider.settings.harnessToken.trim();
+    if (token.isEmpty) return;
+    _dshHistoryFetching = true;
+    _dshHistoryFetchedAt = now;
+    try {
+      final res = await SyncService.instance.fetchDshHistory(
+        userId: settingsProvider.syncUserId,
+        token: token,
+        sessionId: curId!,
+        clientSessionId: settingsProvider.clientSessionId,
+      );
+      if (res['ok'] != true) {
+        debugPrint('[ChatProvider] 按需取 DSH 历史未成功: ${res['error']}');
+        return;
+      }
+      final incoming = <ChatMessage>[];
+      for (final item in (res['messages'] as List? ?? const [])) {
+        if (item is Map) {
+          try {
+            final msg = ChatMessage.fromMap(Map<String, dynamic>.from(item));
+            if (msg.id.isNotEmpty && msg.content.trim().isNotEmpty) incoming.add(msg);
+          } catch (_) {}
+        }
+      }
+      if (incoming.isEmpty) return;
+      await _mergeDshHistoryMessages(curId, incoming);
+    } finally {
+      _dshHistoryFetching = false;
+    }
+  }
+
+  /// 把取回来 / 推送来的 DSH 消息合并进本地缓存（只存本机，不上云）。
+  /// @returns 是否新增了消息。
+  Future<bool> _mergeDshHistoryMessages(String sessionId, List<ChatMessage> incoming) async {
+    if (incoming.isEmpty) return false;
+    if (!_sessions.any((s) => s.id == sessionId)) return false; // 本地没有这条目录行：等目录同步回来再取
+    final local = _storage.getMessagesForSession(sessionId);
+    final localIds = local.map((m) => m.id).toSet();
+    final claimed = <String>{};
+    final toSave = <ChatMessage>[];
+    for (final m in incoming) {
+      if (localIds.contains(m.id)) continue;
+      ChatMessage? hit;
+      for (final l in local) {
+        if (claimed.contains(l.id)) continue;
+        if (l.id.startsWith('dsh:')) continue; // 带 dsh id 的旧缓存靠 id 对齐，不参与认领
+        if (l.role != m.role) continue;
+        final diffSec = l.createdAt.difference(m.createdAt).inSeconds.abs();
+        if (m.role == MessageRole.user) {
+          if (diffSec > 600 || l.content.trim() != m.content.trim()) continue;
+          hit = l;
+          break;
+        }
+        // assistant：本机那份可能经过润色、正文和 DSH 原始输出不一样，只按同角色 + 时间就近认领。
+        if (diffSec > 1800) continue;
+        hit = l;
+        break;
+      }
+      if (hit != null) {
+        claimed.add(hit.id);
+        continue;
+      }
+      toSave.add(m);
+    }
+    if (toSave.isEmpty) return false;
+    for (final m in toSave) {
+      await _storage.saveMessage(m);
+    }
+    if (_isDisposed) return false;
+    if (_currentSession?.id == sessionId && !_isGenerating) {
+      _messages = _storage.getMessagesForSession(sessionId);
+      notifyListeners();
+    } else {
+      notifyListeners();
+    }
+    return true;
+  }
+
+  /// 推送事件 dsh_messages（电脑端新消息实时转发，中继不存）：直接落本地缓存。
+  Future<void> _applyLiveDshMessages(String sessionId, List<ChatMessage> incoming) async {
+    final exists = _sessions.any((s) => s.id == sessionId);
+    if (!exists) {
+      // 目录还没同步到本机：先触发一轮对账把目录拉下来，消息等点开会话时按需补取。
+      if (!_isGenerating) _silentSyncFromServer();
+      return;
+    }
+    final added = await _mergeDshHistoryMessages(sessionId, incoming);
+    if (added) _markAgentUnread();
+  }
+
   /// #7：在镜像会话里发消息时，agentSessionId 用镜像的真实 DSH 会话 id（续写它），
   /// 其它会话仍用设置里选的目标会话。
   String _effectiveAgentSessionId() {
@@ -1809,6 +1937,62 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       if (ws.isNotEmpty) return ws;
     }
     return settingsProvider.settings.targetWorkspace;
+  }
+
+  /// 2026-12-23：在电脑端的某个 DSH 工作区下新建一条 DSH 会话（侧边栏工作区行的「＋」）。
+  ///
+  /// 走现成的 createAgentSessionOnPc（中继 → 桥接 → DSH session/create，带 cwd=工作区路径）。
+  /// 成功后立刻在本地插一条 `dsh:<新id>` 的镜像会话并选中 —— DSH 把刚建的空会话标成 blank，
+  /// 目录同步不会带它，不手动插的话要等发了第一条消息才会冒出来。
+  Future<ChatSession?> createDshSessionInWorkspace(String workspace) async {
+    final ws = workspace.trim();
+    final now = DateTime.now();
+    final title = '新对话 ${now.hour}:${now.minute.toString().padLeft(2, '0')}';
+    final rawSid = await settingsProvider.createAgentSessionOnPc(workspace: ws, title: title);
+    if (rawSid == null || rawSid.isEmpty) return null;
+    final appId = 'dsh:$rawSid';
+    final existing = _sessions.where((s) => s.id == appId).firstOrNull;
+    if (existing != null) {
+      selectSession(existing);
+      return existing;
+    }
+    final session = ChatSession(
+      id: appId,
+      title: title,
+      model: settingsProvider.activeModelDisplayName,
+      workspace: ws,
+      isSynced: false,
+    );
+    await _storage.saveSession(session);
+    _sessions.insert(0, session);
+    selectSession(session);
+    // 把目录行也推给云端，另一台设备不用等电脑端目录同步就能看到这条新会话。
+    unawaited(_pushNewSession(session));
+    return session;
+  }
+
+  /// 2026-12-23：App 上点「归档 / 取消归档」—— 经中继转发给电脑端 DSH 执行，成功才改本地。
+  /// @returns 出错原因；null = 成功。
+  Future<String?> setDshSessionArchived(String sessionId, bool archived) async {
+    final idx = _sessions.indexWhere((s) => s.id == sessionId);
+    if (idx == -1) return '会话不存在';
+    final token = settingsProvider.settings.harnessToken.trim();
+    if (token.isEmpty) return '还没有配置电脑端桥接 Token';
+    final res = await SyncService.instance.setDshSessionArchived(
+      userId: settingsProvider.syncUserId,
+      token: token,
+      sessionId: sessionId,
+      archived: archived,
+      clientSessionId: settingsProvider.clientSessionId,
+    );
+    if (res['ok'] != true) {
+      return (res['error']?.toString().isNotEmpty ?? false) ? res['error'].toString() : '操作失败';
+    }
+    _sessions[idx].archived = archived;
+    await _storage.saveSession(_sessions[idx]);
+    if (_currentSession?.id == sessionId) _currentSession!.archived = archived;
+    notifyListeners();
+    return null;
   }
 
   void createNewSession({String? title}) {
@@ -1868,6 +2052,8 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     // 所以另一端也会跟着清掉 —— 它本来就是空的，删了不损失任何内容。
     if (leaving != null &&
         leaving.id != session.id &&
+        // DSH 镜像会话的消息不存中继、靠点开时按需取：刚打开时本地为空是正常的，不能当空壳删掉。
+        !_isDshMirrorSession(leaving.id) &&
         _storage.getMessagesForSession(leaving.id).isEmpty) {
       unawaited(_discardEmptySession(leaving.id));
     }
@@ -1875,6 +2061,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     _messages = _storage.getMessagesForSession(session.id);
     notifyListeners();
     _prefetchMediaForCurrentSession();
+    unawaited(refreshCurrentDshMirrorHistory(force: true));
     _silentSyncFromServer();
     // 切回一个还有轮次在跑的会话时，把服务端挂着的选择框/授权重新拉回来
     // （切走时本地清过，不主动拉它不会自己回来，任务会一直卡着等回答）。
@@ -1924,6 +2111,8 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// 之后，那时本地已经没有这条会话，用户当时想删的东西也可能早就变了 —— 而补发
   /// 出去的动作是确定的。**慢一拍的删除比删不掉更危险。**
   Future<bool> deleteSession(String sessionId) async {
+    // 2026-12-23：DSH 镜像会话在 App 里不提供删除，只提供归档（按钮经中继传给电脑端 DSH）。
+    if (_isDshMirrorSession(sessionId)) return false;
     final target = _sessions.where((s) => s.id == sessionId).firstOrNull;
     final wasSynced = target?.isSynced ?? true;
     final cloudBound = settingsProvider.settings.isLoggedIn &&
@@ -1960,6 +2149,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// 但服务端每删一条都会广播 `session_deleted`，本机收到广播后会把那些补齐，
   /// 所以最终仍然一致，而且永远不会出现"本地删了、云端还在"。
   Future<bool> deleteSessions(List<String> sessionIds) async {
+    if (sessionIds.isEmpty) return true;
+    // DSH 镜像会话不走删除（见 deleteSession）；这里把它们滤掉，只处理普通对话。
+    sessionIds = sessionIds.where((id) => !_isDshMirrorSession(id)).toList();
     if (sessionIds.isEmpty) return true;
     final cloudBound = settingsProvider.settings.isLoggedIn &&
         settingsProvider.settings.loginAccount.trim().isNotEmpty &&

@@ -461,7 +461,10 @@ const getDb = (): DatabaseSync => {
       workspace             TEXT,
       summary               TEXT,
       last_summarized_index INTEGER,
-      is_synced             INTEGER
+      is_synced             INTEGER,
+      -- 归档状态（2026-12-23）：DSH 会话由电脑端 DSH 的归档集合决定，中继只存这个布尔；
+      -- 普通对话永远是 0。只用于侧边栏 / 会话管理的筛选，不代表删除。
+      archived              INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, updated_at);
 
@@ -565,6 +568,18 @@ const getDb = (): DatabaseSync => {
   if (!musicCols.some((c) => c.name === "cover_state")) {
     db.exec("ALTER TABLE music_tracks ADD COLUMN cover_state TEXT");
     console.log("[Music] music_tracks 已补 cover_state 列");
+  }
+  // 老库补 archived 列（2026-12-23，DSH 会话归档筛选）。守卫理由同上：已有老库不能重复 ALTER。
+  const sessCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
+  if (!sessCols.some((c) => c.name === "archived")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
+    console.log("[Sessions] sessions 已补 archived 列");
+  }
+  // 2026-12-23 起中继不再保存 DSH 会话的消息（只存会话目录，消息由桥接实时转发 / 按需取）。
+  // 老库里以前由 import-dsh 写进来的 dsh: 消息按新口径清掉，避免服务器继续留一份。
+  const purgedDshMsgs = db.prepare("DELETE FROM messages WHERE session_id LIKE 'dsh:%'").run() as any;
+  if (purgedDshMsgs && purgedDshMsgs.changes) {
+    console.log(`[DSH] 已清理中继遗留的 ${purgedDshMsgs.changes} 条 DSH 消息（新策略：只存目录不存消息）`);
   }
   settingsDb = db;
   return db;
@@ -941,6 +956,7 @@ const rowToSession = (r: any): any => ({
   summary: r.summary,
   lastSummarizedIndex: r.last_summarized_index,
   isSynced: !!r.is_synced,
+  archived: !!r.archived,
 });
 
 const loadMessages = async (): Promise<Record<string, any[]>> => {
@@ -967,6 +983,8 @@ const saveMessages = async (all: Record<string, any[]>): Promise<void> => {
       if (!Array.isArray(arr)) continue;
       arr.forEach((m: any, i: number) => {
         if (!m || !m.id) return;
+        // 2026-12-23：DSH 会话的消息一律不落中继（只存会话目录）。别的路径误传进来也挡在这里。
+        if (String(m.sessionId ?? "").startsWith("dsh:")) return;
         stmt.run(
           String(m.id), String(m.sessionId ?? ""), uid, i + 1,
           m.role ?? null, m.sender ?? null, m.content ?? null, m.text ?? null,
@@ -1000,8 +1018,8 @@ const loadSessions = async (): Promise<Record<string, any[]>> => {
 const saveSessions = async (all: Record<string, any[]>): Promise<void> => {
   const db = getDb();
   const stmt = db.prepare(`INSERT OR REPLACE INTO sessions
-    (id, user_id, title, created_at, updated_at, model, workspace, summary, last_summarized_index, is_synced)
-    VALUES (?,?,?,?,?,?,?,?,?,?)`);
+    (id, user_id, title, created_at, updated_at, model, workspace, summary, last_summarized_index, is_synced, archived)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
   db.exec("BEGIN");
   try {
     db.exec("DELETE FROM sessions");
@@ -1016,6 +1034,7 @@ const saveSessions = async (all: Record<string, any[]>): Promise<void> => {
           s.summary ?? null,
           typeof s.lastSummarizedIndex === "number" ? s.lastSummarizedIndex : null,
           s.isSynced ? 1 : 0,
+          s.archived ? 1 : 0,
         );
       }
     }
@@ -2476,6 +2495,8 @@ const pendingAgentTasks = new Map<string, {
 
 async function upsertMessage(userId: string, message: any) {
   if (!userId || userId === 'guest') return;
+  // 2026-12-23：DSH 会话（dsh: 前缀）的消息只走桥接实时转发 / 按需取，中继不存。
+  if (String(message?.sessionId ?? "").startsWith("dsh:")) return;
   await withFileLock(MESSAGES_FILE, async () => {
     const allMessages = await loadMessages();
     if (!allMessages[userId]) allMessages[userId] = [];
@@ -4883,6 +4904,8 @@ async function startServer() {
         // Only accept messages with a valid sessionId
         const validIncoming = (messages || []).filter(
           (m: any) => m && m.id && m.sessionId && m.sessionId.toString().trim() !== ''
+            // 2026-12-23：DSH 会话消息不存中继（只同步目录，消息由桥接实时转发 / 按需取）。
+            && !m.sessionId.toString().trim().startsWith('dsh:')
         );
         const newMessages = [...allMessages[userId], ...validIncoming];
         const uniqueMessages = Array.from(new Map(newMessages.map(m => [m.id, m])).values())
@@ -4941,7 +4964,12 @@ async function startServer() {
           }
           const prevAt = Date.parse(prev.updatedAt || "") || 0;
           const nextAt = Date.parse(s.updatedAt || "") || 0;
-          if (nextAt >= prevAt) byId.set(s.id, s);
+          if (nextAt >= prevAt) {
+            const merged = { ...prev, ...s };
+            // 旧客户端推上来的会话不带 archived：保留中继里已有的归档状态（归档以电脑端 DSH 为准）。
+            if (s.archived === undefined) merged.archived = prev.archived === true;
+            byId.set(s.id, merged);
+          }
         }
         allSessions[userId] = Array.from(byId.values());
         await saveSessions(allSessions);
@@ -8296,12 +8324,13 @@ if %errorlevel% neq 0 (
     }
   });
 
-  // ==================== #7 电脑端 DSH 对话同步到 App ====================
+  // ==================== #7 电脑端 DSH 会话同步到 App（2026-12-23 改版） ====================
   //
-  // 桥接轮询 DSH 的 session/list + session/events，把电脑端会话的「用户消息 + 助手正文」
-  // 导入这里。App 侧会话 id = `dsh:<dshSessionId>`，消息 id = `dsh:<dshSessionId>:<seq>`
-  // （由桥接生成，幂等：同一条重复导入只更新不重复）。消息本身是普通 messages 行，
-  // 所以 App 现有的增量拉取 / 会话合并 / 推送信号全部照常复用。
+  // 口径（用户 2026-12-23 拍板）：
+  //   · 中继只存 DSH 的「会话目录」：id=`dsh:<dshSessionId>`、标题、工作区(cwd)、更新时间、归档状态。
+  //   · DSH 的消息不落中继的库：桥接实时拿到的新消息走 /api/agent/dsh-live 只转发给在线设备；
+  //     点开某个会话时 App 走 /api/agent/dsh-history 经中继向电脑端按需取，中继只转发不存。
+  //   · 归档状态以电脑端 DSH 的归档集合为准；App 的归档 / 取消归档按钮经中继转发给桥接执行。
   // 鉴权用桥接 token 反查归属用户（与 /api/agent/sync-sessions 同一套）。
   app.post("/api/agent/import-dsh", async (req, res) => {
     try {
@@ -8314,9 +8343,10 @@ if %errorlevel% neq 0 (
         return res.status(403).json({ error: "Token 未绑定任何账号" });
       }
       const incomingSessions: any[] = Array.isArray(req.body?.sessions) ? req.body.sessions : [];
-      const incomingMessages: any[] = Array.isArray(req.body?.messages) ? req.body.messages : [];
+      // full=true：桥接发来的是电脑端此刻完整的 DSH 会话目录，中继里缺席的 dsh: 会话要一起清掉
+      // （电脑端删掉的会话在 App 里也跟着消失）。目录之外的普通对话一条都不动。
+      const full = req.body?.full === true;
       const DSH_SESSION_PREFIX = "dsh:";
-      const appSessionIdOf = (dshId: string) => `${DSH_SESSION_PREFIX}${dshId}`;
       const toIso = (v: any, fallbackMs: number): string => {
         if (typeof v === "number" && Number.isFinite(v)) return new Date(v).toISOString();
         const t = Date.parse(String(v ?? ""));
@@ -8326,109 +8356,256 @@ if %errorlevel% neq 0 (
 
       let addedSessions = 0;
       let updatedSessions = 0;
-      let addedMessages = 0;
+      const removedIds: string[] = [];
 
-      // 1) 会话表：同 id 按 updatedAt 取新（和 /api/sync-sessions 同一规则）
-      if (incomingSessions.length > 0) {
-        await withFileLock(SESSIONS_FILE, async () => {
-          const allSessions = await loadSessions();
-          if (!allSessions[ownerUserId]) allSessions[ownerUserId] = [];
-          const list = allSessions[ownerUserId];
-          for (const s of incomingSessions) {
-            const dshId = String(s?.id || s?.sessionId || "").trim();
-            if (!dshId || dshId.length > 200) continue;
-            const appId = appSessionIdOf(dshId);
-            const rawUpdated = typeof s.updatedAt === "number" ? s.updatedAt : Date.parse(String(s.updatedAt ?? ""));
-            const nowMs = Number.isFinite(rawUpdated) ? rawUpdated : Date.now();
-            const incoming = {
-              id: appId,
-              title: String(s.title || "电脑端会话").slice(0, 200),
-              createdAt: toIso(s.createdAt, nowMs),
-              updatedAt: new Date(nowMs).toISOString(),
-              model: s.model ? String(s.model) : "",
-              workspace: s.cwd ? String(s.cwd) : null,
-              summary: null,
-              lastSummarizedIndex: 0,
-              isSynced: true,
-            };
-            const idx = list.findIndex((x: any) => x && x.id === appId);
-            if (idx === -1) {
-              list.push(incoming);
-              addedSessions++;
-            } else {
-              const prevMs = Date.parse(String(list[idx].updatedAt || "")) || 0;
-              if (nowMs >= prevMs) {
-                list[idx] = { ...list[idx], ...incoming };
-                updatedSessions++;
-              }
-            }
-          }
-          allSessions[ownerUserId] = list;
-          await saveSessions(allSessions);
-        });
-      }
-
-      // 2) 消息：按 id 幂等 upsert；追加到数组末尾 = 新 seq，App 的 afterSeq 增量能直接拉到
-      if (incomingMessages.length > 0) {
-        await withFileLock(MESSAGES_FILE, async () => {
-          const allMessages = await loadMessages();
-          if (!allMessages[ownerUserId]) allMessages[ownerUserId] = [];
-          const list = allMessages[ownerUserId];
-          const byId = new Map<string, number>();
-          list.forEach((m: any, i: number) => {
-            if (m && m.id) byId.set(String(m.id), i);
+      await withFileLock(SESSIONS_FILE, async () => {
+        const allSessions = await loadSessions();
+        if (!allSessions[ownerUserId]) allSessions[ownerUserId] = [];
+        const before: any[] = allSessions[ownerUserId];
+        const incomingById = new Map<string, any>();
+        for (const s of incomingSessions) {
+          const dshId = String(s?.id || s?.sessionId || "").trim();
+          if (!dshId || dshId.length > 200) continue;
+          const rawUpdated = typeof s.updatedAt === "number" ? s.updatedAt : Date.parse(String(s.updatedAt ?? ""));
+          const nowMs = Number.isFinite(rawUpdated) ? rawUpdated : Date.now();
+          incomingById.set(`${DSH_SESSION_PREFIX}${dshId}`, {
+            appId: `${DSH_SESSION_PREFIX}${dshId}`,
+            nowMs,
+            title: String(s.title || "电脑端会话").slice(0, 200),
+            workspace: s.cwd ? String(s.cwd) : null,
+            archived: s.archived === true,
           });
-          for (const m of incomingMessages) {
-            const id = String(m?.id || "").trim();
-            const dshSessionId = String(m?.sessionId || "").trim();
-            if (!id || !dshSessionId) continue;
-            if (!id.startsWith(DSH_SESSION_PREFIX) || id.length > 300) continue;
-            const role = m.role === "assistant" ? "assistant" : (m.role === "user" ? "user" : "");
-            if (!role) continue;
-            const content = String(m.content ?? "");
-            if (!content.trim()) continue;
-            const appSessionId = appSessionIdOf(dshSessionId);
-            const createdAt = toIso(m.createdAt, Date.now());
-            const row = {
-              id,
-              sessionId: appSessionId,
-              role,
-              sender: role === "user" ? "user" : "ai",
-              content,
-              text: content,
-              reasoningContent: null,
-              thought: null,
-              createdAt,
-              timestamp: createdAt,
-              elapsedSeconds: null,
-              attachments: null,
-              status: "completed",
-              isAgentMode: false,
-            };
-            const existingIdx = byId.get(id);
-            if (existingIdx === undefined) {
-              list.push(row);
-              byId.set(id, list.length - 1);
-              addedMessages++;
-            } else {
-              list[existingIdx] = { ...list[existingIdx], ...row };
-            }
+        }
+        const next: any[] = [];
+        for (const prev of before) {
+          const prevId = String(prev?.id || "");
+          if (!prevId.startsWith(DSH_SESSION_PREFIX)) {
+            next.push(prev);
+            continue;
           }
-          allMessages[ownerUserId] = list;
-          await saveMessages(allMessages);
-        });
-      }
+          const inc = incomingById.get(prevId);
+          if (!inc) {
+            if (full) {
+              // 刚由 App「在工作区新建会话」推进来的空会话可能赶在桥接下一轮目录之前到达：
+              // 15 秒内的新行先不按「电脑端已删」清掉，给目录同步追上它的时间。
+              const prevMs = Date.parse(String(prev.updatedAt || "")) || 0;
+              if (Date.now() - prevMs < 15000) {
+                next.push(prev);
+                continue;
+              }
+              removedIds.push(prevId);
+              continue;
+            }
+            next.push(prev);
+            continue;
+          }
+          incomingById.delete(prevId);
+          const prevMs = Date.parse(String(prev.updatedAt || "")) || 0;
+          const row: any = { ...prev };
+          // 目录字段按 DSH 的 updatedAt 取新；归档状态属于 DSH 的归档集合、不随 updatedAt 变，每次都对齐。
+          if (inc.nowMs >= prevMs) {
+            row.title = inc.title;
+            row.updatedAt = new Date(inc.nowMs).toISOString();
+            row.workspace = inc.workspace;
+          }
+          row.archived = inc.archived;
+          if (
+            row.title !== prev.title ||
+            row.updatedAt !== prev.updatedAt ||
+            (row.workspace ?? null) !== (prev.workspace ?? null) ||
+            (prev.archived === true) !== (row.archived === true)
+          ) {
+            updatedSessions++;
+          }
+          next.push(row);
+        }
+        for (const inc of incomingById.values()) {
+          next.push({
+            id: inc.appId,
+            title: inc.title,
+            createdAt: toIso(inc.nowMs, Date.now()),
+            updatedAt: toIso(inc.nowMs, Date.now()),
+            model: "",
+            workspace: inc.workspace,
+            summary: null,
+            lastSummarizedIndex: 0,
+            isSynced: true,
+            archived: inc.archived,
+          });
+          addedSessions++;
+        }
+        allSessions[ownerUserId] = next;
+        if (addedSessions || updatedSessions || removedIds.length) {
+          await saveSessions(allSessions);
+        }
+      });
 
       if (addedSessions || updatedSessions) {
         io.to(`user_${ownerUserId}`).emit("sessions_updated", { userId: ownerUserId });
       }
-      if (addedMessages) {
-        io.to(`user_${ownerUserId}`).emit("messages_updated", { userId: ownerUserId });
+      // 电脑端删掉的 DSH 会话：对每一条发明确的删除指令（App 收到后只删本地缓存的那份）。
+      for (const removedId of removedIds) {
+        io.to(`user_${ownerUserId}`).emit("session_deleted", { userId: ownerUserId, sessionId: removedId });
       }
-      res.json({ success: true, addedSessions, updatedSessions, addedMessages });
+      res.json({ success: true, addedSessions, updatedSessions, removedSessions: removedIds.length });
     } catch (err: any) {
       console.error("[DSH Import] 失败:", err?.message ?? err);
-      res.status(500).json({ error: "Failed to import DSH conversation" });
+      res.status(500).json({ error: "Failed to import DSH conversation directory" });
+    }
+  });
+
+  // App 点开某个 DSH 会话时按需取消息：中继把请求转给电脑端桥接，拿到结果原样回给 App，自己不存。
+  // 返回的消息 id 仍是 `dsh:<dshSessionId>:<seq>`，App 按 id + 内容去重后只落本地缓存。
+  app.post("/api/agent/dsh-live", async (req, res) => {
+    try {
+      const cleanToken = (req.body?.token || "").toString().trim();
+      if (!isPlausibleAgentToken(cleanToken)) {
+        return res.status(401).json({ error: "无效或缺失的 Agent Token" });
+      }
+      const owner = await resolveTokenOwnerUserId(cleanToken);
+      if (!owner) return res.status(403).json({ error: "Token 未绑定任何账号" });
+      let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
+      if (!rawSid) return res.status(400).json({ error: "缺少 sessionId" });
+      const rawMsgs = Array.isArray(req.body?.messages) ? req.body.messages : [];
+      const appSessionId = `dsh:${rawSid}`;
+      const messages = rawMsgs
+        .filter((m: any) => m && m.id && m.role && typeof m.content === "string" && m.content.trim() !== "")
+        .map((m: any) => ({
+          id: String(m.id),
+          sessionId: appSessionId,
+          role: m.role === "assistant" ? "assistant" : "user",
+          content: String(m.content),
+          createdAt: m.createdAt || new Date().toISOString(),
+        }));
+      // 只做实时转发，不写任何表。App 不在线/断网时这条广播会丢，下次点开会话时按需补拉。
+      if (messages.length > 0) {
+        io.to(`user_${owner}`).emit("dsh_messages", { userId: owner, sessionId: appSessionId, messages });
+      }
+      res.json({ success: true, forwarded: messages.length });
+    } catch (err: any) {
+      console.error("[DSH Live] 失败:", err?.message ?? err);
+      res.status(500).json({ error: "Failed to forward DSH messages" });
+    }
+  });
+
+  app.post("/api/agent/dsh-history", async (req, res) => {
+    try {
+      const userId = String(req.body?.userId || "").trim();
+      const token = String(req.body?.token || "").trim();
+      let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
+      const limit = Math.max(1, Math.min(200, Number(req.body?.limit) || 60));
+      if (!userId || !rawSid) return res.status(400).json({ error: "缺少 userId 或 sessionId" });
+      if (!(await verifyUserIdentity(req, res, userId, "读取 DSH 会话消息"))) return;
+      if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
+      const owner = await resolveTokenOwnerUserId(token);
+      if (owner !== userId) return res.status(403).json({ error: "该桥接不属于当前账号" });
+      const agent = connectedAgents.get(token);
+      const ws = agent?.ws;
+      if (!agent || !ws || ws.readyState !== WSWebSocket.OPEN) {
+        return res.status(503).json({ error: "电脑端桥接未在线，暂时取不到这条 DSH 会话的消息" });
+      }
+      const taskId = `dsh_history_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      ws.send(JSON.stringify({ type: "dsh_fetch_history", taskId, sessionId: rawSid, limit }));
+      console.log(`[DSH History] 已下发按需取历史 user=${userId} sid=${rawSid.slice(0, 20)}… task=${taskId}`);
+      const result = await new Promise<any>((resolve) => {
+        const timer = setTimeout(() => {
+          ws.off("message", listener);
+          resolve({ success: false, error: "电脑端读取会话超时" });
+        }, 15000);
+        const listener = (raw: any) => {
+          try {
+            const msg = JSON.parse(raw.toString());
+            if (msg.type === "dsh_history_result" && msg.taskId === taskId) {
+              clearTimeout(timer);
+              ws.off("message", listener);
+              resolve(msg);
+            }
+          } catch {}
+        };
+        ws.on("message", listener);
+      });
+      if (result?.success === false || !Array.isArray(result?.messages)) {
+        console.warn(`[DSH History] 桥接未返回有效结果 task=${taskId}: ${String(JSON.stringify(result)).slice(0, 160)}`);
+        return res.status(502).json({ error: result?.error || "电脑端未能读取这条会话" });
+      }
+      const appSessionId = `dsh:${rawSid}`;
+      const messages = result.messages
+        .filter((m: any) => m && m.id && m.role && typeof m.content === "string" && m.content.trim() !== "")
+        .map((m: any) => ({
+          id: String(m.id),
+          sessionId: appSessionId,
+          role: m.role === "assistant" ? "assistant" : "user",
+          content: String(m.content),
+          createdAt: m.createdAt || new Date().toISOString(),
+        }));
+      res.json({ success: true, messages });
+    } catch (err: any) {
+      console.error("[DSH History] 失败:", err?.message ?? err);
+      res.status(500).json({ error: "Failed to read DSH history" });
+    }
+  });
+
+  // App 上点「归档 / 取消归档」：转发给电脑端 DSH 执行（workspace/archiveSession / unarchiveSession），
+  // 成功后同步更新中继里该会话目录行的 archived，再通知各设备对账。
+  app.post("/api/agent/dsh-archive-session", async (req, res) => {
+    try {
+      const userId = String(req.body?.userId || "").trim();
+      const token = String(req.body?.token || "").trim();
+      let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
+      const archived = req.body?.archived === true;
+      if (!userId || !rawSid) return res.status(400).json({ error: "缺少 userId 或 sessionId" });
+      if (!(await verifyUserIdentity(req, res, userId, "归档 DSH 会话"))) return;
+      if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
+      const owner = await resolveTokenOwnerUserId(token);
+      if (owner !== userId) return res.status(403).json({ error: "该桥接不属于当前账号" });
+      const agent = connectedAgents.get(token);
+      const ws = agent?.ws;
+      if (!agent || !ws || ws.readyState !== WSWebSocket.OPEN) {
+        return res.status(503).json({ error: "电脑端桥接未在线，暂时不能归档 / 取消归档" });
+      }
+      const taskId = `dsh_archive_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const resultType = archived ? "dsh_archive_session_result" : "dsh_unarchive_session_result";
+      const commandType = archived ? "dsh_archive_session" : "dsh_unarchive_session";
+      ws.send(JSON.stringify({ type: commandType, taskId, sessionId: rawSid }));
+      const result = await new Promise<any>((resolve) => {
+        const timer = setTimeout(() => {
+          ws.off("message", listener);
+          resolve({ success: false, error: "电脑端处理超时" });
+        }, 15000);
+        const listener = (raw: any) => {
+          try {
+            const msg = JSON.parse(raw.toString());
+            if (msg.type === resultType && msg.taskId === taskId) {
+              clearTimeout(timer);
+              ws.off("message", listener);
+              resolve(msg);
+            }
+          } catch {}
+        };
+        ws.on("message", listener);
+      });
+      if (result?.success !== true) {
+        return res.status(502).json({ error: result?.error || (archived ? "电脑端归档失败" : "电脑端取消归档失败") });
+      }
+      const appId = `dsh:${rawSid}`;
+      await withFileLock(SESSIONS_FILE, async () => {
+        const allSessions = await loadSessions();
+        const list = allSessions[userId] || [];
+        const row = list.find((s: any) => s && s.id === appId);
+        if (row) {
+          row.archived = archived;
+          allSessions[userId] = list;
+          await saveSessions(allSessions);
+        }
+      });
+      io.to(`user_${userId}`).emit("sessions_updated", { userId });
+      res.json({ success: true, archived });
+    } catch (err: any) {
+      console.error("[DSH Archive] 失败:", err?.message ?? err);
+      res.status(500).json({ error: "Failed to archive DSH session" });
     }
   });
 

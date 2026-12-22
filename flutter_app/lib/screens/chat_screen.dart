@@ -66,6 +66,13 @@ class _ChatScreenState extends State<ChatScreen> {
   FocusNode? _imeNodeBeforePanel;
   ChatSession? _pendingSessionSelection;
 
+  // 2026-12-23 侧边栏（抽屉）：普通对话区 + DSH 会话区（按工作区）各自可折叠；DSH 区还有归档筛选。
+  bool _ordinaryCollapsed = false;
+  bool _dshCollapsed = false;
+  final Set<String> _collapsedDshWorkspaces = <String>{};
+  /// 0 = 隐藏已归档（默认）；1 = 全部对话（显示已归档）；2 = 仅显示已归档。
+  int _dshArchiveFilter = 0;
+
   /// 记下当前输入法状态（键盘开着记节点，没开记 null）
   void _rememberImeState() {
     final focus = FocusManager.instance.primaryFocus;
@@ -271,6 +278,272 @@ class _ChatScreenState extends State<ChatScreen> {
         ],
       ),
     );
+  }
+
+  // ==================== 2026-12-23 侧边栏：普通对话区 + DSH 会话区（按工作区） ====================
+
+  String _dshWorkspaceLabel(String? workspace) {
+    final ws = (workspace ?? '').trim();
+    if (ws.isEmpty) return '默认工作区';
+    final parts = ws.split(RegExp(r'[\\/]+')).where((p) => p.isNotEmpty).toList();
+    return parts.isNotEmpty ? parts.last : ws;
+  }
+
+  String _relativeTimeLabel(DateTime t) {
+    final diff = DateTime.now().difference(t);
+    if (diff.inMinutes < 1) return '刚刚';
+    if (diff.inHours < 1) return '${diff.inMinutes}分钟';
+    if (diff.inDays < 1) return '${diff.inHours}小时';
+    return '${diff.inDays}天';
+  }
+
+  bool _dshVisibleByArchive(ChatSession s) {
+    if (_dshArchiveFilter == 0) return !s.archived;
+    if (_dshArchiveFilter == 2) return s.archived;
+    return true;
+  }
+
+  void _selectSessionFromDrawer(BuildContext context, ChatSession session) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    _pendingSessionSelection = session;
+    Navigator.pop(context);
+  }
+
+  Widget _drawerSectionHeader({
+    required BuildContext context,
+    required IconData icon,
+    required String title,
+    required int count,
+    required bool collapsed,
+    required VoidCallback onToggle,
+    List<Widget> trailing = const [],
+  }) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final muted = isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
+    return InkWell(
+      onTap: onToggle,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(8, 8, 4, 2),
+        child: Row(
+          children: [
+            Icon(collapsed ? Icons.chevron_right : Icons.expand_more, size: 20, color: muted),
+            Icon(icon, size: 17, color: muted),
+            const SizedBox(width: 5),
+            Expanded(
+              child: Text(
+                '$title · $count',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: muted),
+              ),
+            ),
+            ...trailing,
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _drawerNewSessionButton(String tooltip, VoidCallback onTap) {
+    return IconButton(
+      icon: const Icon(Icons.add, size: 20),
+      tooltip: tooltip,
+      visualDensity: VisualDensity.compact,
+      constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+      padding: EdgeInsets.zero,
+      onPressed: onTap,
+    );
+  }
+
+  Widget _drawerSessionTile(BuildContext context, ChatProvider chat, ChatSession session, {bool indented = false}) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isSelected = chat.currentSession?.id == session.id;
+    final muted = isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
+    return ListTile(
+      dense: true,
+      visualDensity: VisualDensity.compact,
+      contentPadding: EdgeInsets.only(left: indented ? 38 : 18, right: 12, top: 0, bottom: 0),
+      horizontalTitleGap: 6,
+      minLeadingWidth: 0,
+      selected: isSelected,
+      selectedTileColor: isDark ? const Color(0xFF1E293B) : const Color(0xFFE0F2FE),
+      title: Text(
+        session.title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: 14,
+          color: session.archived ? muted : null,
+          fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+        ),
+      ),
+      trailing: Text(
+        _relativeTimeLabel(session.updatedAt),
+        style: TextStyle(fontSize: 11, color: muted),
+      ),
+      onTap: () => _selectSessionFromDrawer(context, session),
+      // 侧边栏消息仅支持长按重命名，严禁删除（DSH 会话的归档 / 取消归档在会话管理页里）
+      onLongPress: () => _showRenameSessionDialog(context, session),
+    );
+  }
+
+  Widget _drawerEmptyHint(BuildContext context, String text) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(38, 4, 16, 8),
+      child: Text(
+        text,
+        style: TextStyle(fontSize: 12, color: isDark ? const Color(0xFF64748B) : const Color(0xFF94A3B8)),
+      ),
+    );
+  }
+
+  Widget _buildSessionDrawerList(BuildContext context, ChatProvider chat) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final muted = isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
+
+    final ordinary = chat.sessions.where((s) => !s.id.startsWith('dsh:')).toList()
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    final dshAll = chat.sessions.where((s) => s.id.startsWith('dsh:')).toList();
+    final dshShown = dshAll.where(_dshVisibleByArchive).toList();
+    final groups = <String, List<ChatSession>>{};
+    for (final s in dshShown) {
+      groups.putIfAbsent((s.workspace ?? '').trim(), () => []).add(s);
+    }
+    for (final list in groups.values) {
+      list.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    }
+    final wsKeys = groups.keys.toList()
+      ..sort((a, b) {
+        final ta = groups[a]!.first.updatedAt;
+        final tb = groups[b]!.first.updatedAt;
+        return tb.compareTo(ta);
+      });
+
+    final children = <Widget>[];
+
+    // ---- 普通会话区 ----
+    children.add(_drawerSectionHeader(
+      context: context,
+      icon: Icons.chat_bubble_outline,
+      title: '普通对话',
+      count: ordinary.length,
+      collapsed: _ordinaryCollapsed,
+      onToggle: () => setState(() => _ordinaryCollapsed = !_ordinaryCollapsed),
+      trailing: [
+        _drawerNewSessionButton('新建会话', () {
+          FocusManager.instance.primaryFocus?.unfocus();
+          chat.createNewSession();
+          Navigator.pop(context);
+        }),
+      ],
+    ));
+    if (!_ordinaryCollapsed) {
+      if (ordinary.isEmpty) {
+        children.add(_drawerEmptyHint(context, '暂无普通对话'));
+      } else {
+        for (final s in ordinary) {
+          children.add(_drawerSessionTile(context, chat, s));
+        }
+      }
+    }
+
+    children.add(const Divider(height: 16, indent: 12, endIndent: 12));
+
+    // ---- DSH 会话区（直接同步电脑端 DSH；按工作区组，可折叠；带归档三态筛选） ----
+    children.add(_drawerSectionHeader(
+      context: context,
+      icon: Icons.folder_copy_outlined,
+      title: 'DSH 会话',
+      count: dshShown.length,
+      collapsed: _dshCollapsed,
+      onToggle: () => setState(() => _dshCollapsed = !_dshCollapsed),
+      trailing: [
+        PopupMenuButton<int>(
+          tooltip: '筛选会话',
+          initialValue: _dshArchiveFilter,
+          padding: EdgeInsets.zero,
+          icon: Icon(Icons.filter_list, size: 19, color: _dshArchiveFilter == 0 ? muted : const Color(0xFF0284C7)),
+          onSelected: (v) => setState(() => _dshArchiveFilter = v),
+          itemBuilder: (_) => [
+            CheckedPopupMenuItem<int>(
+              value: 0,
+              checked: _dshArchiveFilter == 0,
+              child: const Text('隐藏已归档', style: TextStyle(fontSize: 13)),
+            ),
+            CheckedPopupMenuItem<int>(
+              value: 1,
+              checked: _dshArchiveFilter == 1,
+              child: const Text('全部对话（显示已归档）', style: TextStyle(fontSize: 13)),
+            ),
+            CheckedPopupMenuItem<int>(
+              value: 2,
+              checked: _dshArchiveFilter == 2,
+              child: const Text('仅显示已归档', style: TextStyle(fontSize: 13)),
+            ),
+          ],
+        ),
+      ],
+    ));
+    if (!_dshCollapsed) {
+      if (dshAll.isEmpty) {
+        children.add(_drawerEmptyHint(context, '暂无同步过来的 DSH 会话'));
+      } else if (wsKeys.isEmpty) {
+        children.add(_drawerEmptyHint(
+          context,
+          _dshArchiveFilter == 2 ? '没有已归档的 DSH 会话' : '没有未归档的 DSH 会话',
+        ));
+      } else {
+        for (final wsKey in wsKeys) {
+          final collapsedWs = _collapsedDshWorkspaces.contains(wsKey);
+          children.add(InkWell(
+            onTap: () => setState(() {
+              if (collapsedWs) {
+                _collapsedDshWorkspaces.remove(wsKey);
+              } else {
+                _collapsedDshWorkspaces.add(wsKey);
+              }
+            }),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 6, 6, 2),
+              child: Row(
+                children: [
+                  Icon(collapsedWs ? Icons.chevron_right : Icons.expand_more, size: 18, color: muted),
+                  const Icon(Icons.folder_outlined, size: 17, color: Color(0xFF0284C7)),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      _dshWorkspaceLabel(wsKey),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  _drawerNewSessionButton('在这个工作区新建会话', () async {
+                    final messenger = ScaffoldMessenger.of(context);
+                    FocusManager.instance.primaryFocus?.unfocus();
+                    Navigator.pop(context);
+                    final created = await chat.createDshSessionInWorkspace(wsKey);
+                    if (created == null) {
+                      messenger.showSnackBar(
+                        const SnackBar(content: Text('新建会话失败：电脑端桥接可能不在线')),
+                      );
+                    }
+                  }),
+                ],
+              ),
+            ),
+          ));
+          if (!collapsedWs) {
+            for (final s in groups[wsKey]!) {
+              children.add(_drawerSessionTile(context, chat, s, indented: true));
+            }
+          }
+        }
+      }
+    }
+    children.add(const SizedBox(height: 12));
+    return ListView(padding: EdgeInsets.zero, children: children);
   }
 
   void _showModelSelector(BuildContext context) {
@@ -512,54 +785,12 @@ class _ChatScreenState extends State<ChatScreen> {
                       style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                     ),
                     const Spacer(),
-                    IconButton(
-                      icon: const Icon(Icons.add),
-                      onPressed: () {
-                        FocusManager.instance.primaryFocus?.unfocus();
-                        chat.createNewSession();
-                        Navigator.pop(context);
-                      },
-                    ),
                   ],
                 ),
               ),
               const Divider(height: 1),
               Expanded(
-                child: ListView.builder(
-                  itemCount: chat.sessions.length,
-                  itemBuilder: (ctx, index) {
-                    final session = chat.sessions[index];
-                    final isSelected = chat.currentSession?.id == session.id;
-
-                    return ListTile(
-                      selected: isSelected,
-                      selectedTileColor: isDark
-                          ? const Color(0xFF1E293B)
-                          : const Color(0xFFE0F2FE),
-                      title: Text(
-                        session.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                        ),
-                      ),
-                      subtitle: Text(
-                        session.model ?? 'deepseek-v4-flash',
-                        style: const TextStyle(fontSize: 11),
-                      ),
-                      onTap: () {
-                        FocusManager.instance.primaryFocus?.unfocus();
-                        _pendingSessionSelection = session;
-                        Navigator.pop(context);
-                      },
-                      // 侧边栏消息仅支持长按重命名，严禁删除
-                      onLongPress: () {
-                        _showRenameSessionDialog(context, session);
-                      },
-                    );
-                  },
-                ),
+                child: _buildSessionDrawerList(context, chat),
               ),
               const Divider(height: 1),
               ListTile(

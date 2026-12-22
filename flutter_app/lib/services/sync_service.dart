@@ -1119,7 +1119,14 @@ class SyncService {
     final cleanUserId = userId.trim();
     if (cleanUserId.isEmpty || messages.isEmpty) return false;
 
-    final validMessages = messages
+    // 2026-12-23：DSH 会话（dsh: 开头）的消息不落中继 —— 它们是电脑端 DSH 对话的本地缓存，
+    // 中继只存会话目录；消息由桥接实时转发 / 点开会话时按需取。这里直接跳过，不入待推队列。
+    final nonDshMessages = messages
+        .where((m) => !m.sessionId.trim().startsWith('dsh:'))
+        .toList();
+    if (nonDshMessages.isEmpty) return true;
+
+    final validMessages = nonDshMessages
         .where((m) =>
             !m.isStreaming &&
             // 断流占位文案绝不推云端：它会把服务端其实已经跑完的完整回答覆盖掉
@@ -1139,7 +1146,7 @@ class SyncService {
 
     // 待推队列里要记的是**原始消息 id**（不是过滤后的），否则被过滤掉的那条
     // 永远出不了队，会一直卡在队列里反复重试。
-    final pushIds = messages.map((m) => m.id).where((id) => id.isNotEmpty).toList();
+    final pushIds = nonDshMessages.map((m) => m.id).where((id) => id.isNotEmpty).toList();
 
     try {
       final url = '$serverBaseUrl/api/sync-messages';
@@ -1593,10 +1600,28 @@ class SyncService {
         l.lastSummarizedIndex = r.lastSummarizedIndex;
         if (r.model != null && r.model!.isNotEmpty) l.model = r.model;
         if (r.workspace != null && r.workspace!.isNotEmpty) l.workspace = r.workspace;
+        l.archived = r.archived;
         l.isSynced = true;
         await storage.saveSession(l);
         touchedOut?.add(l.id);
         changed = true;
+      } else if (l.id.startsWith('dsh:')) {
+        // DSH 归档状态由电脑端 DSH 的归档集合决定，改了归档不会动会话的 updatedAt，
+        // 所以不能只按「谁更新」来合 —— 每次都以云端目录里的 archived 为准对齐。
+        var touched = false;
+        if (l.archived != r.archived) {
+          l.archived = r.archived;
+          touched = true;
+        }
+        if ((l.workspace ?? '').isEmpty && (r.workspace ?? '').isNotEmpty) {
+          l.workspace = r.workspace;
+          touched = true;
+        }
+        if (touched) {
+          await storage.saveSession(l);
+          touchedOut?.add(l.id);
+          changed = true;
+        }
       }
     }
 
@@ -2364,6 +2389,89 @@ class SyncService {
       debugPrint('[SyncService] createAgentSession error: $e');
     }
     return null;
+  }
+
+  // ==================== DSH 镜像会话：按需取历史 / 归档（2026-12-23） ====================
+  //
+  // 中继不存 DSH 的消息。点开某个 dsh: 会话时调 /api/agent/dsh-history，中继把请求转给
+  // 电脑端桥接现取最近若干条回给 App（App 只落本地缓存）。
+  Future<Map<String, dynamic>> fetchDshHistory({
+    required String userId,
+    required String token,
+    required String sessionId,
+    required String clientSessionId,
+    int limit = 120,
+  }) async {
+    final cleanToken = token.trim();
+    if (cleanToken.isEmpty) return {'ok': false, 'messages': const [], 'error': '没有桥接 Token'};
+    try {
+      final resp = await _dio.post(
+        '$serverBaseUrl/api/agent/dsh-history',
+        data: {
+          'userId': userId.trim(),
+          'token': cleanToken,
+          'sessionId': sessionId.trim(),
+          'limit': limit,
+        },
+        options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),
+      );
+      if (resp.statusCode == 200 && resp.data is Map) {
+        final data = Map<String, dynamic>.from(resp.data as Map);
+        return {
+          'ok': true,
+          'messages': data['messages'] is List ? data['messages'] as List : const [],
+          'error': '',
+        };
+      }
+      return {'ok': false, 'messages': const [], 'error': '中继返回 HTTP ${resp.statusCode}'};
+    } catch (e) {
+      _checkAndTriggerForceLogout(e);
+      var msg = '连接不到中继';
+      try {
+        final data = (e as dynamic).response?.data;
+        if (data is Map && data['error'] != null) msg = data['error'].toString();
+      } catch (_) {}
+      debugPrint('[SyncService] fetchDshHistory error: $e');
+      return {'ok': false, 'messages': const [], 'error': msg};
+    }
+  }
+
+  /// App 上的「归档 / 取消归档」按钮：经中继转发给电脑端 DSH 执行，成功才算成功。
+  Future<Map<String, dynamic>> setDshSessionArchived({
+    required String userId,
+    required String token,
+    required String sessionId,
+    required bool archived,
+    required String clientSessionId,
+  }) async {
+    final cleanToken = token.trim();
+    if (cleanToken.isEmpty) return {'ok': false, 'error': '没有桥接 Token'};
+    try {
+      final resp = await _dio.post(
+        '$serverBaseUrl/api/agent/dsh-archive-session',
+        data: {
+          'userId': userId.trim(),
+          'token': cleanToken,
+          'sessionId': sessionId.trim(),
+          'archived': archived,
+        },
+        options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),
+      );
+      if (resp.statusCode == 200 && resp.data is Map && (resp.data as Map)['success'] != false) {
+        return {'ok': true, 'error': ''};
+      }
+      final data = resp.data is Map ? Map<String, dynamic>.from(resp.data as Map) : null;
+      return {'ok': false, 'error': data?['error']?.toString() ?? '中继返回 HTTP ${resp.statusCode}'};
+    } catch (e) {
+      _checkAndTriggerForceLogout(e);
+      var msg = '连接不到中继';
+      try {
+        final data = (e as dynamic).response?.data;
+        if (data is Map && data['error'] != null) msg = data['error'].toString();
+      } catch (_) {}
+      debugPrint('[SyncService] setDshSessionArchived error: $e');
+      return {'ok': false, 'error': msg};
+    }
   }
 
   /// 经由服务器中继管道直接流式监听 Agent 执行状态与最终模型回复 (SSE 管道)

@@ -1977,31 +1977,49 @@ async def try_handle_dsh_command(prompt: str, session_id: str, harness_url: str)
         return True, f"✅ 已把当前会话的权限预设切换为「{arg}」"
     return False, f"❌ 切换权限预设失败：{detail}"
 
-async def archive_dsh_session(harness_url: str, session_id: str):
-    """归档本地宿主会话 (DELETE /v1/sessions/:id)"""
+async def dsh_set_session_archived(harness_url: str, session_id: str, archived: bool):
+    """DSH 0.3 归档 / 取消归档（HTTP unary Remote RPC：workspace/archiveSession | unarchiveSession）。
+
+    旧的 DELETE /v1/sessions/:id 是 0.2 时代的东西，0.3 已没有这个路由；
+    归档只是从工作区分组里隐藏，会话本身和文件都不动。返回 (ok, 响应或错误串)。
+    """
     if not session_id:
         return False, "缺少会话ID"
-    harness_base = harness_url.rstrip("/")
-    loop = asyncio.get_running_loop()
-    candidates = [f"{harness_base}/v1/sessions/{urllib.parse.quote(session_id)}"]
-    if "3080" in harness_base:
-        candidates.append(f"{harness_base.replace('3080', '3081')}/v1/sessions/{urllib.parse.quote(session_id)}")
+    method = "workspace/archiveSession" if archived else "workspace/unarchiveSession"
+    # 归档正在跑的会话会被 DSH 拒绝（workspace/session-active）；这里不传 stopActivity，
+    # 失败就把原因原样带回 App，不替用户把正在跑的任务停掉。
+    ok, val = await dsh_remote_rpc(
+        harness_url, method, {"request": {"sessionId": session_id}}, timeout=8.0
+    )
+    if ok and isinstance(val, dict):
+        return True, val
+    return False, str(val)
 
-    for url in candidates:
-        def do_del():
-            req = urllib.request.Request(
-                url,
-                headers={"Accept": "application/json"},
-                method="DELETE"
-            )
-            with GLOBAL_HTTP_CLIENT.direct_opener.open(req, timeout=3) as resp:
-                return resp.read().decode("utf-8")
-        try:
-            raw = await loop.run_in_executor(None, do_del)
-            return True, raw
-        except Exception:
-            continue
-    return False, "归档失败"
+
+async def dsh_get_archived_session_ids(harness_url: str):
+    """读 DSH 当前的归档集合（id 集合）；失败返回 None。
+
+    DSH 0.3 只把归档集合放在 workspace/follow 的流式基线里，没有独立的 unary 读接口。
+    `workspace/unarchiveSession` 对「没归档 / 不存在」的 id 是幂等的 no-op，响应里会带
+    完整的 archivedSessionIds —— 所以拿一个绝不可能存在的哨兵 id 去调一次，只读不写。
+    """
+    ok, val = await dsh_remote_rpc(
+        harness_url,
+        "workspace/unarchiveSession",
+        {"request": {"sessionId": "__lxai_read_archived_probe__"}},
+        timeout=5.0,
+    )
+    if ok and isinstance(val, dict) and isinstance(val.get("archivedSessionIds"), list):
+        return {str(x) for x in val.get("archivedSessionIds") if x}
+    return None
+
+
+async def archive_dsh_session(harness_url: str, session_id: str):
+    """归档本地宿主会话（改走 DSH 0.3 的 workspace/archiveSession）。"""
+    ok, val = await dsh_set_session_archived(harness_url, session_id, True)
+    if ok:
+        return True, json.dumps(val, ensure_ascii=False)
+    return False, val
 
 # 工具参数摘要按这个顺序找第一个有值的键（不同工具关心的键不一样）
 _TOOL_SUMMARY_KEYS = (
@@ -2382,6 +2400,9 @@ async def create_dsh_session_explicit(harness_url: str, workspace: str = "", tit
         )
         if not rename_ok:
             print(f"[create_session] 会话 {sid} 已创建但重命名失败: {rename_val}", flush=True)
+        # 刚建的空会话也是 App 侧边栏要立刻看到的一条：登记进目录同步的保留名单，
+        # 直到它发了第一条消息变成非空（见 dsh_sync_tick 的目录段）。
+        DSH_SYNC_KEEP_BLANK.add(sid)
         session_info = {
             "id": sid,
             "sessionId": sid,
@@ -3403,18 +3424,24 @@ async def poll_device_auth_token(server_base: str, session_code: str, timeout_se
 #     dsh_sync_note_dispatch() 在派发期间压制该会话的导入，结束后把游标直接推到最新，
 #     避免同一条消息在 App 里出现两份。
 DSH_SYNC_POLL_SECONDS = 2.5
-DSH_SYNC_BACKFILL_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
-DSH_SYNC_BACKFILL_MAX_MESSAGES = 30
 DSH_SYNC_MAX_PAGES_PER_TICK = 6
 DSH_SYNC_EVENT_PAGE_MESSAGES = 60
+DSH_SYNC_HISTORY_DEFAULT_LIMIT = 60
+# 空会话（blank）默认不进目录（DSH 里没发过消息的草稿）；但刚落成 / 桥接代建的会话要进，
+# 否则 App 刚点「新建会话」插进来的那条会被下一轮 full 目录同步当「电脑端已删」清掉。
+DSH_SYNC_BLANK_GRACE_MS = 24 * 60 * 60 * 1000
+DSH_SYNC_KEEP_BLANK = set()
 
 _dsh_sync_state = {
     "initialized": False,
-    "seen_updated": {},     # dsh sessionId -> 上次看到的 updatedAt(ms)
-    "last_seq": {},         # dsh sessionId -> 已处理到的 seq（含被压制跳过的）
-    "suppress_until": {},   # dsh sessionId -> 压制到期时间（float("inf") = 派发中）
-    "skip_to_latest": set(),  # 压制结束后需要把游标直接推到最新、不导入的会话
-    "was_running": set(),   # 上一轮 running=true 的会话：跑完那一轮还要再补拉一次事件
+    "dir_initialized": False,  # 首次目录同步是否已成功送达中继
+    "dir_sig": {},             # dsh sessionId -> 目录签名（标题/更新时间/cwd/归档），变了才重发目录
+    "archived_ids": set(),     # 最近一次从 DSH workspace registry 读到的归档会话 id 集合
+    "seen_updated": {},        # dsh sessionId -> 上次看到的 updatedAt(ms)
+    "last_seq": {},            # dsh sessionId -> 已转发/已跳过的最新 seq 游标
+    "suppress_until": {},      # dsh sessionId -> 压制到期时间（float("inf") = 派发中）
+    "skip_to_latest": set(),   # 压制结束后需要把游标直接推到最新、不转发的会话
+    "was_running": set(),      # 上一轮 running=true 的会话：跑完那一轮还要再补拉一次事件
 }
 _DSH_SYNC_TASK = None
 
@@ -3510,28 +3537,63 @@ def dsh_sync_collect_records(page: dict) -> list:
     return out
 
 
-async def dsh_sync_post_import(server_base: str, token: str, sessions: list, messages: list) -> bool:
-    if not sessions and not messages:
-        return True
+async def dsh_sync_post_directory(server_base: str, token: str, sessions: list, full: bool = True) -> bool:
+    """把 DSH 会话目录（标题/工作区/更新时间/归档）发给中继 —— 中继只存这份目录。"""
     url = f"{server_base}/api/agent/import-dsh"
     loop = asyncio.get_running_loop()
     try:
         status, body = await loop.run_in_executor(
             None,
-            lambda: http_post_json_ex(url, {"token": token, "sessions": sessions, "messages": messages}, timeout=25),
+            lambda: http_post_json_ex(url, {"token": token, "sessions": sessions, "full": bool(full)}, timeout=25),
         )
     except Exception as e:
-        print(f"\033[93m[DSH同步] 导入请求失败（网络）: {e!r}\033[0m")
+        print(f"\033[93m[DSH同步] 目录同步请求失败（网络）: {e!r}\033[0m")
         return False
     if status == 200:
         return True
     hint = body.get("error") if isinstance(body, dict) else str(body)[:120]
-    print(f"\033[93m[DSH同步] 导入被拒 HTTP {status}: {hint}\033[0m")
+    print(f"\033[93m[DSH同步] 目录同步被拒 HTTP {status}: {hint}\033[0m")
     return False
 
 
+async def dsh_sync_post_live(server_base: str, token: str, session_id: str, messages: list) -> bool:
+    """把电脑端新产生的 DSH 消息推给中继实时转发（中继不落库，只发给在线设备）。"""
+    if not messages:
+        return True
+    url = f"{server_base}/api/agent/dsh-live"
+    loop = asyncio.get_running_loop()
+    try:
+        status, body = await loop.run_in_executor(
+            None,
+            lambda: http_post_json_ex(
+                url, {"token": token, "sessionId": session_id, "messages": messages}, timeout=20
+            ),
+        )
+    except Exception as e:
+        print(f"\033[93m[DSH同步] 消息实时转发失败（网络）: {e!r}\033[0m")
+        return False
+    if status == 200:
+        return True
+    hint = body.get("error") if isinstance(body, dict) else str(body)[:120]
+    print(f"\033[93m[DSH同步] 实时转发被拒 HTTP {status}: {hint}\033[0m")
+    return False
+
+
+def _dsh_dir_sig(title: str, updated, cwd: str, archived: bool) -> str:
+    return f"{title}\x1f{updated}\x1f{cwd}\x1f{1 if archived else 0}"
+
+
 async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
-    """一轮同步：session/list 发现变化 → session/events 拉新事件 → 导入中继。"""
+    """一轮同步（2026-12-23 口径）：中继只存会话目录；消息实时转发不落库，历史由 App 点开时按需取。
+
+    · 目录：所有非空、顶层 DSH 会话（不限于最近 7 天）的 标题 / cwd / updatedAt / 归档状态；
+      任何一项变了就把完整目录发一次（full=True，中继据此清掉电脑端已删掉的会话）。
+    · 消息：只转发「这一轮新产生的」——首次见到某个会话只把游标定到最新，不灌历史；
+      之后 updatedAt 变了 / 正在跑 / 刚跑完，就用 session/events 拉游标之后的事件，转成
+      App 消息形状 POST /api/agent/dsh-live，由中继实时转发给在线 App（中继不保存）。
+    · 桥接自己替 App 派任务（run_agent）时，派发期间压制该会话的转发，结束后游标推到最新，
+      这一轮由 App 自己收结果，避免出现两份。
+    """
     state = _dsh_sync_state
     ok, val = await dsh_remote_rpc(harness_url, "session/list", {"_request": {}}, timeout=8.0)
     if not ok or not isinstance(val, dict):
@@ -3539,7 +3601,7 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
     items = val.get("items") or []
     now = time.time()
 
-    # 压制到期的会话 → 下一轮把游标直接推到最新（派发期间那几轮由 App 自己收，不导入）
+    # 压制到期的会话 → 下一轮把游标直接推到最新（派发期间那几轮由 App 自己收，不重复转发）
     for sid in list(state["suppress_until"].keys()):
         until = state["suppress_until"].get(sid, 0)
         if isinstance(until, (int, float)) and until > now:
@@ -3547,7 +3609,44 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
         state["suppress_until"].pop(sid, None)
         state["skip_to_latest"].add(sid)
 
-    first_run = not state["initialized"]
+    # 归档集合（DSH 权威，存在 workspace registry；归档不改变会话的 updatedAt，所以每轮都读）
+    archived = await dsh_get_archived_session_ids(harness_url)
+    if archived is not None:
+        state["archived_ids"] = archived
+    archived_ids = state.get("archived_ids") or set()
+
+    # ---- 1) 目录（所有非空顶层会话）----
+    dir_rows = []
+    new_sig = {}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        sid = str(it.get("sessionId") or "").strip()
+        if not sid:
+            continue
+        if it.get("parentSessionId") or it.get("origin") in ("subagent", "side"):
+            continue
+        updated = it.get("updatedAt") or 0
+        if it.get("blank"):
+            # 新建的空会话（24 小时内）或桥接替 App 建的会话保留在目录里；老的空白草稿不导。
+            is_recent_blank = (now * 1000 - updated) <= DSH_SYNC_BLANK_GRACE_MS
+            if sid not in DSH_SYNC_KEEP_BLANK and not is_recent_blank:
+                continue
+        proj = ((it.get("projections") or {}).get("values") or {})
+        title = str(proj.get("title") or ("新对话" if it.get("blank") else "电脑端会话"))
+        cwd = str(it.get("cwd") or "")
+        is_arch = sid in archived_ids
+        new_sig[sid] = _dsh_dir_sig(title, updated, cwd, is_arch)
+        dir_rows.append({"id": sid, "title": title, "updatedAt": updated, "cwd": cwd, "archived": is_arch})
+    if (not state["dir_initialized"]) or new_sig != state["dir_sig"]:
+        posted = await dsh_sync_post_directory(server_base, token, dir_rows, full=True)
+        if posted:
+            if not state["dir_initialized"]:
+                print(f"\033[96m[DSH同步] 会话目录已同步：{len(dir_rows)} 个会话（中继只存目录，不存消息）\033[0m")
+            state["dir_sig"] = new_sig
+            state["dir_initialized"] = True
+
+    # ---- 2) 新消息：实时转发，不落中继 ----
     for it in items:
         if not isinstance(it, dict):
             continue
@@ -3567,23 +3666,16 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
         running = bool(it.get("running"))
         was_running = sid in state["was_running"]
         mode = None
-        session_dirty = False
         if sid in state["skip_to_latest"]:
             mode = "cursor_only"
         elif prev_updated is None:
-            # 第一次见：首次启动时只回填最近的；之后新建的会话从开头（能翻到多少算多少）
-            if first_run and (now * 1000 - updated > DSH_SYNC_BACKFILL_WINDOW_MS):
-                mode = "cursor_only"
-            else:
-                mode = "backfill"
-            session_dirty = True
+            # 第一次见到：只把游标定到最新，不灌历史 —— 历史等 App 点开时经 dsh_fetch_history 按需取
+            mode = "cursor_only"
         elif updated > prev_updated:
             mode = "incremental"
-            session_dirty = True
         elif running or was_running:
-            # ⚠️ DSH 的 session/list.updatedAt 只在**新的用户输入**时变（实测：助手还在跑时
-            #    它一直停在用户那条消息的时间）。助手这一轮还在跑（running=true）或刚跑完
-            #    （上一轮 was_running），要靠 session/events 的 cursor 是否前进判断有没有新内容。
+            # DSH 的 session/list.updatedAt 只在新的用户输入时变；助手这一轮还在跑或刚跑完，
+            # 要靠 session/events 的 cursor 是否前进判断有没有新内容。
             mode = "incremental"
         if running:
             state["was_running"].add(sid)
@@ -3592,7 +3684,6 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
         if mode is None:
             continue
 
-        session_row = {"id": sid, "title": title, "updatedAt": updated, "cwd": it.get("cwd") or ""}
         try:
             if mode == "cursor_only":
                 page = await dsh_sync_fetch_events(harness_url, sid, 1)
@@ -3604,38 +3695,6 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
                 state["seen_updated"][sid] = updated
                 state["skip_to_latest"].discard(sid)
                 state["was_running"].discard(sid)
-                continue
-
-            if mode == "backfill":
-                pages = []
-                before = None
-                cursor = None
-                for _ in range(DSH_SYNC_MAX_PAGES_PER_TICK):
-                    page = await dsh_sync_fetch_events(harness_url, sid, DSH_SYNC_EVENT_PAGE_MESSAGES, before_seq=before)
-                    if page is None:
-                        break
-                    if cursor is None and isinstance(page.get("cursor"), int):
-                        cursor = page.get("cursor")
-                    recs = dsh_sync_collect_records(page)
-                    if not recs:
-                        break
-                    pages.insert(0, recs)
-                    if not page.get("hasMore"):
-                        break
-                    first_seq = recs[0].get("seq")
-                    if not isinstance(first_seq, int) or first_seq <= 0:
-                        break
-                    before = first_seq
-                if cursor is None:
-                    continue
-                events = [ev for recs in pages for ev in recs]
-                msgs = dsh_sync_messages_from_events(sid, events)
-                msgs = msgs[-DSH_SYNC_BACKFILL_MAX_MESSAGES:]
-                await dsh_sync_post_import(server_base, token, [session_row], msgs)
-                state["last_seq"][sid] = cursor
-                state["seen_updated"][sid] = updated
-                if msgs:
-                    print(f"\033[96m[DSH同步] 回填「{title[:20]}」{len(msgs)} 条\033[0m")
                 continue
 
             # incremental：从最新一页往回翻，直到盖住 last_seq（或翻页上限）
@@ -3673,14 +3732,16 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
                 continue
             new_events = [ev for ev in collected if isinstance(ev.get("seq"), int) and ev["seq"] > last_seq]
             msgs = dsh_sync_messages_from_events(sid, new_events)
-            if msgs or session_dirty:
-                posted = await dsh_sync_post_import(
-                    server_base, token, [session_row] if session_dirty else [], msgs
-                )
-                if not posted:
-                    continue  # 没送达：游标不动，下一轮重试（消息 id 幂等）
             if msgs:
-                print(f"\033[96m[DSH同步] 「{title[:20]}」新增 {len(msgs)} 条\033[0m")
+                posted = await dsh_sync_post_live(server_base, token, sid, msgs)
+                if not posted:
+                    # 没转发成功：游标不动，下一轮重试（App 按消息 id 去重）。
+                    # 若这轮是靠「刚跑完（was_running）」才进来的，要把标记放回去，
+                    # 否则下一轮 updatedAt 没再变，就再也不会重试。
+                    if was_running:
+                        state["was_running"].add(sid)
+                    continue
+                print(f"\033[96m[DSH同步] 「{title[:20]}」新消息 {len(msgs)} 条（实时转发，不存中继）\033[0m")
             state["seen_updated"][sid] = updated
             if hit_cap and collected:
                 first_kept = collected[0].get("seq")
@@ -3693,7 +3754,7 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
 
     if not state["initialized"]:
         state["initialized"] = True
-        print("\033[96m[DSH同步] 首次扫描完成：之后电脑端新消息会同步到 App\033[0m")
+        print("\033[96m[DSH同步] 首次扫描完成：之后电脑端的新消息会实时转发到在线 App（不落中继）\033[0m")
 
 
 async def dsh_sync_loop(args, token: str, server_base: str):
@@ -4108,6 +4169,63 @@ async def run_bridge_client(args):
                                 "workspaces": cur_ws,
                                 "sessions": cur_sess
                             }))
+                            continue
+
+                        if isinstance(mtype, str) and mtype.startswith("dsh_") and mtype.endswith("_session") or mtype == "dsh_fetch_history":
+                            print(f"\033[96m[DSH同步] 收到中继命令: {mtype}\033[0m", flush=True)
+
+                        if mtype in ("dsh_archive_session", "dsh_unarchive_session"):
+                            # App 会话管理 / 侧边栏的「归档 / 取消归档」按钮：转发给 DSH 执行。
+                            # 结果回给中继（由中继更新会话目录并等这条响应），顺便刷新本地列表缓存。
+                            arch_task_id = msg.get("taskId")
+                            arch_sid = str(msg.get("sessionId") or "").strip()
+                            arch_url = msg.get("harnessUrl", args.harness_url)
+                            want_archive = mtype == "dsh_archive_session"
+                            arch_ok, arch_res = await dsh_set_session_archived(arch_url, arch_sid, want_archive)
+                            arch_err = "" if arch_ok else (arch_res if isinstance(arch_res, str) else json.dumps(arch_res, ensure_ascii=False))
+                            if arch_ok:
+                                print(f"\033[92m[DSH同步] 已{'归档' if want_archive else '取消归档'}会话 {arch_sid[:20]}…\033[0m")
+                            else:
+                                print(f"\033[91m[DSH同步] {'归档' if want_archive else '取消归档'}失败 {arch_sid[:20]}…: {arch_err}\033[0m")
+                            await ws.send(json.dumps({
+                                "type": f"{mtype}_result",
+                                "taskId": arch_task_id,
+                                "sessionId": arch_sid,
+                                "success": arch_ok,
+                                "error": arch_err,
+                            }))
+                            continue
+
+                        if mtype == "dsh_fetch_history":
+                            # App 点开某个 DSH 会话时的按需取历史：只回最近 limit 条，App 本地缓存；
+                            # 中继只转发不落库。
+                            hist_task_id = msg.get("taskId")
+                            hist_sid = str(msg.get("sessionId") or "").strip()
+                            hist_url = msg.get("harnessUrl", args.harness_url)
+                            try:
+                                hist_limit = max(1, min(200, int(msg.get("limit") or 60)))
+                            except Exception:
+                                hist_limit = 60
+                            hist_page = await dsh_sync_fetch_events(hist_url, hist_sid, hist_limit) if hist_sid else None
+                            if hist_page is None:
+                                await ws.send(json.dumps({
+                                    "type": "dsh_history_result",
+                                    "taskId": hist_task_id,
+                                    "sessionId": hist_sid,
+                                    "success": False,
+                                    "error": "电脑端读取这条 DSH 会话失败",
+                                    "messages": [],
+                                }))
+                            else:
+                                hist_msgs = dsh_sync_messages_from_events(hist_sid, dsh_sync_collect_records(hist_page))
+                                print(f"\033[96m[DSH同步] 按需取历史 {hist_sid[:20]}… → {len(hist_msgs)} 条（只回 App，不落中继）\033[0m")
+                                await ws.send(json.dumps({
+                                    "type": "dsh_history_result",
+                                    "taskId": hist_task_id,
+                                    "sessionId": hist_sid,
+                                    "success": True,
+                                    "messages": hist_msgs[-hist_limit:],
+                                }))
                             continue
 
                         if mtype == "create_session":
