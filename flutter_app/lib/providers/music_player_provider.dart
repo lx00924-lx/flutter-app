@@ -1960,12 +1960,21 @@ class MusicPlayerProvider extends ChangeNotifier {
   }
 
   /// 下载一首云端歌。本地曲目本来就在磁盘上，直接忽略。
-  Future<void> downloadTrack(MusicTrack track) async {
-    final prepared = await _prepareServerDownload(track, bulk: false);
+  Future<void> downloadTrack(MusicTrack track, {bool bulk = false}) async {
+    final prepared = await _prepareServerDownload(track, bulk: bulk);
     if (prepared == null) return;
+    await _enqueuePreparedDownload(prepared);
+  }
+
+  Future<void> _enqueuePreparedDownload(_PreparedServerDownload prepared) async {
     final dir = await _resolveDownloadDir();
     await MusicDownloadService.instance
         .enqueue(track: prepared.track, url: prepared.url, targetDir: dir);
+  }
+
+  MusicTrack? _trackForServerId(String serverId) {
+    final idx = _tracks.indexWhere((t) => t.serverId == serverId);
+    return idx >= 0 ? _tracks[idx] : null;
   }
 
   Future<_PreparedServerDownload?> _prepareServerDownload(
@@ -2042,25 +2051,31 @@ class MusicPlayerProvider extends ChangeNotifier {
       await refreshServerLibrary(silent: true);
     }
 
-    final dir = await _resolveDownloadDir();
     var enqueued = 0;
+    var unavailable = 0;
     for (final oldTrack in tracks) {
-      final idx =
-          _tracks.indexWhere((t) => t.serverId == oldTrack.serverId);
-      final track = idx >= 0 ? _tracks[idx] : oldTrack;
+      final track = _trackForServerId(oldTrack.serverId) ?? oldTrack;
       if (!_canStartNewDownload(track)) continue;
 
       final prepared = await _prepareServerDownload(track, bulk: true);
-      if (prepared == null) continue;
+      if (prepared == null) {
+        unavailable++;
+        continue;
+      }
 
-      await MusicDownloadService.instance
-          .enqueue(track: prepared.track, url: prepared.url, targetDir: dir);
+      await _enqueuePreparedDownload(prepared);
       enqueued++;
     }
 
-    _notice = enqueued > 0
-        ? '已把 $enqueued 首加入下载队列'
-        : '没有需要新下载的云端歌曲';
+    if (enqueued > 0 && unavailable > 0) {
+      _notice = '已把 $enqueued 首加入下载队列，$unavailable 首暂时无法下载';
+    } else if (enqueued > 0) {
+      _notice = '已把 $enqueued 首加入下载队列';
+    } else if (unavailable > 0) {
+      _notice = '$unavailable 首暂时无法下载，未加入队列';
+    } else {
+      _notice = '没有需要新下载的云端歌曲';
+    }
     notifyListeners();
   }
 
@@ -2082,19 +2097,51 @@ class MusicPlayerProvider extends ChangeNotifier {
   ///
   /// 必须走 [resumeDownload]：启动扫描恢复出来的旧任务可能没有 URL，
   /// 曲库里还存在时要重新取新鲜票据再入队，不能直接恢复旧 job 的空地址。
-  void resumeAllDownloads() {
+  Future<void> resumeAllDownloads() async {
     final resumable = MusicDownloadService.instance.tasks
         .where((task) =>
             task.state == DownloadState.paused ||
             task.state == DownloadState.failed)
         .toList();
-    for (final task in resumable) {
-      resumeDownload(task.serverId);
-    }
-    if (resumable.isNotEmpty) {
-      _notice = '已继续 ${resumable.length} 首暂停或失败的下载';
+    if (resumable.isEmpty) {
+      _notice = '没有可继续的下载任务';
       notifyListeners();
+      return;
     }
+
+    final hasExpiredTrack = resumable.any((task) {
+      final track = _trackForServerId(task.serverId);
+      return track != null && !track.ticketUsable;
+    });
+    if (hasExpiredTrack) {
+      await refreshServerLibrary(silent: true);
+    }
+
+    var resumed = 0;
+    var skipped = 0;
+    for (final task in resumable) {
+      final track = _trackForServerId(task.serverId);
+      if (track == null) {
+        await MusicDownloadService.instance.resume(task.serverId);
+        resumed++;
+        continue;
+      }
+
+      final prepared = await _prepareServerDownload(track, bulk: true);
+      if (prepared == null) {
+        skipped++;
+        continue;
+      }
+      await _enqueuePreparedDownload(prepared);
+      resumed++;
+    }
+
+    final summary = <String>[
+      if (resumed > 0) '已继续 $resumed 首下载',
+      if (skipped > 0) '$skipped 首本地已存在或不可下载',
+    ];
+    _notice = summary.isEmpty ? '没有可继续的下载任务' : summary.join('，');
+    notifyListeners();
   }
 
   void pauseDownload(String serverId) =>
@@ -2106,13 +2153,13 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 启动时 `scanExisting` 恢复出来的任务 URL 是空串，直接 resume 会拿空 URL
   /// 去请求、按普通网络错误退避重试 5 次后才失败，根本走不到刷票那条分支。
   /// 重新入队用的是同一个文件名，`.part` 和 ETag 都还在，照样从断点接着下。
-  void resumeDownload(String serverId) {
-    final idx = _tracks.indexWhere((t) => t.serverId == serverId);
-    if (idx >= 0) {
-      unawaited(downloadTrack(_tracks[idx]));
+  Future<void> resumeDownload(String serverId) async {
+    final track = _trackForServerId(serverId);
+    if (track != null) {
+      await downloadTrack(track);
       return;
     }
-    unawaited(MusicDownloadService.instance.resume(serverId));
+    await MusicDownloadService.instance.resume(serverId);
   }
 
   Future<void> cancelDownload(String serverId) =>

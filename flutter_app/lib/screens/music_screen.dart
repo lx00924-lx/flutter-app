@@ -949,13 +949,14 @@ class _MusicScreenState extends State<MusicScreen>
     }
   }
 
-  void _resumeAllCloudDownloads(
+  Future<void> _resumeAllCloudDownloads(
     BuildContext context,
     MusicPlayerProvider player,
-  ) {
-    player.resumeAllDownloads();
+  ) async {
+    await player.resumeAllDownloads();
+    if (!context.mounted) return;
     final notice = player.takeNotice();
-    if (context.mounted && notice != null) {
+    if (notice != null) {
       ScaffoldMessenger.of(context)
         ..clearSnackBars()
         ..showSnackBar(SnackBar(content: Text(notice)));
