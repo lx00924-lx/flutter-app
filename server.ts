@@ -1273,6 +1273,39 @@ const sweepUnreferencedOriginals = async (opts?: { graceMs?: number }): Promise<
   return removed;
 };
 
+/**
+ * 【安全】归属校验：这个 mediaId 是否被**该用户自己的**存活消息引用。
+ *
+ * 原图文件按 sha256 平铺在 originals/ 下（多用户同图会落在同一个文件），
+ * 光凭 verifyUserIdentity 只能证明"你是某个登录用户"，证明不了"这张图是发给你的"。
+ * 拿到合法 id 的其他账号不该能直取 —— 所以下载前按当前用户的 messages.attachments
+ * 精确匹配 mediaId=…，没有引用就当不存在（404，不确认 id 是否存在）。
+ * 只看当前用户：同内容被别人也发过时，对方消息里同样带着这个 id，他能取的是自己那份。
+ * 只查库不读盘：messages.attachments 就是权威来源（标记清除用的也是它）。
+ */
+const userReferencesMediaId = (userId: string, mediaId: string): boolean => {
+  if (!userId || !MEDIA_ID_PATTERN.test(mediaId)) return false;
+  try {
+    const db = getDb();
+    const rows = db
+      .prepare("SELECT attachments FROM messages WHERE user_id = ? AND attachments IS NOT NULL")
+      .all(userId) as any[];
+    for (const r of rows) {
+      const raw = typeof r?.attachments === "string" ? r.attachments : "";
+      if (!raw) continue;
+      MEDIA_ID_IN_ATTACHMENT.lastIndex = 0;
+      let hit: RegExpExecArray | null;
+      while ((hit = MEDIA_ID_IN_ATTACHMENT.exec(raw))) {
+        if (hit[1] === mediaId) return true;
+      }
+    }
+  } catch (err: any) {
+    // fail closed：查不了就当没有引用（宁可 404，也不把别人的图放出去）
+    console.error("[Media] 归属校验失败:", err?.message ?? err);
+  }
+  return false;
+};
+
 const retentionSweep = async (): Promise<void> => {
   const dayMs = 24 * 60 * 60 * 1000;
 
@@ -5963,6 +5996,10 @@ async function startServer() {
       if (!(await verifyUserIdentity(req, res, claimed, "读取原图"))) return;
       const mediaId = String(req.params.mediaId || "").toLowerCase();
       if (!MEDIA_ID_PATTERN.test(mediaId)) return res.status(400).json({ error: "INVALID_MEDIA_ID" });
+      // 【安全】只给"自己消息里引用过这个 id"的用户；没引用和文件不存在回同一个 404
+      if (!userReferencesMediaId(claimed, mediaId)) {
+        return res.status(404).json({ error: "MEDIA_NOT_FOUND" });
+      }
       const full = path.join(MEDIA_ORIGINALS_DIR, mediaId);
       try {
         const buf = await fs.readFile(full);
