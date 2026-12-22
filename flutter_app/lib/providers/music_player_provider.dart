@@ -1961,16 +1961,29 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   /// 下载一首云端歌。本地曲目本来就在磁盘上，直接忽略。
   Future<void> downloadTrack(MusicTrack track) async {
-    if (!track.isServer) return;
+    final prepared = await _prepareServerDownload(track, bulk: false);
+    if (prepared == null) return;
+    final dir = await _resolveDownloadDir();
+    await MusicDownloadService.instance
+        .enqueue(track: prepared.track, url: prepared.url, targetDir: dir);
+  }
+
+  Future<_PreparedServerDownload?> _prepareServerDownload(
+    MusicTrack track, {
+    required bool bulk,
+  }) async {
+    if (!track.isServer) return null;
     // 本地已有同 size 的文件（用户自己放的 / 以前下过、可能改了名）→ 不再下第二份。
     // ⚠️ 不入队、也不标成 done：列表上没有任务才是对的。
     if (track.sizeBytes > 0 &&
         LocalTrackIndexService.instance.has(track.sizeBytes)) {
-      // 中性提示，不是错误：目标状态（本地有这份文件）已经达成，只是没发生下载。
-      // UI 在下载动作结束后取一次（[takeNotice]）用 SnackBar 显示。
-      _notice = '本地已有这首歌，没有重复下载';
-      notifyListeners();
-      return;
+      if (!bulk) {
+        // 中性提示，不是错误：目标状态（本地有这份文件）已经达成，只是没发生下载。
+        // UI 在下载动作结束后取一次（[takeNotice]）用 SnackBar 显示。
+        _notice = '本地已有这首歌，没有重复下载';
+        notifyListeners();
+      }
+      return null;
     }
     var usable = track;
     // 和 _buildSource 同一个道理：拿快过期的票据去下，只会换来一个 401 再刷一次。
@@ -1978,21 +1991,110 @@ class MusicPlayerProvider extends ChangeNotifier {
       await refreshServerLibrary(silent: true);
       final idx = _tracks.indexWhere((t) => t.serverId == track.serverId);
       if (idx < 0) {
-        _error = '服务器曲库里已经没有这首歌了';
-        notifyListeners();
-        return;
+        if (!bulk) {
+          _error = '服务器曲库里已经没有这首歌了';
+          notifyListeners();
+        }
+        return null;
       }
       usable = _tracks[idx];
     }
     final url = MusicApiService.instance.absoluteStreamUrl(usable);
     if (url.isEmpty) {
-      _error = '这首歌没有下载地址';
+      if (!bulk) {
+        _error = '这首歌没有下载地址';
+        notifyListeners();
+      }
+      return null;
+    }
+    return _PreparedServerDownload(track: usable, url: url);
+  }
+
+  /// 是否存在排队中或下载中的任务，给「暂停全部」按钮判断启用态。
+  bool get hasActiveDownloads => MusicDownloadService.instance.tasks
+      .any((task) => task.isActive);
+
+  /// 是否存在已暂停或失败的任务，给「继续全部」按钮判断启用态。
+  bool get hasResumableDownloads => MusicDownloadService.instance.tasks
+      .any((task) =>
+          task.state == DownloadState.paused ||
+          task.state == DownloadState.failed);
+
+  /// 云端列表里是否还有可以新入队的曲目；已有任务的曲目交给对应任务流程。
+  bool get hasDownloadableServerTracks =>
+      serverTracks.any(_canStartNewDownload);
+
+  bool _canStartNewDownload(MusicTrack track) =>
+      downloadTaskOf(track) == null && !isDownloaded(track);
+
+  /// 把云端列表里还没下载、也没有现存任务的歌曲一次性加入队列。
+  ///
+  /// 并发上限仍由下载服务的 `_pump` 控制；这里只负责入队，不直接发起多路下载。
+  Future<void> downloadAllServerTracks() async {
+    final tracks = serverTracks;
+    if (tracks.isEmpty) {
+      _notice = '云端还没有歌曲';
       notifyListeners();
       return;
     }
+
+    if (tracks.any((track) => !track.ticketUsable)) {
+      await refreshServerLibrary(silent: true);
+    }
+
     final dir = await _resolveDownloadDir();
-    await MusicDownloadService.instance
-        .enqueue(track: usable, url: url, targetDir: dir);
+    var enqueued = 0;
+    for (final oldTrack in tracks) {
+      final idx =
+          _tracks.indexWhere((t) => t.serverId == oldTrack.serverId);
+      final track = idx >= 0 ? _tracks[idx] : oldTrack;
+      if (!_canStartNewDownload(track)) continue;
+
+      final prepared = await _prepareServerDownload(track, bulk: true);
+      if (prepared == null) continue;
+
+      await MusicDownloadService.instance
+          .enqueue(track: prepared.track, url: prepared.url, targetDir: dir);
+      enqueued++;
+    }
+
+    _notice = enqueued > 0
+        ? '已把 $enqueued 首加入下载队列'
+        : '没有需要新下载的云端歌曲';
+    notifyListeners();
+  }
+
+  /// 暂停所有排队中和下载中的任务；已完成任务不受影响。
+  void pauseAllDownloads() {
+    final active = MusicDownloadService.instance.tasks
+        .where((task) => task.isActive)
+        .toList();
+    for (final task in active) {
+      pauseDownload(task.serverId);
+    }
+    if (active.isNotEmpty) {
+      _notice = '已暂停 ${active.length} 首下载';
+      notifyListeners();
+    }
+  }
+
+  /// 继续所有已暂停或失败的任务。
+  ///
+  /// 必须走 [resumeDownload]：启动扫描恢复出来的旧任务可能没有 URL，
+  /// 曲库里还存在时要重新取新鲜票据再入队，不能直接恢复旧 job 的空地址。
+  void resumeAllDownloads() {
+    final resumable = MusicDownloadService.instance.tasks
+        .where((task) =>
+            task.state == DownloadState.paused ||
+            task.state == DownloadState.failed)
+        .toList();
+    for (final task in resumable) {
+      resumeDownload(task.serverId);
+    }
+    if (resumable.isNotEmpty) {
+      _notice = '已继续 ${resumable.length} 首暂停或失败的下载';
+      notifyListeners();
+    }
   }
 
   void pauseDownload(String serverId) =>
@@ -4181,4 +4283,14 @@ class MusicPlayerProvider extends ChangeNotifier {
     setQueue(items, label: '歌单：${playlist.name}');
     await playTrack(items.first);
   }
+}
+
+class _PreparedServerDownload {
+  const _PreparedServerDownload({
+    required this.track,
+    required this.url,
+  });
+
+  final MusicTrack track;
+  final String url;
 }
