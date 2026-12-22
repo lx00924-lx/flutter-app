@@ -1966,10 +1966,18 @@ class MusicPlayerProvider extends ChangeNotifier {
     await _enqueuePreparedDownload(prepared);
   }
 
-  Future<void> _enqueuePreparedDownload(_PreparedServerDownload prepared) async {
-    final dir = await _resolveDownloadDir();
-    await MusicDownloadService.instance
-        .enqueue(track: prepared.track, url: prepared.url, targetDir: dir);
+  Future<void> _enqueuePreparedDownload(
+    _PreparedServerDownload prepared, {
+    String? targetDir,
+    bool notify = true,
+  }) async {
+    final dir = targetDir ?? await _resolveDownloadDir();
+    await MusicDownloadService.instance.enqueue(
+      track: prepared.track,
+      url: prepared.url,
+      targetDir: dir,
+      notify: notify,
+    );
   }
 
   MusicTrack? _trackForServerId(String serverId) {
@@ -2053,6 +2061,7 @@ class MusicPlayerProvider extends ChangeNotifier {
 
     var enqueued = 0;
     var unavailable = 0;
+    final dir = await _resolveDownloadDir();
     for (final oldTrack in tracks) {
       final track = _trackForServerId(oldTrack.serverId) ?? oldTrack;
       if (!_canStartNewDownload(track)) continue;
@@ -2063,9 +2072,14 @@ class MusicPlayerProvider extends ChangeNotifier {
         continue;
       }
 
-      await _enqueuePreparedDownload(prepared);
+      await _enqueuePreparedDownload(
+        prepared,
+        targetDir: dir,
+        notify: false,
+      );
       enqueued++;
     }
+    if (enqueued > 0) MusicDownloadService.instance.flushBulkQueue();
 
     if (enqueued > 0 && unavailable > 0) {
       _notice = '已把 $enqueued 首加入下载队列，$unavailable 首暂时无法下载';
@@ -2119,6 +2133,7 @@ class MusicPlayerProvider extends ChangeNotifier {
 
     var resumed = 0;
     var skipped = 0;
+    final dir = await _resolveDownloadDir();
     for (final task in resumable) {
       final track = _trackForServerId(task.serverId);
       if (track == null) {
@@ -2132,9 +2147,14 @@ class MusicPlayerProvider extends ChangeNotifier {
         skipped++;
         continue;
       }
-      await _enqueuePreparedDownload(prepared);
+      await _enqueuePreparedDownload(
+        prepared,
+        targetDir: dir,
+        notify: false,
+      );
       resumed++;
     }
+    if (resumed > 0) MusicDownloadService.instance.flushBulkQueue();
 
     final summary = <String>[
       if (resumed > 0) '已继续 $resumed 首下载',

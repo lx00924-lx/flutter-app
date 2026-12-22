@@ -189,6 +189,7 @@ class MusicDownloadService extends ChangeNotifier {
     required MusicTrack track,
     required String url,
     required String targetDir,
+    bool notify = true,
   }) async {
     final id = track.serverId.isNotEmpty ? track.serverId : track.id;
 
@@ -214,7 +215,7 @@ class MusicDownloadService extends ChangeNotifier {
           (t) => t.copyWith(state: DownloadState.queued, clearError: true),
         );
         if (!_queue.contains(id)) _queue.add(id);
-        _notifyNow();
+        if (notify) _notifyNow();
         _pump();
       }
       return;
@@ -268,8 +269,14 @@ class MusicDownloadService extends ChangeNotifier {
           : (carry != null && carry.total > 0 ? carry.total : 0),
     );
     if (!_queue.contains(id)) _queue.add(id);
-    _notifyNow();
+    if (notify) _notifyNow();
     _pump();
+  }
+
+  /// 批量入队结束后统一启动队列并通知一次，避免逐首歌触发整表重建。
+  void flushBulkQueue() {
+    _pump();
+    _notifyNow();
   }
 
   // ------------------------------------------------------------------ 暂停 / 继续 / 取消
