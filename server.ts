@@ -2282,10 +2282,15 @@ function getChatCompletionsUrl(endpoint: string): string {
   return `${base}/chat/completions`;
 }
 
-// Ensure model_limits.json exists in messages_data/ (initialized from template if absent, NEVER overwriting existing local edits)
+// Ensure model_limits is initialized in kv (initialized from template if absent, NEVER overwriting existing local edits)
 async function ensureModelLimitsInitialized(): Promise<void> {
   try {
-    const exists = await fs.stat(MODEL_LIMITS_FILE).then(() => true).catch(() => false);
+    // 现在数据在 kv 表（键 model_limits）；原来用 fs.stat 看 messages_data/model_limits.json 只是迁移期的做法。
+    // 旧 JSON 清理后如果还看文件，每次启动 / GET /api/model-limits 都会把模板写回 kv，盖掉改过的上限。
+    const limitsKvKey = kvKeyFor(MODEL_LIMITS_FILE);
+    const exists = limitsKvKey
+      ? !!getDb().prepare("SELECT 1 AS x FROM kv WHERE key = ?").get(limitsKvKey)
+      : await fs.stat(MODEL_LIMITS_FILE).then(() => true).catch(() => false);
     if (!exists) {
       let initialData: Record<string, number> = {};
       try {
