@@ -233,65 +233,102 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
-  /// DSH 会话改名要等电脑端 DSH 确认；失败时回滚标题并在当前页提示原因。
-  Future<void> _renameSessionWithFeedback(
-    ChatProvider chat,
-    ScaffoldMessengerState messenger,
-    String sessionId,
-    String newTitle,
-  ) async {
-    final error = await chat.renameSession(sessionId, newTitle);
-    if (error != null) {
-      messenger.showSnackBar(SnackBar(content: Text('重命名失败：$error')));
-    }
-  }
-
+  /// 重命名会话弹窗。
+  ///
+  /// DSH 会话要等电脑端 DSH 确认改名；保存期间弹窗保持打开并显示 loading、
+  /// 禁止重复提交/返回，成功后才关闭，失败留在弹窗里显示原因。这样快速重开
+  /// 或重复点保存不会并发发请求，也不会让早先失败的回滚盖掉后一次成功的标题。
   void _showRenameSessionDialog(BuildContext context, ChatSession session) {
     final chat = context.read<ChatProvider>();
-    final messenger = ScaffoldMessenger.of(context);
     final controller = TextEditingController(text: session.title);
+    var saving = false;
+    String? errorText;
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Row(
-          children: [
-            Icon(Icons.edit_outlined, color: Color(0xFF0284C7), size: 22),
-            SizedBox(width: 8),
-            Text('重命名会话', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
-          ],
-        ),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: InputDecoration(
-            hintText: '请输入会话名称',
-            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          ),
-          onSubmitted: (val) {
-            final newTitle = val.trim();
-            if (newTitle.isNotEmpty) {
-              _renameSessionWithFeedback(chat, messenger, session.id, newTitle);
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          Future<void> submit() async {
+            if (saving) return;
+            final newTitle = controller.text.trim();
+            if (newTitle.isEmpty) {
+              setDialogState(() => errorText = '标题不能为空');
+              return;
             }
-            Navigator.pop(ctx);
-          },
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final newTitle = controller.text.trim();
-              if (newTitle.isNotEmpty) {
-                _renameSessionWithFeedback(chat, messenger, session.id, newTitle);
-              }
+            setDialogState(() {
+              saving = true;
+              errorText = null;
+            });
+            final error = await chat.renameSession(session.id, newTitle);
+            if (!ctx.mounted) return;
+            if (error == null) {
               Navigator.pop(ctx);
-            },
-            child: const Text('保存'),
-          ),
-        ],
+            } else {
+              setDialogState(() {
+                saving = false;
+                errorText = error;
+              });
+            }
+          }
+
+          return PopScope(
+            canPop: !saving,
+            child: AlertDialog(
+              title: const Row(
+                children: [
+                  Icon(Icons.edit_outlined, color: Color(0xFF0284C7), size: 22),
+                  SizedBox(width: 8),
+                  Text('重命名会话', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+                ],
+              ),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: controller,
+                    autofocus: true,
+                    enabled: !saving,
+                    decoration: InputDecoration(
+                      hintText: '请输入会话名称',
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    ),
+                    onSubmitted: (_) {
+                      if (!saving) submit();
+                    },
+                  ),
+                  if (errorText != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      '重命名失败：$errorText',
+                      style: const TextStyle(color: Color(0xFFDC2626), fontSize: 12),
+                    ),
+                  ],
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: saving ? null : () => Navigator.pop(ctx),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: saving
+                      ? null
+                      : () {
+                          submit();
+                        },
+                  child: saving
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Text('保存'),
+                ),
+              ],
+            ),
+          );
+        },
       ),
     );
   }

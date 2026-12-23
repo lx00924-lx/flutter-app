@@ -3857,12 +3857,29 @@ async def dsh_event_stream_loop(harness_url: str):
         delay = min(delay * 2, 5.0)
 
 
+async def _dsh_stop_event_task():
+    """停掉当前 DSH 事件流任务（同步循环重启/退出时调用，避免旧协程泄漏继续重连）。"""
+    global _DSH_EVENT_TASK
+    task = _DSH_EVENT_TASK
+    _DSH_EVENT_TASK = None
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+
 async def dsh_sync_loop(args, token: str, server_base: str):
     global _DSH_EVENT_TASK
     harness_url = str(getattr(args, "harness_url", "") or "http://127.0.0.1:3080").rstrip("/")
     if harness_url.endswith("/v1"):
         harness_url = harness_url[:-3]
     await asyncio.sleep(5)  # 等桥接先注册上线
+    # 如果同步循环被重启，先收掉上一轮拉起的事件流协程，再建新的 wake。
+    await _dsh_stop_event_task()
     _dsh_event_state["wake"] = asyncio.Event()
     if HAS_WEBSOCKETS:
         try:
@@ -3870,29 +3887,33 @@ async def dsh_sync_loop(args, token: str, server_base: str):
         except Exception as _ev_err:
             print(f"\033[93m[DSH同步] 事件流启动失败（退回 HTTP 兜底轮询）: {_ev_err!r}\033[0m")
     print(f"\033[96m[DSH同步] 电脑端对话 → App 同步已启动（WebSocket 事件驱动 + 每 {DSH_SYNC_POLL_SECONDS:.0f} 秒兜底核对）\033[0m")
-    while True:
-        cycle_started = time.monotonic()
-        try:
-            await dsh_sync_tick(harness_url, server_base, token)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            print(f"\033[93m[DSH同步] 本轮异常（下一轮继续）: {e!r}\033[0m")
-        wake = _dsh_event_state.get("wake")
-        if wake is None:
-            await asyncio.sleep(DSH_SYNC_POLL_SECONDS)
-            continue
-        try:
-            await asyncio.wait_for(wake.wait(), timeout=DSH_SYNC_POLL_SECONDS)
-            # 短抖动合并：一轮里连续追加几个事件只跑一轮 tick，避免重复拉取。
-            await asyncio.sleep(0.12)
-            wake.clear()
-            remain = DSH_SYNC_EVENT_MIN_INTERVAL - (time.monotonic() - cycle_started)
-            if remain > 0:
-                await asyncio.sleep(remain)
-        except asyncio.TimeoutError:
-            # 兜底核对到点；期间若刚好有事件唤醒也一起在下一轮处理。
-            pass
+    try:
+        while True:
+            cycle_started = time.monotonic()
+            try:
+                await dsh_sync_tick(harness_url, server_base, token)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"\033[93m[DSH同步] 本轮异常（下一轮继续）: {e!r}\033[0m")
+            wake = _dsh_event_state.get("wake")
+            if wake is None:
+                await asyncio.sleep(DSH_SYNC_POLL_SECONDS)
+                continue
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=DSH_SYNC_POLL_SECONDS)
+                # 短抖动合并：一轮里连续追加几个事件只跑一轮 tick，避免重复拉取。
+                await asyncio.sleep(0.12)
+                wake.clear()
+                remain = DSH_SYNC_EVENT_MIN_INTERVAL - (time.monotonic() - cycle_started)
+                if remain > 0:
+                    await asyncio.sleep(remain)
+            except asyncio.TimeoutError:
+                # 兜底核对到点；期间若刚好有事件唤醒也一起在下一轮处理。
+                pass
+    finally:
+        # 同步循环被取消/退出时一并收掉事件流任务；正常进程退出也走这里。
+        await _dsh_stop_event_task()
 
 
 async def run_bridge_client(args):
