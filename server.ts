@@ -5089,7 +5089,10 @@ async function startServer() {
           s &&
           typeof s.deletedAt === "number" &&
           now - s.deletedAt < DELETION_SIGNAL_TTL_MS &&
-          s.deletedAt > since,
+          s.deletedAt > since &&
+          // 2026-12-23：旧架构给 dsh: 会话留下的删除信号不再下发 —— DSH 镜像会话只归档不删除，
+          // 电脑端删掉的 DSH 会话由目录对账发 session_deleted；留着旧信号会让手机永远把该会话当待删。
+          !(s.kind === "session" && typeof s.id === "string" && s.id.startsWith("dsh:")),
       );
       res.json(list);
       logPoll(`del-sig:${userId}`, `[DEL-SIG] user=${userId} 下发 ${list.length} 条删除信号（since=${since}）`);
@@ -8402,12 +8405,12 @@ if %errorlevel% neq 0 (
           incomingById.delete(prevId);
           const prevMs = Date.parse(String(prev.updatedAt || "")) || 0;
           const row: any = { ...prev };
-          // 目录字段按 DSH 的 updatedAt 取新；归档状态属于 DSH 的归档集合、不随 updatedAt 变，每次都对齐。
-          if (inc.nowMs >= prevMs) {
-            row.title = inc.title;
-            row.updatedAt = new Date(inc.nowMs).toISOString();
-            row.workspace = inc.workspace;
-          }
+          // 2026-12-23：DSH 目录是 dsh: 会话的唯一真相 —— 标题（含 DSH 自动生成的标题）、
+          // 工作区、归档状态都以电脑端目录为准，不再按 updatedAt 让 App 的乐观改名盖住 DSH。
+          // updatedAt 只用于排序，取两者较新，避免刚在手机上改完名后时间往回跳。
+          row.title = inc.title;
+          row.updatedAt = new Date(Math.max(prevMs, inc.nowMs)).toISOString();
+          row.workspace = inc.workspace;
           row.archived = inc.archived;
           if (
             row.title !== prev.title ||
@@ -8606,6 +8609,71 @@ if %errorlevel% neq 0 (
     } catch (err: any) {
       console.error("[DSH Archive] 失败:", err?.message ?? err);
       res.status(500).json({ error: "Failed to archive DSH session" });
+    }
+  });
+
+  // 手机改 DSH 会话标题：转发给电脑端桥接调 DSH 0.3 的 session/rename，成功后再改中继目录。
+  // DSH 自动生成的标题则走反方向 —— 桥接每轮把目录（含标题）全量同步上来。
+  app.post("/api/agent/dsh-rename-session", async (req, res) => {
+    try {
+      const userId = String(req.body?.userId || "").trim();
+      const token = String(req.body?.token || "").trim();
+      let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
+      const title = String(req.body?.title || "").trim().slice(0, 200);
+      if (!userId || !rawSid || !title) return res.status(400).json({ error: "缺少 userId、sessionId 或标题" });
+      if (!(await verifyUserIdentity(req, res, userId, "重命名 DSH 会话"))) return;
+      if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
+      const owner = await resolveTokenOwnerUserId(token);
+      if (owner !== userId) return res.status(403).json({ error: "该桥接不属于当前账号" });
+      const agent = connectedAgents.get(token);
+      const ws = agent?.ws;
+      if (!agent || !ws || ws.readyState !== WSWebSocket.OPEN) {
+        return res.status(503).json({ error: "电脑端桥接未在线，暂时不能重命名" });
+      }
+      const taskId = `dsh_rename_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      ws.send(JSON.stringify({ type: "dsh_rename_session", taskId, sessionId: rawSid, title }));
+      const result = await new Promise<any>((resolve) => {
+        const timer = setTimeout(() => {
+          ws.off("message", listener);
+          resolve({ success: false, error: "电脑端处理超时" });
+        }, 15000);
+        const listener = (raw: any) => {
+          try {
+            const msg = JSON.parse(raw.toString());
+            if (msg.type === "dsh_rename_session_result" && msg.taskId === taskId) {
+              clearTimeout(timer);
+              ws.off("message", listener);
+              resolve(msg);
+            }
+          } catch {}
+        };
+        ws.on("message", listener);
+      });
+      if (result?.success !== true) {
+        return res.status(502).json({ error: result?.error || "电脑端重命名失败" });
+      }
+      const appId = `dsh:${rawSid}`;
+      let updated = false;
+      await withFileLock(SESSIONS_FILE, async () => {
+        const allSessions = await loadSessions();
+        const list = allSessions[userId] || [];
+        const row = list.find((s: any) => s && s.id === appId);
+        if (row) {
+          row.title = title;
+          // 排序时间只前进不后退；DSH 目录同步随后带回的标题才是最终权威。
+          const prevMs = Date.parse(String(row.updatedAt || "")) || 0;
+          row.updatedAt = new Date(Math.max(prevMs, Date.now())).toISOString();
+          allSessions[userId] = list;
+          await saveSessions(allSessions);
+          updated = true;
+        }
+      });
+      if (updated) io.to(`user_${userId}`).emit("sessions_updated", { userId });
+      res.json({ success: true, title });
+    } catch (err: any) {
+      console.error("[DSH Rename] 失败:", err?.message ?? err);
+      res.status(500).json({ error: "Failed to rename DSH session" });
     }
   });
 

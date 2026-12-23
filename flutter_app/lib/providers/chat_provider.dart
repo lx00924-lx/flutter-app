@@ -1941,13 +1941,15 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   /// 2026-12-23：在电脑端的某个 DSH 工作区下新建一条 DSH 会话（侧边栏工作区行的「＋」）。
   ///
-  /// 走现成的 createAgentSessionOnPc（中继 → 桥接 → DSH session/create，带 cwd=工作区路径）。
+  /// 走现成的 createAgentSessionOnPc（中继 → 桥接先 workspace/create 解析 workspaceId，
+  /// 再用 workspaceId 调 DSH session/create，这样才会挂进该工作区而不是掉进「未分组」）。
   /// 成功后立刻在本地插一条 `dsh:<新id>` 的镜像会话并选中 —— DSH 把刚建的空会话标成 blank，
   /// 目录同步不会带它，不手动插的话要等发了第一条消息才会冒出来。
   Future<ChatSession?> createDshSessionInWorkspace(String workspace) async {
     final ws = workspace.trim();
-    final now = DateTime.now();
-    final title = '新对话 ${now.hour}:${now.minute.toString().padLeft(2, '0')}';
+    // 不在新建时给 DSH 写显式标题：显式 rename 会把标题钉死，DSH 之后就不会按首条消息
+    // 自动生成标题了。本地先用 DSH 给空白会话显示的「新会话」，之后以目录同步来的标题为准。
+    final title = '新会话';
     final rawSid = await settingsProvider.createAgentSessionOnPc(workspace: ws, title: title);
     if (rawSid == null || rawSid.isEmpty) return null;
     final appId = 'dsh:$rawSid';
@@ -2080,26 +2082,66 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     await deleteSession(sessionId);
   }
 
-  void renameSession(String sessionId, String newTitle) {
+  /// 重命名会话。普通对话只改本地并照旧推云端；dsh: 镜像会话必须改到电脑端 DSH
+  /// （session/rename），电脑端成功才算成功，失败回滚本地乐观标题。
+  /// @returns 出错原因；null = 成功（普通对话立即返回，不等云端推送）。
+  Future<String?> renameSession(String sessionId, String newTitle) async {
     final cleanTitle = newTitle.trim();
-    if (cleanTitle.isEmpty) return;
+    if (cleanTitle.isEmpty) return '标题不能为空';
 
     final idx = _sessions.indexWhere((s) => s.id == sessionId);
-    if (idx != -1) {
+    if (idx == -1) return '会话不存在';
+    if (_isDshMirrorSession(sessionId)) {
+      final token = settingsProvider.settings.harnessToken.trim();
+      if (token.isEmpty) return '还没有配置电脑端桥接 Token';
+      final oldTitle = _sessions[idx].title;
+      final oldUpdatedAt = _sessions[idx].updatedAt;
+      // 乐观显示新标题，失败回滚；最终以 DSH 目录同步回来的标题为准。
       _sessions[idx].title = cleanTitle;
       _sessions[idx].updatedAt = DateTime.now();
-      _storage.saveSession(_sessions[idx]);
+      await _storage.saveSession(_sessions[idx]);
       if (_currentSession?.id == sessionId) {
         _currentSession!.title = cleanTitle;
         _currentSession!.updatedAt = _sessions[idx].updatedAt;
       }
       notifyListeners();
-      unawaited(SyncService.instance.pushSessions(
+      final res = await SyncService.instance.renameDshSession(
         userId: settingsProvider.syncUserId,
-        sessions: [_sessions[idx]],
+        token: token,
+        sessionId: sessionId,
+        title: cleanTitle,
         clientSessionId: settingsProvider.clientSessionId,
-      ));
+      );
+      if (res['ok'] != true) {
+        final rollbackIdx = _sessions.indexWhere((s) => s.id == sessionId);
+        if (rollbackIdx != -1) {
+          _sessions[rollbackIdx].title = oldTitle;
+          _sessions[rollbackIdx].updatedAt = oldUpdatedAt;
+          await _storage.saveSession(_sessions[rollbackIdx]);
+          if (_currentSession?.id == sessionId) {
+            _currentSession!.title = oldTitle;
+            _currentSession!.updatedAt = oldUpdatedAt;
+          }
+          if (!_isDisposed) notifyListeners();
+        }
+        return (res['error']?.toString().isNotEmpty ?? false) ? res['error'].toString() : '重命名失败';
+      }
+      return null;
     }
+    _sessions[idx].title = cleanTitle;
+    _sessions[idx].updatedAt = DateTime.now();
+    _storage.saveSession(_sessions[idx]);
+    if (_currentSession?.id == sessionId) {
+      _currentSession!.title = cleanTitle;
+      _currentSession!.updatedAt = _sessions[idx].updatedAt;
+    }
+    notifyListeners();
+    unawaited(SyncService.instance.pushSessions(
+      userId: settingsProvider.syncUserId,
+      sessions: [_sessions[idx]],
+      clientSessionId: settingsProvider.clientSessionId,
+    ));
+    return null;
   }
 
   /// 删除一个会话。

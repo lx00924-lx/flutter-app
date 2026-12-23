@@ -233,7 +233,23 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
-  void _showRenameSessionDialog(BuildContext context, ChatSession session) {    final controller = TextEditingController(text: session.title);
+  /// DSH 会话改名要等电脑端 DSH 确认；失败时回滚标题并在当前页提示原因。
+  Future<void> _renameSessionWithFeedback(
+    ChatProvider chat,
+    ScaffoldMessengerState messenger,
+    String sessionId,
+    String newTitle,
+  ) async {
+    final error = await chat.renameSession(sessionId, newTitle);
+    if (error != null) {
+      messenger.showSnackBar(SnackBar(content: Text('重命名失败：$error')));
+    }
+  }
+
+  void _showRenameSessionDialog(BuildContext context, ChatSession session) {
+    final chat = context.read<ChatProvider>();
+    final messenger = ScaffoldMessenger.of(context);
+    final controller = TextEditingController(text: session.title);
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -255,7 +271,7 @@ class _ChatScreenState extends State<ChatScreen> {
           onSubmitted: (val) {
             final newTitle = val.trim();
             if (newTitle.isNotEmpty) {
-              context.read<ChatProvider>().renameSession(session.id, newTitle);
+              _renameSessionWithFeedback(chat, messenger, session.id, newTitle);
             }
             Navigator.pop(ctx);
           },
@@ -269,7 +285,7 @@ class _ChatScreenState extends State<ChatScreen> {
             onPressed: () {
               final newTitle = controller.text.trim();
               if (newTitle.isNotEmpty) {
-                context.read<ChatProvider>().renameSession(session.id, newTitle);
+                _renameSessionWithFeedback(chat, messenger, session.id, newTitle);
               }
               Navigator.pop(ctx);
             },

@@ -1337,6 +1337,11 @@ class SyncService {
         final kind = (signal['kind'] as String?)?.trim() ?? '';
         if (id.isEmpty) continue;
         if (kind == 'session') {
+          // 2026-12-23：dsh: 会话是电脑端 DSH 的镜像，App 不提供删除、只归档；
+          // 旧架构留下的 dsh: 删除信号（例如归档/清理时误产生的）一律忽略，
+          // 否则每次同步都会把手机本地这份删掉，取消归档也回不来。
+          // 电脑端真删了 DSH 会话时，中继目录对账会直接发 session_deleted，不走这里。
+          if (id.startsWith('dsh:')) continue;
           // 无论本地有没有，都记进"本轮跳过的 id"：云端那份可能还在，
           // 不跳过就会被重建。
           deletedSessionIds.add(id);
@@ -1591,6 +1596,38 @@ class SyncService {
         touchedOut?.add(l.id);
         continue;
       }
+      if (l.id.startsWith('dsh:')) {
+        // DSH 目录是 dsh: 会话的唯一真相：标题（含 DSH 自动生成的标题）、工作区、归档状态
+        // 一律跟云端目录对齐，不按 updatedAt 比大小 —— 手机乐观改名/新建时本地时间可能更新，
+        // 但最终仍要以电脑端 DSH 的目录为准。归档状态改了不会动会话的 updatedAt，所以也不能只按「谁更新」。
+        var touched = false;
+        if (l.title != r.title) {
+          l.title = r.title;
+          touched = true;
+        }
+        if ((l.workspace ?? '') != (r.workspace ?? '')) {
+          l.workspace = r.workspace;
+          touched = true;
+        }
+        if (l.archived != r.archived) {
+          l.archived = r.archived;
+          touched = true;
+        }
+        if (!l.isSynced) {
+          l.isSynced = true;
+          touched = true;
+        }
+        if (r.updatedAt.isAfter(l.updatedAt)) {
+          l.updatedAt = r.updatedAt;
+          touched = true;
+        }
+        if (touched) {
+          await storage.saveSession(l);
+          touchedOut?.add(l.id);
+          changed = true;
+        }
+        continue;
+      }
       // 两边都有：按 updatedAt 取新（"最后写入者赢"），
       // 否则拿着旧本地副本回推会把另一台设备刚改的标题盖回去。
       if (!l.isSynced || r.updatedAt.isAfter(l.updatedAt)) {
@@ -1605,23 +1642,6 @@ class SyncService {
         await storage.saveSession(l);
         touchedOut?.add(l.id);
         changed = true;
-      } else if (l.id.startsWith('dsh:')) {
-        // DSH 归档状态由电脑端 DSH 的归档集合决定，改了归档不会动会话的 updatedAt，
-        // 所以不能只按「谁更新」来合 —— 每次都以云端目录里的 archived 为准对齐。
-        var touched = false;
-        if (l.archived != r.archived) {
-          l.archived = r.archived;
-          touched = true;
-        }
-        if ((l.workspace ?? '').isEmpty && (r.workspace ?? '').isNotEmpty) {
-          l.workspace = r.workspace;
-          touched = true;
-        }
-        if (touched) {
-          await storage.saveSession(l);
-          touchedOut?.add(l.id);
-          changed = true;
-        }
       }
     }
 
@@ -2470,6 +2490,47 @@ class SyncService {
         if (data is Map && data['error'] != null) msg = data['error'].toString();
       } catch (_) {}
       debugPrint('[SyncService] setDshSessionArchived error: $e');
+      return {'ok': false, 'error': msg};
+    }
+  }
+
+  /// App 上重命名 DSH 会话：经中继转发给电脑端调 DSH 的 session/rename，
+  /// 电脑端改成功才算成功（DSH 的标题是唯一真相，自动生成标题也由目录同步带回）。
+  Future<Map<String, dynamic>> renameDshSession({
+    required String userId,
+    required String token,
+    required String sessionId,
+    required String title,
+    required String clientSessionId,
+  }) async {
+    final cleanToken = token.trim();
+    final cleanTitle = title.trim();
+    if (cleanToken.isEmpty) return {'ok': false, 'error': '没有桥接 Token'};
+    if (cleanTitle.isEmpty) return {'ok': false, 'error': '标题不能为空'};
+    try {
+      final resp = await _dio.post(
+        '$serverBaseUrl/api/agent/dsh-rename-session',
+        data: {
+          'userId': userId.trim(),
+          'token': cleanToken,
+          'sessionId': sessionId.trim(),
+          'title': cleanTitle,
+        },
+        options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),
+      );
+      if (resp.statusCode == 200 && resp.data is Map && (resp.data as Map)['success'] != false) {
+        return {'ok': true, 'error': ''};
+      }
+      final data = resp.data is Map ? Map<String, dynamic>.from(resp.data as Map) : null;
+      return {'ok': false, 'error': data?['error']?.toString() ?? '中继返回 HTTP ${resp.statusCode}'};
+    } catch (e) {
+      _checkAndTriggerForceLogout(e);
+      var msg = '连接不到中继';
+      try {
+        final data = (e as dynamic).response?.data;
+        if (data is Map && data['error'] != null) msg = data['error'].toString();
+      } catch (_) {}
+      debugPrint('[SyncService] renameDshSession error: $e');
       return {'ok': false, 'error': msg};
     }
   }

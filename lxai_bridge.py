@@ -1737,31 +1737,28 @@ async def poll_dsh_approvals_loop(sender, harness_url: str):
 
 
 async def rename_dsh_session(harness_url: str, session_id: str, title: str):
-    """重命名本地宿主会话 (PATCH /v1/sessions/:id)"""
+    """重命名本地宿主会话（DSH 0.3：HTTP unary Remote RPC `session/rename`）。
+
+    旧的 PATCH /v1/sessions/:id 是 0.2 时代的路由，0.3 已移除；继续走它会让
+    App 上的改名永远到不了 DSH。标题是 DSH 的会话投影，改完由目录同步带回 App。
+    """
     if not session_id or not title:
         return False, "缺少会话ID或标题"
-    harness_base = harness_url.rstrip("/")
-    loop = asyncio.get_running_loop()
-    candidates = [f"{harness_base}/v1/sessions/{urllib.parse.quote(session_id)}"]
-    if "3080" in harness_base:
-        candidates.append(f"{harness_base.replace('3080', '3081')}/v1/sessions/{urllib.parse.quote(session_id)}")
-
-    for url in candidates:
-        def do_patch():
-            req = urllib.request.Request(
-                url,
-                data=json.dumps({"title": title}).encode("utf-8"),
-                headers=dsh_headers(url),
-                method="PATCH"
-            )
-            with GLOBAL_HTTP_CLIENT.direct_opener.open(req, timeout=3) as resp:
-                return resp.read().decode("utf-8")
-        try:
-            raw = await loop.run_in_executor(None, do_patch)
-            return True, raw
-        except Exception:
-            continue
-    return False, "重命名失败"
+    sid = str(session_id).strip()
+    if sid.startswith("dsh:"):
+        sid = sid[4:]
+    clean_title = str(title).strip()[:200]
+    if not sid or not clean_title:
+        return False, "缺少会话ID或标题"
+    ok, val = await dsh_remote_rpc(
+        harness_url,
+        "session/rename",
+        {"request": {"sessionId": sid, "title": clean_title}},
+        timeout=6.0,
+    )
+    if ok:
+        return True, val
+    return False, str(val)
 
 async def apply_dsh_session_permission(harness_url: str, session_id: str, preset: str):
     """
@@ -2382,7 +2379,26 @@ async def create_dsh_session_explicit(harness_url: str, workspace: str = "", tit
     # DSH 0.3：新建会话是 HTTP unary Remote RPC（POST /api/session/create），
     # 请求体是 {type:"client-request", rpcId, method:"session/create", payload:{args:{request:{...}}}}；
     # 旧的本地 WS session.create 在 0.3 已失效，只留给旧宿主兜底。
-    create_request = {"cwd": target_ws} if target_ws else {}
+    #
+    # ⚠️ 2026-12-23：带工作区路径时**必须**先换成 workspaceId 再传给 session/create。
+    # session/create 的 cwd 是「不加入任何工作区时该会话独占的目录」——传 cwd 建出来的会话
+    # 在 DSH 侧边栏落在「未分组」；只有传 workspaceId，DSH 才会把它挂进对应工作区。
+    workspace_id = ""
+    if target_ws:
+        ws_ok, ws_val = await dsh_remote_rpc(
+            harness_url,
+            "workspace/create",
+            {"request": {"path": target_ws}},
+            timeout=6.0,
+        )
+        ws_obj = ws_val.get("workspace") if ws_ok and isinstance(ws_val, dict) else None
+        if isinstance(ws_obj, dict):
+            workspace_id = str(ws_obj.get("workspaceId") or "").strip()
+        if not workspace_id:
+            err_msg = f"无法解析工作区「{target_ws}」：{ws_val}"
+            print(f"[create_session] {err_msg}", flush=True)
+            return False, "", {"error": err_msg}
+    create_request = {"workspaceId": workspace_id} if workspace_id else {}
     rpc_ok, rpc_val = await dsh_remote_rpc(
         harness_url,
         "session/create",
@@ -2391,15 +2407,10 @@ async def create_dsh_session_explicit(harness_url: str, workspace: str = "", tit
     )
     if rpc_ok and isinstance(rpc_val, dict) and rpc_val.get("sessionId"):
         sid = str(rpc_val["sessionId"])
-        # session/create 不接受标题；用 0.3 的 session/rename 补上（失败不影响会话已创建）。
-        rename_ok, rename_val = await dsh_remote_rpc(
-            harness_url,
-            "session/rename",
-            {"request": {"sessionId": sid, "title": session_title}},
-            timeout=3.0,
-        )
-        if not rename_ok:
-            print(f"[create_session] 会话 {sid} 已创建但重命名失败: {rename_val}", flush=True)
+        # ⚠️ 2026-12-23：这里**不要再**调 session/rename 写「新对话 HH:mm」。
+        # DSH 的标题规则是：显式用户改名会把标题钉死（user-sourced），之后首条消息
+        # 不再触发生成自动标题。新建时保持无标题，让 DSH 自己显示「新会话」并在
+        # 第一条消息后自动生成标题；桥接目录同步再把 DSH 的标题带回 App。
         # 刚建的空会话也是 App 侧边栏要立刻看到的一条：登记进目录同步的保留名单，
         # 直到它发了第一条消息变成非空（见 dsh_sync_tick 的目录段）。
         DSH_SYNC_KEEP_BLANK.add(sid)
@@ -3633,7 +3644,8 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
             if sid not in DSH_SYNC_KEEP_BLANK and not is_recent_blank:
                 continue
         proj = ((it.get("projections") or {}).get("values") or {})
-        title = str(proj.get("title") or ("新对话" if it.get("blank") else "电脑端会话"))
+        # 与 DSH 侧边栏的显示规则一致：空白会话叫「新会话」，还没有标题的非空会话叫「未命名」。
+        title = str(proj.get("title") or ("新会话" if it.get("blank") else "未命名"))
         cwd = str(it.get("cwd") or "")
         is_arch = sid in archived_ids
         new_sig[sid] = _dsh_dir_sig(title, updated, cwd, is_arch)
@@ -3661,7 +3673,7 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
             continue  # 桥接正在替 App 跑这个会话，等跑完再说
         updated = it.get("updatedAt") or 0
         proj = ((it.get("projections") or {}).get("values") or {})
-        title = str(proj.get("title") or "电脑端会话")
+        title = str(proj.get("title") or "未命名")
         prev_updated = state["seen_updated"].get(sid)
         running = bool(it.get("running"))
         was_running = sid in state["was_running"]
@@ -4174,6 +4186,28 @@ async def run_bridge_client(args):
                         if isinstance(mtype, str) and mtype.startswith("dsh_") and mtype.endswith("_session") or mtype == "dsh_fetch_history":
                             print(f"\033[96m[DSH同步] 收到中继命令: {mtype}\033[0m", flush=True)
 
+                        if mtype == "dsh_rename_session":
+                            # 手机改标题 → 同步改电脑端 DSH 的会话标题（session/rename）。
+                            ren_task_id = msg.get("taskId")
+                            ren_sid = str(msg.get("sessionId") or "").strip()
+                            ren_title = str(msg.get("title") or "").strip()[:200]
+                            ren_url = msg.get("harnessUrl", args.harness_url)
+                            ren_ok, ren_res = await rename_dsh_session(ren_url, ren_sid, ren_title)
+                            ren_err = "" if ren_ok else (ren_res if isinstance(ren_res, str) else json.dumps(ren_res, ensure_ascii=False))
+                            if ren_ok:
+                                print(f"\033[92m[DSH同步] 已重命名会话 {ren_sid[:20]}…\033[0m", flush=True)
+                            else:
+                                print(f"\033[91m[DSH同步] 重命名失败 {ren_sid[:20]}…: {ren_err}\033[0m", flush=True)
+                            await ws.send(json.dumps({
+                                "type": "dsh_rename_session_result",
+                                "taskId": ren_task_id,
+                                "sessionId": ren_sid,
+                                "title": ren_title,
+                                "success": ren_ok,
+                                "error": ren_err,
+                            }))
+                            continue
+
                         if mtype in ("dsh_archive_session", "dsh_unarchive_session"):
                             # App 会话管理 / 侧边栏的「归档 / 取消归档」按钮：转发给 DSH 执行。
                             # 结果回给中继（由中继更新会话目录并等这条响应），顺便刷新本地列表缓存。
@@ -4247,6 +4281,7 @@ async def run_bridge_client(args):
                                 "success": ok_create,
                                 "sessionId": new_sid,
                                 "session": session_obj,
+                                "error": str(session_obj.get("error") or "") if (not ok_create and isinstance(session_obj, dict)) else "",
                                 "workspaces": cur_workspaces,
                                 "sessions": cur_sessions
                             }))
