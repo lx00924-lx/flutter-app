@@ -1581,19 +1581,25 @@ class _CloudDownloadActionBar extends StatelessWidget {
         runSpacing: 8,
         children: [
           OutlinedButton.icon(
-            onPressed: player.hasDownloadableServerTracks
+            onPressed: !player.isBulkDownloadBusy &&
+                    player.hasDownloadableServerTracks
                 ? onDownloadAll
                 : null,
             icon: const Icon(Icons.cloud_download_outlined, size: 18),
             label: const Text('全部下载'),
           ),
           OutlinedButton.icon(
-            onPressed: player.hasActiveDownloads ? onPauseAll : null,
+            onPressed: !player.isBulkDownloadBusy && player.hasActiveDownloads
+                ? onPauseAll
+                : null,
             icon: const Icon(Icons.pause, size: 18),
             label: const Text('暂停全部'),
           ),
           OutlinedButton.icon(
-            onPressed: player.hasResumableDownloads ? onResumeAll : null,
+            onPressed: !player.isBulkDownloadBusy &&
+                    player.hasResumableDownloads
+                ? onResumeAll
+                : null,
             icon: const Icon(Icons.play_arrow, size: 18),
             label: const Text('继续全部'),
           ),
