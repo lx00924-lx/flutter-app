@@ -3421,9 +3421,11 @@ async def poll_device_auth_token(server_base: str, session_code: str, timeout_se
 # ==================== #7 电脑端 DSH 对话同步到 App ====================
 #
 # DSH 0.3 提供 HTTP unary Remote RPC：session/list（会话摘要，含标题 / updatedAt）、
-# session/events（按会话读事件页，可 beforeSeq 往回翻）。没有全局的"新消息"推送流，
-# 所以这里每 DSH_SYNC_POLL_SECONDS 秒轮询一次 session/list，发现某个顶层会话的
-# updatedAt 变了，就用 session/events 拉 seq 游标之后的新事件：
+# session/events（按会话读事件页，可 beforeSeq 往回翻）。2026-12-24 起改成事件驱动：
+# 桥接通过 DSH 的 WebSocket 多路复用流 /api/remote.mux 订阅 workspace/follow（工作区成员、
+# 归档变化）和 session/control（所有活动会话的投影变化：标题、消息统计、活动状态等），
+# 一有事件就立刻唤醒 dsh_sync_tick 拉 session/list + 新事件并推给 App；
+# DSH_SYNC_POLL_SECONDS 只作为长连接断开时的低频兜底核对。同步流程仍然是：
 #   · 只要 source.kind == "user" 的用户消息（time-context / model-selection /
 #     plugin:* 这些注入块全部跳过）；助手只取 assistant/message 里的 text 块
 #     （reasoning / tool-call 不导入）。
@@ -3434,7 +3436,11 @@ async def poll_device_auth_token(server_base: str, session_code: str, timeout_se
 #   · 桥接自己往某个会话派任务（App 发起的 run_agent）时，那一轮 App 自己会收结果：
 #     dsh_sync_note_dispatch() 在派发期间压制该会话的导入，结束后把游标直接推到最新，
 #     避免同一条消息在 App 里出现两份。
-DSH_SYNC_POLL_SECONDS = 2.5
+# 2026-12-24：主链路改为 DSH WebSocket 事件驱动（见 dsh_event_stream_loop），
+# 这里是长连接断开/异常时的兜底核对间隔。
+DSH_SYNC_POLL_SECONDS = 10.0
+# 事件密集（一轮里连续追加多个事件）时的最小 tick 间隔，防止把 2 核电脑压满。
+DSH_SYNC_EVENT_MIN_INTERVAL = 0.25
 DSH_SYNC_MAX_PAGES_PER_TICK = 6
 DSH_SYNC_EVENT_PAGE_MESSAGES = 60
 DSH_SYNC_HISTORY_DEFAULT_LIMIT = 60
@@ -3455,6 +3461,15 @@ _dsh_sync_state = {
     "was_running": set(),      # 上一轮 running=true 的会话：跑完那一轮还要再补拉一次事件
 }
 _DSH_SYNC_TASK = None
+_DSH_EVENT_TASK = None
+_dsh_event_state = {"wake": None}
+
+
+def dsh_sync_request_wake():
+    """DSH 事件流收到变化时调用：唤醒同步循环立刻跑一轮 tick。"""
+    ev = _dsh_event_state.get("wake")
+    if ev is not None:
+        ev.set()
 
 
 def dsh_sync_note_dispatch(session_id, active: bool):
@@ -3769,20 +3784,115 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
         print("\033[96m[DSH同步] 首次扫描完成：之后电脑端的新消息会实时转发到在线 App（不落中继）\033[0m")
 
 
+async def dsh_event_stream_loop(harness_url: str):
+    """订阅 DSH 的 WebSocket 事件流（/api/remote.mux），给同步循环发唤醒信号。
+
+    DSH 0.3 的 WebSocket 多路复用流要求 `{type:"open", streamId, endpoint, payload:{args:{}}}`，
+    之后每个值以 `{type:"item", streamId, value}` 推送；`end` / `error` 表示该连接需要重连。
+    这里只开两个全局流：
+      · workspace/follow —— 工作区列表/成员、归档集合变化（电脑端或手机端归档都会立即触发）；
+      · session/control —— 所有活动会话的投影变化（标题、tokenUsage、sessionStats 等，
+        每追加一条持久事件基本都会有投影变化，用它当「有新事件了」的全局信号）。
+    不在事件回调里做重活：只唤醒 dsh_sync_tick，由它统一读 session/list + 增量事件并推送，
+    避免并发重入和重复转发。
+    """
+    if not HAS_WEBSOCKETS:
+        return
+    base = harness_url.rstrip("/")
+    ws_url = base.replace("https://", "wss://").replace("http://", "ws://") + "/api/remote.mux"
+    delay = 1.0
+    fail_logged = False
+    while True:
+        try:
+            headers = dsh_headers(base, {})
+            # 握手只需要 Cookie；Content-Type/Accept 不是 WS 握手头，去掉更稳妥。
+            headers.pop("Content-Type", None)
+            headers.pop("Accept", None)
+            kwargs = dict(open_timeout=5, ping_interval=20, ping_timeout=15, max_size=16 * 1024 * 1024)
+            try:
+                conn = websockets.connect(ws_url, additional_headers=headers, **kwargs)
+            except TypeError:
+                conn = websockets.connect(ws_url, extra_headers=headers, **kwargs)
+            async with conn as ws:
+                delay = 1.0
+                fail_logged = False
+                await ws.send(json.dumps({
+                    "type": "open",
+                    "streamId": "lxai-workspace",
+                    "endpoint": "workspace/follow",
+                    "payload": {"args": {}},
+                }))
+                await ws.send(json.dumps({
+                    "type": "open",
+                    "streamId": "lxai-control",
+                    "endpoint": "session/control",
+                    "payload": {"args": {}},
+                }))
+                print("\033[96m[DSH同步] 已连接 DSH 事件流（长连接模式），新消息/标题/归档变化将立即同步\033[0m")
+                dsh_sync_request_wake()
+                async for raw in ws:
+                    if isinstance(raw, (bytes, bytearray)):
+                        raw = raw.decode("utf-8", "replace")
+                    try:
+                        frame = json.loads(raw)
+                    except Exception:
+                        continue
+                    if not isinstance(frame, dict):
+                        continue
+                    ftype = frame.get("type")
+                    if ftype == "item":
+                        # 任何一条投影/工作区变化都唤醒同步；tick 里按实际内容决定要不要推。
+                        dsh_sync_request_wake()
+                    elif ftype in ("end", "error"):
+                        err = frame.get("error") or frame.get("message") or ftype
+                        print(f"\033[93m[DSH同步] 事件流收到结束帧（将自动重连）: {str(err)[:160]}\033[0m")
+                        break
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if not fail_logged:
+                print(f"\033[93m[DSH同步] DSH 事件流断开，{delay:.0f} 秒后重连（期间每 {DSH_SYNC_POLL_SECONDS:.0f} 秒 HTTP 兜底核对）: {e!r}\033[0m")
+                fail_logged = True
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 5.0)
+
+
 async def dsh_sync_loop(args, token: str, server_base: str):
+    global _DSH_EVENT_TASK
     harness_url = str(getattr(args, "harness_url", "") or "http://127.0.0.1:3080").rstrip("/")
     if harness_url.endswith("/v1"):
         harness_url = harness_url[:-3]
     await asyncio.sleep(5)  # 等桥接先注册上线
-    print("\033[96m[DSH同步] 电脑端对话 → App 同步已启动（每 2.5 秒检查一次）\033[0m")
+    _dsh_event_state["wake"] = asyncio.Event()
+    if HAS_WEBSOCKETS:
+        try:
+            _DSH_EVENT_TASK = asyncio.create_task(dsh_event_stream_loop(harness_url))
+        except Exception as _ev_err:
+            print(f"\033[93m[DSH同步] 事件流启动失败（退回 HTTP 兜底轮询）: {_ev_err!r}\033[0m")
+    print(f"\033[96m[DSH同步] 电脑端对话 → App 同步已启动（WebSocket 事件驱动 + 每 {DSH_SYNC_POLL_SECONDS:.0f} 秒兜底核对）\033[0m")
     while True:
+        cycle_started = time.monotonic()
         try:
             await dsh_sync_tick(harness_url, server_base, token)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             print(f"\033[93m[DSH同步] 本轮异常（下一轮继续）: {e!r}\033[0m")
-        await asyncio.sleep(DSH_SYNC_POLL_SECONDS)
+        wake = _dsh_event_state.get("wake")
+        if wake is None:
+            await asyncio.sleep(DSH_SYNC_POLL_SECONDS)
+            continue
+        try:
+            await asyncio.wait_for(wake.wait(), timeout=DSH_SYNC_POLL_SECONDS)
+            # 短抖动合并：一轮里连续追加几个事件只跑一轮 tick，避免重复拉取。
+            await asyncio.sleep(0.12)
+            wake.clear()
+            remain = DSH_SYNC_EVENT_MIN_INTERVAL - (time.monotonic() - cycle_started)
+            if remain > 0:
+                await asyncio.sleep(remain)
+        except asyncio.TimeoutError:
+            # 兜底核对到点；期间若刚好有事件唤醒也一起在下一轮处理。
+            pass
 
 
 async def run_bridge_client(args):
