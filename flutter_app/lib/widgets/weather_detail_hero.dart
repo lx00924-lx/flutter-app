@@ -51,29 +51,45 @@ class WeatherDetailHero extends StatelessWidget {
 
     Widget pill(IconData icon, String label, String value) {
       return Expanded(
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Container(
-              width: 28,
-              height: 28,
-              decoration: BoxDecoration(color: iconBg, shape: BoxShape.circle),
-              alignment: Alignment.center,
-              child: Icon(icon, size: 15, color: iconFg),
-            ),
-            const SizedBox(width: 5),
-            Text(label, style: TextStyle(fontSize: 11.5, color: scheme.outline)),
-            const SizedBox(width: 5),
-            Text(
-              value,
-              style: TextStyle(
-                fontSize: 16.5,
-                fontWeight: FontWeight.w600,
-                color: textColor,
-                fontFeatures: const [FontFeature.tabularFigures()],
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Container(
+                width: 26,
+                height: 26,
+                decoration: BoxDecoration(color: iconBg, shape: BoxShape.circle),
+                alignment: Alignment.center,
+                child: Icon(icon, size: 14, color: iconFg),
               ),
-            ),
-          ],
+              const SizedBox(width: 4),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.clip,
+                  softWrap: false,
+                  style: TextStyle(fontSize: 11, color: scheme.outline),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Flexible(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    value,
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      color: textColor,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       );
     }

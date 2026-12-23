@@ -326,14 +326,20 @@ class _WeatherHomeCardState extends State<WeatherHomeCard> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    _clockText,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 58,
-                      height: 1.0,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: -1,
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      _clockText,
+                      maxLines: 1,
+                      softWrap: false,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 58,
+                        height: 1.0,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -1,
+                      ),
                     ),
                   ),
                   const SizedBox(height: 8),

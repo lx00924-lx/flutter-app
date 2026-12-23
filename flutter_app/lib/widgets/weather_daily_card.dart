@@ -139,11 +139,14 @@ class _DailyRow extends StatelessWidget {
             ),
           ),
           SizedBox(
-            width: 28,
-            child: Text(
-              formatTemp(tMin),
-              textAlign: TextAlign.right,
-              style: TextStyle(fontSize: 12.5, color: soft),
+            width: 32,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Text(
+                formatTemp(tMin),
+                style: TextStyle(fontSize: 12.5, color: soft),
+              ),
             ),
           ),
           const SizedBox(width: 8),
@@ -187,14 +190,17 @@ class _DailyRow extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           SizedBox(
-            width: 28,
-            child: Text(
-              formatTemp(tMax),
-              textAlign: TextAlign.right,
-              style: TextStyle(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w600,
-                color: onSurface,
+            width: 32,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Text(
+                formatTemp(tMax),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: onSurface,
+                ),
               ),
             ),
           ),
