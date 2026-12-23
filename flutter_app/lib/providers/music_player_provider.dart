@@ -1967,7 +1967,13 @@ class MusicPlayerProvider extends ChangeNotifier {
   Future<void> downloadTrack(MusicTrack track, {bool bulk = false}) async {
     final result = await _prepareServerDownload(track, bulk: bulk);
     final prepared = result.prepared;
-    if (prepared == null) return;
+    if (prepared == null) {
+      if (!bulk && result.reason == _PrepareSkipReason.refreshFailed) {
+        _error = '刷新曲库失败，暂时无法下载，请检查网络后重试';
+        notifyListeners();
+      }
+      return;
+    }
     await _enqueuePreparedDownload(prepared);
   }
 
