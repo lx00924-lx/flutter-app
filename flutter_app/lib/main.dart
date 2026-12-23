@@ -9,6 +9,7 @@ import 'dart:io' show Platform;
 import 'providers/chat_provider.dart';
 import 'providers/settings_provider.dart';
 import 'providers/music_player_provider.dart';
+import 'providers/weather_provider.dart';
 import 'screens/log_console_screen.dart';
 import 'screens/splash_screen.dart';
 import 'services/notification_service.dart';
@@ -127,6 +128,13 @@ void main() async {
           create: (ctx) => ChatProvider(ctx.read<SettingsProvider>()),
           update: (ctx, settings, previous) =>
               previous ?? ChatProvider(settings),
+        ),
+        // 天气与定位（#78/#66）：状态机监听 SettingsProvider（账号切换 / 重登刷新登录槽位）。
+        // 只创建一次：它自己通过 addListener 跟踪设置，重建会把正在进行的定位丢掉。
+        ChangeNotifierProxyProvider<SettingsProvider, WeatherProvider>(
+          create: (ctx) => WeatherProvider(settings: ctx.read<SettingsProvider>()),
+          update: (ctx, settings, previous) =>
+              previous ?? WeatherProvider(settings: settings),
         ),
       ],
       child: const TrayStatusBinder(

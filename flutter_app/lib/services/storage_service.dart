@@ -14,10 +14,12 @@ class StorageService {
   String get _sessionsBoxName => 'sessions_box$_scopeSuffix';
   String get _messagesBoxName => 'messages_box$_scopeSuffix';
   String get _settingsBoxName => 'settings_box$_scopeSuffix';
+  String get _weatherBoxName => 'weather_box$_scopeSuffix';
 
   Box? get _sessionsBox => Hive.isBoxOpen(_sessionsBoxName) ? Hive.box(_sessionsBoxName) : null;
   Box? get _messagesBox => Hive.isBoxOpen(_messagesBoxName) ? Hive.box(_messagesBoxName) : null;
   Box? get _settingsBox => Hive.isBoxOpen(_settingsBoxName) ? Hive.box(_settingsBoxName) : null;
+  Box? get _weatherBox => Hive.isBoxOpen(_weatherBoxName) ? Hive.box(_weatherBoxName) : null;
 
   static String scopeForAccount(String account) {
     // Account names are normalized to lowercase for case-insensitive login identity.
@@ -36,6 +38,8 @@ class StorageService {
       'sessions_box_$nextScope',
       'messages_box_$nextScope',
       'settings_box_$nextScope',
+      // 天气快照按账号隔离存放（离线时显示上次缓存）；没有旧版无后缀箱子，不参与下面的迁移复制。
+      'weather_box_$nextScope',
     ];
     await Future.wait([
       for (final name in newNames)
@@ -76,11 +80,41 @@ class StorageService {
   }
 
   Future<void> closeAccountScope() async {
-    final names = [_sessionsBoxName, _messagesBoxName, _settingsBoxName];
+    final names = [_sessionsBoxName, _messagesBoxName, _settingsBoxName, _weatherBoxName];
     for (final name in names) {
       if (Hive.isBoxOpen(name)) await Hive.box(name).close();
     }
     _scope = null;
+  }
+
+  // --- 天气快照缓存（#78/#66）---
+  //
+  // 只存最近一次服务器返回的完整快照（含位置、天气、AQI），用于断网 / 冷启动时先显示上次结果。
+  // 用 JSON 字符串存：Hive 对嵌套 Map 的类型转换容易把 int 变 double，解码后统一由模型归一。
+  Future<void> saveWeatherCache(Map<String, dynamic> snapshot) async {
+    final box = _weatherBox;
+    if (box == null) return;
+    await box.put('snapshot', jsonEncode(snapshot));
+  }
+
+  Map<String, dynamic>? readWeatherCache() {
+    final box = _weatherBox;
+    if (box == null) return null;
+    final raw = box.get('snapshot');
+    if (raw is! String || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+    } catch (_) {
+      // 缓存坏了就当没有，等下一次刷新覆盖
+    }
+    return null;
+  }
+
+  Future<void> clearWeatherCache() async {
+    final box = _weatherBox;
+    if (box == null) return;
+    await box.delete('snapshot');
   }
 
   // --- 会话相关 ---

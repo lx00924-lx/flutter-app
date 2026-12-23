@@ -8,9 +8,12 @@ import '../main.dart' show rootNavigatorKey;
 import '../modules/module_registry.dart';
 import '../providers/music_player_provider.dart';
 import '../providers/settings_provider.dart';
+import '../providers/weather_provider.dart';
 import '../services/widget_deep_link_service.dart';
 import '../utils/app_colors.dart';
+import '../utils/weather_format.dart';
 import '../widgets/app_avatar.dart';
+import '../widgets/weather_home_card.dart';
 // 注意：`music_mini_player.dart` 已不再被本页引用（2026-12-02 取消主界面迷你条），
 // 但聊天页仍在用那个组件 —— 别顺手把这个文件删了。
 
@@ -87,6 +90,17 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 首帧后启动天气：首次进 App 申请定位权限（若还没决定）并按需读取快照。
+    // 放在依赖回调里而不是 initState：此时 Provider 树已经就绪，且只触发一次启动逻辑。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(context.read<WeatherProvider>().onHomeShown());
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
     final sp = context.watch<SettingsProvider>();
     final settings = sp.settings;
@@ -100,15 +114,13 @@ class _HomeScreenState extends State<HomeScreen> {
         child: Column(
           children: [
             _HomeHeader(
-              isDark: isDark,
-              greeting: _greeting(settings.activeModelDisplayName),
-              account: settings.loginAccount,
-              aiAvatar: sp.aiAvatarBytes,
+              greeting: _greeting(settings.loginAccount),
               userAvatar: sp.userAvatarBytes,
             ),
+            const WeatherHomeCard(),
             Expanded(
               child: GridView.builder(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                padding: const EdgeInsets.fromLTRB(16, 2, 16, 16),
                 gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
                   // 手机上一行两个，平板上按宽度自动加列。写死 2 列在平板上会变成
                   // 两张巨卡，九宫格的意义就没了。
@@ -138,90 +150,50 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// 按钟点给一句问候。**不写「晚上好」以外的时间词** —— 这台机器以前出现过
   /// 系统时钟慢 8 小时（2026-11-13），凌晨显示「下午好」会让人以为又坏了。
-  String _greeting(String modelName) {
-    final h = DateTime.now().hour;
-    final String part;
-    if (h < 5) {
-      part = '夜深了';
-    } else if (h < 11) {
-      part = '早上好';
-    } else if (h < 14) {
-      part = '中午好';
-    } else if (h < 18) {
-      part = '下午好';
-    } else {
-      part = '晚上好';
-    }
-    return modelName.isEmpty ? part : '$part · $modelName';
+  String _greeting(String account) {
+    final part = greetingForHour(DateTime.now().hour);
+    return account.isEmpty ? part : '$part · $account';
   }
 }
 
 class _HomeHeader extends StatelessWidget {
   const _HomeHeader({
-    required this.isDark,
     required this.greeting,
-    required this.account,
-    required this.aiAvatar,
     required this.userAvatar,
   });
 
-  final bool isDark;
   final String greeting;
-  final String account;
 
   /// 头像用 `Uint8List?` 而不是 `dynamic`：AppAvatar 的入参类型就是这个，
   /// 写成 dynamic 会把隐式转换留到运行期（analyze 也不报，静默错）。
-  final Uint8List? aiAvatar;
   final Uint8List? userAvatar;
 
   @override
   Widget build(BuildContext context) {
+    // 2026-12-24 定稿：只保留左侧用户头像 + 单行 `问候 · 用户名`。
+    // 删掉右侧头像、模型名和账号第二行；头像从「用户」位置放回左侧。
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
       child: Row(
         children: [
           AppAvatar(
-            imageBytes: aiAvatar,
+            imageBytes: userAvatar,
             radius: 22,
-            fallbackIcon: Icons.auto_awesome,
-            semanticLabel: 'AI 头像',
+            fallbackIcon: Icons.person_outline,
+            semanticLabel: '用户头像',
           ),
           const SizedBox(width: 12),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  greeting,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.2,
-                  ),
-                ),
-                if (account.isNotEmpty) ...[
-                  const SizedBox(height: 2),
-                  Text(
-                    account,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: AppColors.faint(context),
-                    ),
-                  ),
-                ],
-              ],
+            child: Text(
+              greeting,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.2,
+              ),
             ),
-          ),
-          AppAvatar(
-            imageBytes: userAvatar,
-            radius: 20,
-            fallbackIcon: Icons.person_outline,
-            semanticLabel: '用户头像',
           ),
         ],
       ),

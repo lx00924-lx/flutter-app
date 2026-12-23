@@ -5,6 +5,7 @@ import '../screens/log_console_screen.dart';
 import '../screens/music_screen.dart';
 import '../screens/session_management_screen.dart';
 import '../screens/settings_screen.dart';
+import '../screens/weather_detail_screen.dart';
 
 /// 主界面上的一个功能模块。
 ///
@@ -93,6 +94,16 @@ const List<AppModule> appModules = <AppModule>[
     builder: _buildLogs,
     showInGrid: false,
   ),
+  // 天气详情只从主界面天气卡进入，不单独占网格一格（#78/#66）。
+  AppModule(
+    id: 'weather',
+    title: '天气',
+    subtitle: '定位与天气',
+    icon: Icons.wb_cloudy_outlined,
+    color: Color(0xFF2563EB),
+    builder: _buildWeather,
+    showInGrid: false,
+  ),
 ];
 
 // 顶层函数而不是闭包：`const` 列表里只能放 const 可求值的东西。
@@ -101,6 +112,7 @@ Widget _buildMusic(BuildContext context) => const MusicScreen();
 Widget _buildSessions(BuildContext context) => const SessionManagementScreen();
 Widget _buildSettings(BuildContext context) => const SettingsScreen();
 Widget _buildLogs(BuildContext context) => const LogConsoleScreen();
+Widget _buildWeather(BuildContext context) => const WeatherDetailScreen();
 
 /// 按 id 找模块，找不到返回 null（不抛异常 —— 界面层不该因为一个 id 拼错就崩）。
 AppModule? moduleById(String id) {

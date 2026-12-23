@@ -1,0 +1,836 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LxAI 天气 / 定位 · 界面预览</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+    min-height: 100vh; transition: background .25s, color .25s;
+    background: var(--page);
+  }
+  body[data-theme="light"] {
+    --page: radial-gradient(1200px 600px at 20% -10%, #DCEBFF 0%, #EEF3FA 45%, #E7ECF4 100%);
+    --bg: #F8FAFC; --surface: #FFFFFF; --surface2: #F1F5F9;
+    --text: #0F172A; --sub: #64748B; --faint: #94A3B8;
+    --line: rgba(15, 23, 42, .08); --shadow: 0 10px 30px rgba(15, 23, 42, .08);
+    --wgrad: linear-gradient(140deg, #4EA8F7 0%, #2E6FE0 48%, #2447C0 100%);
+    --w-shadow: 0 16px 34px rgba(37, 99, 235, .32);
+    --tint-pct: 10%;
+    --primary: #0284C7;
+    --seg-bg: rgba(255,255,255,.65);
+    --hero-bg: linear-gradient(155deg, rgba(239,246,255,.96) 0%, rgba(222,235,253,.88) 48%, rgba(210,226,250,.82) 100%);
+    --hero-border: rgba(255,255,255,.85);
+    --hero-shadow: 0 18px 36px rgba(100,130,190,.16), inset 0 1px 0 rgba(255,255,255,.9);
+    --pill-bg: rgba(255,255,255,.62);
+    --pill-border: rgba(255,255,255,.92);
+    --hic-bg: #E1EDFC;
+    --hic-fg: #2E74D6;
+    --hero-cond: #1F3A5F;
+    --halo1: #C9DBF8; --halo2: #B7D0F4; --halo3: #B7D0F4;
+    --moon1: #FFFDF2; --moon2: #FFF0B8; --moon3: #F5D276;
+    --moon-glow: #FFE4A0; --cloud: #F6FAFF; --star: #FFFFFF;
+  }
+  body[data-theme="dark"] {
+    --page: radial-gradient(1200px 600px at 20% -10%, #14264A 0%, #0A1223 55%, #050912 100%);
+    --bg: #0F172A; --surface: #1B2539; --surface2: #162033;
+    --text: #F1F5F9; --sub: #94A3B8; --faint: #64748B;
+    --line: rgba(148, 163, 184, .14); --shadow: 0 10px 30px rgba(0, 0, 0, .35);
+    --wgrad: linear-gradient(140deg, #21449F 0%, #172554 55%, #0B1226 100%);
+    --w-shadow: 0 18px 40px rgba(0, 0, 0, .5);
+    --tint-pct: 22%;
+    --primary: #38BDF8;
+    --seg-bg: rgba(15, 23, 42, .55);
+    --hero-bg: linear-gradient(155deg, rgba(40,60,110,.92) 0%, rgba(27,42,82,.9) 52%, rgba(18,29,60,.92) 100%);
+    --hero-border: rgba(148,163,184,.16);
+    --hero-shadow: 0 18px 36px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.06);
+    --pill-bg: rgba(10,18,38,.36);
+    --pill-border: rgba(148,163,184,.16);
+    --hic-bg: rgba(96,165,250,.16);
+    --hic-fg: #93C5FD;
+    --hero-cond: #E2E8F0;
+    --halo1: #5D7FC4; --halo2: #476AA9; --halo3: #476AA9;
+    --moon1: #FFFDF2; --moon2: #FFEFB0; --moon3: #F2CC6C;
+    --moon-glow: #FFE09A; --cloud: #C7D8FF; --star: #FFFFFF;
+  }
+
+  /* ── 顶部工具条 ───────────────────────────── */
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 14px 22px;
+    padding: 18px 26px 6px; color: #334155;
+  }
+  body[data-theme="dark"] .toolbar { color: #CBD5E1; }
+  .toolbar h1 { font-size: 16px; margin: 0 8px 0 0; font-weight: 700; letter-spacing: .3px; }
+  .toolbar .hint { font-size: 12px; opacity: .65; margin-left: auto; padding-top: 4px; }
+  .group { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .group > label { opacity: .6; margin-right: 2px; }
+  .seg {
+    display: inline-flex; padding: 3px; border-radius: 12px; background: var(--seg-bg);
+    border: 1px solid rgba(100,116,139,.22); backdrop-filter: blur(8px);
+  }
+  .seg button {
+    border: 0; background: transparent; color: inherit; font: inherit; font-size: 12px;
+    padding: 6px 11px; border-radius: 9px; cursor: pointer; opacity: .72; white-space: nowrap;
+    transition: all .15s;
+  }
+  .seg button:hover { opacity: 1; }
+  .seg button.on { background: var(--primary); color: #fff; opacity: 1; font-weight: 600; box-shadow: 0 2px 8px rgba(2,132,199,.35); }
+
+  /* ── 舞台与手机框 ─────────────────────────── */
+  .stage {
+    display: flex; flex-wrap: wrap; justify-content: center; align-items: flex-start;
+    gap: 34px; padding: 22px 20px 46px; background: transparent; min-height: calc(100vh - 66px);
+    transition: background .25s;
+  }
+  .phone-wrap { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .caption { font-size: 12px; letter-spacing: 1px; color: #64748B; }
+  body[data-theme="dark"] .caption { color: #8FA2BD; }
+  .phone {
+    position: relative; width: 406px; height: 860px; padding: 8px; border-radius: 48px;
+    background: linear-gradient(160deg, #1F2937, #0B1120 60%);
+    box-shadow: 0 24px 60px rgba(2, 6, 23, .45), inset 0 0 0 1px rgba(255,255,255,.08);
+    transition: box-shadow .25s;
+  }
+  .phone.pulse { box-shadow: 0 0 0 4px rgba(56,189,248,.65), 0 24px 60px rgba(2,6,23,.45); }
+  .screen {
+    width: 100%; height: 100%; border-radius: 40px; overflow: hidden; position: relative;
+    background: var(--bg); color: var(--text); display: flex; flex-direction: column;
+    transition: background .25s, color .25s;
+  }
+
+  /* ── 状态栏 ─────────────────────────────── */
+  .statusbar {
+    height: 44px; flex: 0 0 44px; padding: 14px 26px 0; display: flex; align-items: center;
+    justify-content: space-between; font-size: 13px; font-weight: 600; letter-spacing: .2px;
+  }
+  .statusbar .icons { display: flex; align-items: center; gap: 6px; opacity: .9; }
+
+  /* ── 主界面 ─────────────────────────────── */
+  .home-scroll { flex: 1; overflow-y: auto; padding: 6px 16px 24px; scrollbar-width: none; }
+  .home-scroll::-webkit-scrollbar, .hourly-row::-webkit-scrollbar, .detail-scroll::-webkit-scrollbar { display: none; }
+  .home-header { display: flex; align-items: center; gap: 12px; padding: 8px 4px 14px; }
+  .avatar {
+    width: 44px; height: 44px; border-radius: 50%; flex: 0 0 44px;
+    display: flex; align-items: center; justify-content: center; color: #fff;
+  }
+  .avatar.ai { background: linear-gradient(140deg, #38BDF8, #6366F1); }
+  .avatar.me { width: 40px; height: 40px; flex-basis: 40px; background: linear-gradient(140deg, #F59E0B, #EF4444); }
+  .greet { flex: 1; min-width: 0; }
+  .greet .hi { font-size: 18px; font-weight: 700; letter-spacing: .2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .greet .acc { font-size: 12px; color: var(--faint); margin-top: 2px; }
+
+  /* 天气卡 */
+  .wcard {
+    position: relative; border-radius: 30px; padding: 20px 22px 16px; color: #fff; cursor: pointer;
+    background: var(--wgrad); box-shadow: var(--w-shadow); overflow: hidden; user-select: none;
+    transition: transform .15s;
+  }
+  .wcard:active { transform: scale(.985); }
+  .wcard::before {
+    content: ""; position: absolute; right: -46px; top: -60px; width: 200px; height: 200px;
+    border-radius: 50%; background: rgba(255,255,255,.10);
+  }
+  .wcard::after {
+    content: ""; position: absolute; right: 64px; bottom: -70px; width: 130px; height: 130px;
+    border-radius: 50%; background: rgba(255,255,255,.06);
+  }
+  .wcard > * { position: relative; z-index: 1; }
+  .wc-main { display: flex; justify-content: space-between; align-items: flex-start; }
+  .clock { font-size: 58px; line-height: 1; font-weight: 700; letter-spacing: -1px; font-variant-numeric: tabular-nums; }
+  .date { margin-top: 8px; font-size: 13px; opacity: .82; letter-spacing: .3px; }
+  .wc-right { display: flex; align-items: center; gap: 4px; margin-top: 2px; }
+  .wc-right .wicon { opacity: .95; filter: drop-shadow(0 4px 10px rgba(0,0,0,.18)); }
+  .wc-temp { font-size: 46px; font-weight: 600; letter-spacing: -1px; }
+  .wc-meta { display: flex; justify-content: space-between; align-items: center; margin-top: 16px; font-size: 13px; gap: 10px; }
+  .wc-loc { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+  .wc-cond { opacity: .9; text-align: right; white-space: nowrap; }
+  .wc-foot {
+    display: flex; justify-content: space-between; align-items: center; margin-top: 12px;
+    padding-top: 10px; border-top: 1px solid rgba(255,255,255,.18); font-size: 11px; opacity: .78;
+  }
+  .wc-foot .more { display: inline-flex; align-items: center; gap: 2px; }
+
+  /* 天气卡的非正常状态 */
+  .wcard.muted { background: var(--wgrad); }
+  .wcard .st { display: flex; align-items: center; gap: 14px; min-height: 132px; }
+  .st-ic {
+    width: 62px; height: 62px; border-radius: 20px; flex: 0 0 62px; display: flex; align-items: center; justify-content: center;
+    background: rgba(255,255,255,.14);
+  }
+  .st-title { font-size: 18px; font-weight: 700; }
+  .st-sub { font-size: 12.5px; opacity: .82; margin-top: 6px; line-height: 1.55; }
+  .st-hint { font-size: 12px; opacity: .92; margin-top: 8px; display: inline-flex; align-items: center; gap: 5px; }
+  .spinner {
+    width: 26px; height: 26px; border-radius: 50%; border: 3px solid rgba(255,255,255,.25); border-top-color: #fff;
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .cache-chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 20px;
+    background: rgba(0,0,0,.26); font-size: 11px; font-weight: 600;
+  }
+
+  /* ── 极简主页天气卡（新样式，工具栏可切回原渐变卡） ── */
+  .wmin {
+    position: relative; border-radius: 30px; padding: 22px 24px 14px; cursor: pointer; user-select: none;
+    background: var(--surface); border: 1px solid var(--line);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, .03);
+    transition: transform .15s, background .25s, border-color .25s;
+  }
+  .wmin:active { transform: scale(.985); }
+  .wm-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  .wm-clock { font-size: 64px; line-height: .92; font-weight: 300; letter-spacing: -2.5px; font-variant-numeric: tabular-nums; }
+  .wm-date { margin-top: 12px; font-size: 13px; color: var(--sub); letter-spacing: .3px; }
+  .wm-right { display: flex; flex-direction: column; align-items: flex-end; padding-top: 2px; min-width: 100px; }
+  .wm-ic { color: var(--sub); display: inline-flex; margin-bottom: 2px; }
+  .wm-temp { font-size: 48px; line-height: 1; font-weight: 300; letter-spacing: -1.5px; font-variant-numeric: tabular-nums; }
+  .wm-cond { margin-top: 6px; font-size: 12.5px; color: var(--sub); white-space: nowrap; }
+  .wm-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 20px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 11.5px; color: var(--faint); }
+  .wm-loc { display: inline-flex; align-items: center; gap: 4px; color: var(--sub); font-weight: 500; white-space: nowrap; }
+  .wm-hl { white-space: nowrap; }
+  .wm-more { display: inline-flex; align-items: center; gap: 2px; white-space: nowrap; }
+  .wm-warn { color: #B45309; }
+  body[data-theme="dark"] .wm-warn { color: #FBBF24; }
+  .wm-status-t { font-size: 16px; font-weight: 600; margin-top: 8px; text-align: right; }
+  .wm-status-s { font-size: 11.5px; color: var(--sub); margin-top: 4px; text-align: right; max-width: 150px; line-height: 1.5; }
+  .wm-link { color: var(--primary); font-weight: 600; }
+  .wm-spin { width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--primary); animation: spin .8s linear infinite; margin-top: 4px; }
+  .wm-sub-ic { width: 44px; height: 44px; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: var(--surface2); color: var(--sub); }
+
+  /* 模块网格（复刻现有主界面样式） */
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 14px; }
+  .mcard { border-radius: 18px; padding: 14px; min-height: 116px; display: flex; flex-direction: column; justify-content: space-between; background: var(--tint); cursor: default; }
+  .mcard .mi { width: 38px; height: 38px; border-radius: 12px; display: flex; align-items: center; justify-content: center; background: var(--tilebg); color: var(--icon); }
+  .mcard .mt { font-size: 15px; font-weight: 600; margin-top: 10px; }
+  .mcard .ms { font-size: 11px; color: var(--faint); margin-top: 2px; }
+
+  /* ── 详情页 ─────────────────────────────── */
+  .detail-scroll { flex: 1; overflow-y: auto; padding: 0 16px 28px; scrollbar-width: none; }
+  .d-top { display: flex; align-items: center; gap: 10px; padding: 4px 2px 6px; }
+  .backbtn { width: 38px; height: 38px; border-radius: 50%; border: 0; background: var(--surface); color: var(--text); display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 2px 8px rgba(15,23,42,.06); }
+  .d-top .title { font-size: 17px; font-weight: 700; flex: 1; }
+  .d-hero-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin: 10px; }
+  .time-copy { flex: 1; min-width: 0; }
+  .tc-main { font-size: 20px; font-weight: 700; letter-spacing: .3px; line-height: 1.35; }
+  .tc-sub { margin-top: 4px; font-size: 12px; color: var(--sub); letter-spacing: .2px; }
+  .loc-pill {
+    display: inline-flex; align-items: center; gap: 4px; padding: 6px 12px 6px 9px; border-radius: 999px;
+    font-size: 12.5px; font-weight: 600; letter-spacing: .2px; color: var(--text); white-space: nowrap; flex: 0 0 auto; margin-top: 1px;
+    background: var(--pill-bg); border: 1px solid var(--pill-border);
+    box-shadow: 0 6px 16px rgba(100, 130, 190, .12);
+  }
+  .loc-pill svg { color: var(--sub); }
+  body[data-theme="dark"] .loc-pill { box-shadow: none; }
+  .d-hero { text-align: center; padding: 6px 0 18px; }
+  .d-hero .wicon { margin-top: 6px; filter: drop-shadow(0 12px 22px rgba(59,130,246,.25)); }
+  .d-hero .bigt { font-size: 86px; font-weight: 200; line-height: 1; letter-spacing: -3px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .d-hero .cond { font-size: 17px; font-weight: 600; margin-top: 4px; }
+  .d-hero .hl { font-size: 13px; color: var(--sub); margin-top: 6px; }
+
+  /* ── 详情页主视觉卡（参考豆包图重做：月亮插画 + 衬线大字 + 能量条式三联胶囊） ── */
+  .mh1 { stop-color: var(--halo1); } .mh2 { stop-color: var(--halo2); } .mh3 { stop-color: var(--halo3); }
+  .mm1 { stop-color: var(--moon1); } .mm2 { stop-color: var(--moon2); } .mm3 { stop-color: var(--moon3); }
+  .d-hero2 {
+    position: relative; margin-top: 12px; padding: 8px 14px 14px; border-radius: 34px;
+    background: var(--hero-bg); border: 1px solid var(--hero-border); box-shadow: var(--hero-shadow);
+    overflow: hidden; transition: background .25s, border-color .25s;
+  }
+  .d-hero2 .hmain { display: flex; align-items: center; justify-content: space-between; gap: 2px; padding: 0 4px 2px 0; }
+  .d-hero2 .hart { width: 168px; height: 168px; flex: 0 0 168px; margin-left: -6px; }
+  .d-hero2 .htemp { flex: 1; text-align: center; padding-right: 2px; min-width: 0; }
+  .d-hero2 .hbig { font-weight: 300; font-size: 92px; line-height: .9; letter-spacing: -3px; font-variant-numeric: tabular-nums; color: var(--text); white-space: nowrap; }
+  .d-hero2 .hcond { margin-top: 10px; font-size: 22px; font-weight: 600; color: var(--hero-cond); letter-spacing: 2px; }
+  .d-hero2 .hpills { display: flex; align-items: center; margin-top: 4px; padding: 8px 2px; border-radius: 22px; background: var(--pill-bg); border: 1px solid var(--pill-border); }
+  .d-hero2 .hpill { flex: 1; display: flex; align-items: center; justify-content: center; gap: 5px; white-space: nowrap; min-width: 0; }
+  .d-hero2 .hico { width: 28px; height: 28px; flex: 0 0 28px; border-radius: 50%; background: var(--hic-bg); color: var(--hic-fg); display: flex; align-items: center; justify-content: center; }
+  .d-hero2 .hlbl { font-size: 11.5px; color: var(--sub); }
+  .d-hero2 .hval { font-size: 16.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .d-hero2 .hsep { width: 1px; height: 26px; background: var(--line); flex: 0 0 1px; }
+  .hero-meta { display: flex; align-items: center; justify-content: space-between; margin: 12px 10px 0; font-size: 12.5px; color: var(--faint); }
+  .hero-meta .hm-aqi b { margin-left: 5px; font-size: 14px; font-weight: 600; color: var(--hero-cond); }
+  .card { background: var(--surface); border-radius: 24px; padding: 16px 14px; box-shadow: var(--shadow); margin-top: 14px; }
+  .card .ct { font-size: 12px; font-weight: 600; color: var(--sub); letter-spacing: .5px; padding: 0 4px 10px; display: flex; align-items: center; gap: 6px; }
+  .hourly-row { display: flex; overflow-x: auto; gap: 2px; padding-bottom: 2px; scrollbar-width: none; }
+  .hour { flex: 0 0 54px; text-align: center; padding: 6px 0 4px; border-radius: 14px; }
+  .hour.now { background: var(--surface2); }
+  .hour .ht { font-size: 11.5px; color: var(--sub); }
+  .hour .hi2 { margin: 7px 0 5px; height: 24px; }
+  .hour .hv { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .hour .hp { font-size: 10px; color: #3B82F6; margin-top: 5px; height: 12px; }
+  body[data-theme="dark"] .hour .hp { color: #60A5FA; }
+  .dayrow { display: grid; grid-template-columns: 44px 26px 34px 30px 1fr 30px; align-items: center; gap: 8px; padding: 7px 4px; font-size: 13px; }
+  .dayrow + .dayrow { border-top: 1px solid var(--line); }
+  .dayrow .dn { font-weight: 600; }
+  .dayrow .dp { font-size: 10.5px; color: #3B82F6; text-align: right; }
+  body[data-theme="dark"] .dayrow .dp { color: #60A5FA; }
+  .dayrow .dlo { color: var(--faint); text-align: right; font-variant-numeric: tabular-nums; }
+  .dayrow .dhi { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .range { height: 6px; border-radius: 6px; background: var(--surface2); position: relative; overflow: hidden; }
+  .range i { position: absolute; top: 0; bottom: 0; border-radius: 6px; background: linear-gradient(90deg, #60A5FA, #F59E0B); }
+  .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
+  .metric { background: var(--surface); border-radius: 20px; padding: 13px 14px; box-shadow: var(--shadow); }
+  .metric .ml { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--sub); }
+  .metric .mv { font-size: 17px; font-weight: 600; margin-top: 6px; }
+  .metric .mn { font-size: 10.5px; color: var(--faint); margin-top: 2px; }
+  .dfooter { text-align: center; font-size: 10.5px; color: var(--faint); margin-top: 16px; line-height: 1.6; }
+
+  /* 详情页错误状态 */
+  .d-state { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 30px 0 40px; min-height: 560px; }
+  .d-state .big-ic { width: 92px; height: 92px; border-radius: 32px; background: var(--surface); box-shadow: var(--shadow); display: flex; align-items: center; justify-content: center; color: var(--primary); }
+  .d-state .t { font-size: 18px; font-weight: 700; margin-top: 20px; }
+  .d-state .s { font-size: 13px; color: var(--sub); margin-top: 8px; line-height: 1.6; max-width: 280px; }
+  .d-state .retry { margin-top: 18px; font-size: 13px; font-weight: 600; color: var(--primary); display: inline-flex; align-items: center; gap: 4px; }
+  .d-state .note { font-size: 11px; color: var(--faint); margin-top: 12px; }
+
+  /* 权限对话框 / toast */
+  .perm-scrim {
+    position: absolute; inset: 8px; border-radius: 40px; background: rgba(2, 6, 23, .5); z-index: 9;
+    display: none; align-items: center; justify-content: center; padding: 0 16px;
+  }
+  .perm-scrim.show { display: flex; }
+  .perm-card { width: 100%; background: var(--surface); color: var(--text); border-radius: 26px; padding: 22px 16px 12px; box-shadow: 0 24px 60px rgba(0,0,0,.35); }
+  .perm-ic { width: 48px; height: 48px; border-radius: 50%; background: color-mix(in srgb, var(--primary) 14%, transparent); color: var(--primary); display: flex; align-items: center; justify-content: center; margin-bottom: 12px; }
+  .perm-card h3 { margin: 0; font-size: 17px; }
+  .perm-card p { margin: 8px 0 16px; font-size: 12.5px; color: var(--sub); line-height: 1.6; }
+  .perm-btn { width: 100%; border: 0; background: var(--surface2); color: var(--text); font: inherit; font-size: 14px; font-weight: 600; padding: 13px; border-radius: 16px; cursor: pointer; margin-top: 8px; }
+  .perm-btn.primary { background: var(--primary); color: #fff; }
+  .perm-btn.danger { background: transparent; color: #EF4444; }
+  .toast {
+    position: absolute; left: 50%; bottom: 34px; transform: translate(-50%, 10px); opacity: 0; pointer-events: none;
+    background: rgba(15,23,42,.88); color: #fff; font-size: 12.5px; padding: 9px 16px; border-radius: 20px; z-index: 8;
+    transition: all .2s; max-width: 86%; text-align: center;
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  @media (max-width: 880px) {
+    .toolbar { justify-content: center; padding: 14px 12px 4px; }
+    .toolbar .hint { margin-left: 0; width: 100%; text-align: center; }
+    .phone { width: min(406px, 96vw); }
+  }
+</style>
+</head>
+<body data-theme="light">
+
+<header class="toolbar">
+  <h1>天气 / 定位 · 界面预览</h1>
+  <div class="group">
+    <label>主题</label>
+    <div class="seg" id="seg-theme">
+      <button data-t="light" class="on">浅色</button>
+      <button data-t="dark">深色</button>
+    </div>
+  </div>
+  <div class="group">
+    <label>状态</label>
+    <div class="seg" id="seg-state">
+      <button data-s="ok" class="on">正常</button>
+      <button data-s="loading">加载中</button>
+      <button data-s="denied">未授权</button>
+      <button data-s="failed">定位失败</button>
+      <button data-s="offline">断网（有缓存）</button>
+      <button data-s="none">无位置</button>
+    </div>
+  </div>
+  <span class="hint">示例数据 · 390×844 · 点左侧卡片可模拟授权 / 重试</span>
+</header>
+
+<main class="stage">
+  <section class="phone-wrap">
+    <div class="caption">主界面</div>
+    <div class="phone" id="phone-home">
+      <div class="screen" id="home-screen"></div>
+      <div class="perm-scrim" id="perm-scrim">
+        <div class="perm-card">
+          <div class="perm-ic" id="perm-ic"></div>
+          <h3>允许“LxAI”获取此设备的位置信息吗？</h3>
+          <p>用于显示当地的实时天气，并让 DSH 知道你大概在哪。只取最新一次位置，不保存历史轨迹。</p>
+          <button class="perm-btn primary" id="perm-allow">仅在使用该应用时允许</button>
+          <button class="perm-btn danger" id="perm-deny">不允许</button>
+        </div>
+      </div>
+      <div class="toast" id="toast"></div>
+    </div>
+  </section>
+
+  <section class="phone-wrap">
+    <div class="caption">天气详情</div>
+    <div class="phone" id="phone-detail">
+      <div class="screen" id="detail-screen"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+/* ───────────── 图标（线性 SVG） ───────────── */
+function icon(name, size, sw) {
+  const s = size || 24, w = sw || 1.7;
+  const open = `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round">`;
+  const paths = {
+    moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>',
+    cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
+    'cloud-rain': '<path d="M17.5 15H9a5 5 0 1 1 4.8-6.4h1.7a3.2 3.2 0 1 1 0 6.4Z"/><path d="M8 18v3M12 18v3M16 18v3"/>',
+    'cloud-snow': '<path d="M17.5 15H9a5 5 0 1 1 4.8-6.4h1.7a3.2 3.2 0 1 1 0 6.4Z"/><path d="M8 18.5v.01M12 19.5v.01M16 18.5v.01M10 21.5v.01M14 21.5v.01"/>',
+    partly: '<circle cx="8" cy="8" r="3"/><path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1"/><path d="M17.6 20H10a4.6 4.6 0 1 1 4.4-5.9h1.6a3 3 0 0 1 1.6 5.9Z" fill="var(--cloud-fill, rgba(255,255,255,.0))"/>',
+    cloudy: '<path d="M14 6.5a5 5 0 0 0-4.8 6.4A4.5 4.5 0 1 0 10 21h7.5a4 4 0 0 0 .5-7.96A5 5 0 0 0 14 6.5Z"/>',
+    drop: '<path d="M12 2.9c3.1 3.7 5.8 6.8 5.8 10a5.8 5.8 0 0 1-11.6 0c0-3.2 2.7-6.3 5.8-10Z"/>',
+    wind: '<path d="M3 8h11a3 3 0 1 0-3-3M3 12h16a3 3 0 1 1-3 3M3 16h8a2.5 2.5 0 1 1-2.5 2.5"/>',
+    eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
+    gauge: '<path d="M12 14l4-4"/><path d="M4.5 18a9 9 0 1 1 15 0"/>',
+    sunrise: '<path d="M12 3v5M5.6 10.6l1.4 1.4M18.4 10.6L17 12M2 18h20M6 14a6 6 0 0 1 12 0"/>',
+    thermo: '<path d="M14 14.8V5a2 2 0 1 0-4 0v9.8a4 4 0 1 0 4 0Z"/>',
+    up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+    down: '<path d="M12 5v14M6 13l6 6 6-6"/>',
+    pin: '<path d="M20 10c0 6-8 12-8 12S4 16 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.6"/>',
+    'loc-off': '<path d="M3 3l18 18M12 21s-7-5.6-7-11c0-1.6.4-3.1 1.1-4.4M9.2 4.2A7.9 7.9 0 0 1 12 3.5c4.4 0 8 3.3 8 7.5 0 1.6-.6 3.2-1.5 4.7"/>',
+    refresh: '<path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/>',
+    chevR: '<path d="M9 6l6 6-6 6"/>',
+    chevL: '<path d="M15 6l-6 6 6 6"/>',
+    spark: '<path d="M12 2l2.2 6.4L21 10.6l-6.8 2.2L12 19.2l-2.2-6.4L3 10.6l6.8-2.2Z"/>',
+    forum: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-5.1A8 8 0 1 1 21 12Z"/>',
+    note: '<path d="M9 18V5l10-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>',
+    box: '<path d="M21 8l-9-5-9 5v8l9 5 9-5V8Z"/><path d="M3.3 8.3L12 13l8.7-4.7M12 13v8"/>',
+    gear: '<circle cx="12" cy="12" r="3"/><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+  };
+  return open + (paths[name] || '') + '</svg>';
+}
+
+/* ───────────── 示例数据 ───────────── */
+const DATA = {
+  clock: '03:12', date: '12月24日 周三',
+  city: '北京市 · 朝阳区', district: '朝阳区',
+  temp: '−3°', cond: '晴', feels: '−6°', hi: '2°', lo: '−7°', precip: '0%',
+  updated: '2 分钟前更新',
+  humidity: '38%', wind: '西北风 12 km/h', uv: '1 · 弱', pressure: '1022 hPa', vis: '25 km',
+  sunrise: '07:33', sunset: '16:53',
+  aqi: 42,
+};
+
+const HOURS = [
+  ['现在', -3, 'moon', 0], ['04时', -4, 'moon', 0], ['05时', -5, 'moon', 0], ['06时', -6, 'moon', 0],
+  ['07时', -6, 'partly', 0], ['08时', -5, 'sun', 0], ['09时', -3, 'sun', 0], ['10时', -1, 'sun', 0],
+  ['11时', 0, 'sun', 0], ['12时', 1, 'sun', 0], ['13时', 2, 'sun', 0], ['14时', 2, 'sun', 0],
+  ['15时', 2, 'partly', 0], ['16时', 1, 'partly', 0], ['17时', 0, 'sun', 0], ['18时', -1, 'moon', 0],
+  ['19时', -2, 'moon', 0], ['20时', -3, 'moon', 0], ['21时', -4, 'moon', 0], ['22时', -5, 'moon', 0],
+  ['23时', -5, 'moon', 0], ['00时', -5, 'moon', 0], ['01时', -4, 'moon', 0], ['02时', -4, 'moon', 0],
+];
+const DAYS = [
+  ['今天', 'sun', 0, -7, 2], ['明天', 'partly', 10, -6, 4], ['周五', 'cloudy', 20, -5, 1],
+  ['周六', 'snow', 65, -8, -1], ['周日', 'sun', 0, -7, 0], ['周一', 'sun', 0, -6, 3], ['周二', 'partly', 10, -4, 5],
+];
+
+/* ───────────── 渲染 ───────────── */
+const state = { theme: 'light', st: 'ok', homeStyle: 'blue' };
+const homeEl = document.getElementById('home-screen');
+const detailEl = document.getElementById('detail-screen');
+const phoneHome = document.getElementById('phone-home');
+const phoneDetail = document.getElementById('phone-detail');
+const permScrim = document.getElementById('perm-scrim');
+const toastEl = document.getElementById('toast');
+
+function statusbar() {
+  return `<div class="statusbar">
+    <span>${DATA.clock}</span>
+    <span class="icons">
+      <svg width="16" height="12" viewBox="0 0 16 12" fill="currentColor"><rect x="0" y="8" width="2.6" height="4" rx="1"/><rect x="4.2" y="5.5" width="2.6" height="6.5" rx="1"/><rect x="8.4" y="3" width="2.6" height="9" rx="1"/><rect x="12.6" y="0.5" width="2.6" height="11.5" rx="1"/></svg>
+      <svg width="16" height="12" viewBox="0 0 24 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M2 7a14 14 0 0 1 20 0M5.5 10.5a9 9 0 0 1 13 0M9 14a4.3 4.3 0 0 1 6 0"/><circle cx="12" cy="16.5" r="1" fill="currentColor" stroke="none"/></svg>
+      <svg width="24" height="12" viewBox="0 0 26 12" fill="none"><rect x="1" y="1" width="21" height="10" rx="3" stroke="currentColor" stroke-width="1.4" opacity=".6"/><rect x="3" y="3" width="14" height="6" rx="1.6" fill="currentColor"/><rect x="23.4" y="4" width="2" height="4" rx="1" fill="currentColor" opacity=".5"/></svg>
+    </span>
+  </div>`;
+}
+
+function weatherCard() {
+  switch (state.st) {
+    case 'loading':
+      return `<div class="wcard muted" data-act="noop">
+        <div class="st">
+          <div class="st-ic"><div class="spinner"></div></div>
+          <div><div class="st-title">正在获取位置…</div><div class="st-sub">首次定位可能要几秒<br>拿到位置后自动刷新天气</div></div>
+        </div>
+      </div>`;
+    case 'denied':
+      return `<div class="wcard muted" data-act="perm">
+        <div class="st">
+          <div class="st-ic">${icon('loc-off', 30, 1.6)}</div>
+          <div><div class="st-title">还没开启定位权限</div><div class="st-sub">授权后自动显示你这里的实时天气</div><div class="st-hint">点这里授权 ${icon('chevR', 13, 2)}</div></div>
+        </div>
+      </div>`;
+    case 'failed':
+      return `<div class="wcard muted" data-act="retry">
+        <div class="st">
+          <div class="st-ic">${icon('loc-off', 30, 1.6)}</div>
+          <div><div class="st-title">暂时定不到你的位置</div><div class="st-sub">请确认手机的定位服务（GPS）已打开</div><div class="st-hint">点这里自动重试 ${icon('chevR', 13, 2)}</div></div>
+        </div>
+      </div>`;
+    case 'none':
+      return `<div class="wcard muted" data-act="none">
+        <div class="st">
+          <div class="st-ic">${icon('pin', 30, 1.6)}</div>
+          <div><div class="st-title">还没有位置</div><div class="st-sub">在手机 App 打开一次天气后<br>这里会自动同步显示</div></div>
+        </div>
+      </div>`;
+    case 'offline':
+      return `<div class="wcard" data-act="retry">
+        <div class="wc-main">
+          <div><div class="clock">${DATA.clock}</div><div class="date">${DATA.date}</div></div>
+          <div class="wc-right"><span class="wicon">${icon('moon', 56, 1.4)}</span><span class="wc-temp">${DATA.temp}</span></div>
+        </div>
+        <div class="wc-meta"><span class="wc-loc">${icon('pin', 14, 1.8)}${DATA.city}</span><span class="wc-cond">${DATA.cond} · 体感 ${DATA.feels}</span></div>
+        <div class="wc-foot"><span class="cache-chip">${icon('drop', 11, 2)} 网络不佳 · 显示缓存</span><span class="more">点按重试 ${icon('chevR', 12, 2)}</span></div>
+      </div>`;
+    default:
+      return `<div class="wcard" data-act="detail">
+        <div class="wc-main">
+          <div><div class="clock">${DATA.clock}</div><div class="date">${DATA.date}</div></div>
+          <div class="wc-right"><span class="wicon">${icon('moon', 56, 1.4)}</span><span class="wc-temp">${DATA.temp}</span></div>
+        </div>
+        <div class="wc-meta"><span class="wc-loc">${icon('pin', 14, 1.8)}${DATA.city}</span><span class="wc-cond">${DATA.cond} · 体感 ${DATA.feels} · ${DATA.lo}~${DATA.hi}</span></div>
+        <div class="wc-foot"><span>${DATA.updated}</span><span class="more">查看详情 ${icon('chevR', 12, 2)}</span></div>
+      </div>`;
+  }
+}
+
+/* 极简风：白底/深底 + 细线 + 大号轻字重，不用渐变色块；状态文案也走同一套排版 */
+function weatherCardMin() {
+  const left = `<div><div class="wm-clock">${DATA.clock}</div><div class="wm-date">${DATA.date}</div></div>`;
+  switch (state.st) {
+    case 'loading':
+      return `<div class="wmin" data-act="noop">
+        <div class="wm-top">${left}
+          <div class="wm-right"><div class="wm-spin"></div><div class="wm-status-t">正在定位…</div></div>
+        </div>
+        <div class="wm-foot"><span>拿到位置后自动刷新天气</span></div>
+      </div>`;
+    case 'denied':
+      return `<div class="wmin" data-act="perm">
+        <div class="wm-top">${left}
+          <div class="wm-right">
+            <span class="wm-sub-ic">${icon('loc-off', 22, 1.6)}</span>
+            <div class="wm-status-t">未开启定位</div>
+            <div class="wm-status-s"><span class="wm-link">点此授权</span>，显示本地天气</div>
+          </div>
+        </div>
+        <div class="wm-foot"><span>授权后自动定位并刷新</span><span class="wm-more">${icon('chevR', 12, 2)}</span></div>
+      </div>`;
+    case 'failed':
+      return `<div class="wmin" data-act="retry">
+        <div class="wm-top">${left}
+          <div class="wm-right">
+            <span class="wm-sub-ic">${icon('loc-off', 22, 1.6)}</span>
+            <div class="wm-status-t">定位失败</div>
+            <div class="wm-status-s"><span class="wm-link">点此重试</span></div>
+          </div>
+        </div>
+        <div class="wm-foot"><span>请确认系统定位服务（GPS）已开启</span><span class="wm-more">${icon('chevR', 12, 2)}</span></div>
+      </div>`;
+    case 'none':
+      return `<div class="wmin" data-act="none">
+        <div class="wm-top">${left}
+          <div class="wm-right">
+            <span class="wm-sub-ic">${icon('pin', 22, 1.6)}</span>
+            <div class="wm-status-t">暂无位置</div>
+          </div>
+        </div>
+        <div class="wm-foot"><span>在手机 App 打开一次天气后同步</span></div>
+      </div>`;
+    case 'offline':
+      return `<div class="wmin" data-act="retry">
+        <div class="wm-top">${left}
+          <div class="wm-right">
+            <span class="wm-ic">${icon('moon', 26, 1.5)}</span>
+            <div class="wm-temp">${DATA.temp}</div>
+            <div class="wm-cond">${DATA.cond} · 体感 ${DATA.feels}</div>
+          </div>
+        </div>
+        <div class="wm-foot">
+          <span class="wm-loc">${icon('pin', 12, 1.8)}${DATA.city}</span>
+          <span class="wm-hl">最高 ${DATA.hi} · 最低 ${DATA.lo}</span>
+          <span class="wm-more wm-warn">断网 · 缓存 ${icon('chevR', 12, 2)}</span>
+        </div>
+      </div>`;
+    default:
+      return `<div class="wmin" data-act="detail">
+        <div class="wm-top">${left}
+          <div class="wm-right">
+            <span class="wm-ic">${icon('moon', 26, 1.5)}</span>
+            <div class="wm-temp">${DATA.temp}</div>
+            <div class="wm-cond">${DATA.cond} · 体感 ${DATA.feels}</div>
+          </div>
+        </div>
+        <div class="wm-foot">
+          <span class="wm-loc">${icon('pin', 12, 1.8)}${DATA.city}</span>
+          <span class="wm-hl">最高 ${DATA.hi} · 最低 ${DATA.lo}</span>
+          <span class="wm-more">2 分钟前 ${icon('chevR', 12, 2)}</span>
+        </div>
+      </div>`;
+  }
+}
+
+function moduleCard(title, sub, ic, color, dark) {
+  const tint = dark ? `color-mix(in srgb, ${color} 24%, var(--surface))` : `color-mix(in srgb, ${color} 10%, #fff)`;
+  const iconColor = dark ? `color-mix(in srgb, ${color} 55%, #fff)` : color;
+  const tileBg = dark ? 'rgba(255,255,255,.10)' : 'rgba(255,255,255,.85)';
+  return `<div class="mcard" style="--tint:${tint};--icon:${iconColor};--tilebg:${tileBg}">
+    <div class="mi">${icon(ic, 20, 1.8)}</div>
+    <div><div class="mt">${title}</div><div class="ms">${sub}</div></div>
+  </div>`;
+}
+
+function renderHome() {
+  const dark = state.theme === 'dark';
+  homeEl.innerHTML = statusbar() + `
+    <div class="home-scroll">
+      <div class="home-header">
+        <div class="avatar me" style="width:44px;height:44px;flex-basis:44px;">${icon('spark', 20, 1.8)}</div>
+        <div class="greet"><div class="hi">夜深了 · lx00924</div></div>
+      </div>
+      ${state.homeStyle === 'blue' ? weatherCard() : weatherCardMin()}
+      <div class="grid">
+        ${moduleCard('对话', '和 AI 聊天、派任务', 'forum', '#0284C7', dark)}
+        ${moduleCard('音乐', '本地与云端曲库', 'note', '#7C3AED', dark)}
+        ${moduleCard('会话', '管理与备份', 'box', '#0891B2', dark)}
+        ${moduleCard('设置', '外观、模型、权限', 'gear', '#475569', dark)}
+      </div>
+    </div>`;
+}
+
+function detailState(kind, ic, title, sub, hint, note) {
+  return `${statusbar()}
+    <div class="detail-scroll" style="display:flex;flex-direction:column;">
+      <div class="d-top"><button class="backbtn">${icon('chevL', 20, 2)}</button><div class="title">天气</div></div>
+      <div class="d-state">
+        <div class="big-ic">${icon(ic, 44, 1.5)}</div>
+        <div class="t">${title}</div>
+        <div class="s">${sub}</div>
+        ${hint ? `<div class="retry">${hint} ${icon('chevR', 14, 2)}</div>` : ''}
+        ${note ? `<div class="note">${note}</div>` : ''}
+      </div>
+    </div>`;
+}
+
+/* 详情页主视觉里的月亮插画（纯 SVG，颜色跟着主题变量走） */
+function moonArt() {
+  return `<svg viewBox="0 0 200 200" width="100%" height="100%" aria-hidden="true">
+    <defs>
+      <radialGradient id="halo" cx="50%" cy="48%" r="50%">
+        <stop offset="0" class="mh1" stop-opacity=".95"/>
+        <stop offset=".55" class="mh2" stop-opacity=".55"/>
+        <stop offset="1" class="mh3" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="moonfill" cx="35%" cy="30%" r="85%">
+        <stop offset="0" class="mm1"/>
+        <stop offset=".55" class="mm2"/>
+        <stop offset="1" class="mm3"/>
+      </radialGradient>
+      <mask id="crescentMask">
+        <rect width="200" height="200" fill="#000"/>
+        <circle cx="98" cy="100" r="42" fill="#fff"/>
+        <circle cx="121" cy="84" r="38" fill="#000"/>
+      </mask>
+      <filter id="soft8" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="8"/></filter>
+      <filter id="soft4" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="4"/></filter>
+    </defs>
+    <circle cx="100" cy="100" r="98" fill="url(#halo)"/>
+    <g style="fill:var(--star)" opacity=".9">
+      <circle cx="54" cy="70" r="1.6"/><circle cx="146" cy="60" r="1.3"/><circle cx="158" cy="118" r="1.5"/>
+      <circle cx="70" cy="132" r="1.2"/><circle cx="124" cy="48" r="1.1"/><circle cx="136" cy="142" r="1.2"/><circle cx="64" cy="52" r="1"/>
+    </g>
+    <g filter="url(#soft8)" opacity=".65"><ellipse cx="100" cy="102" rx="46" ry="46" style="fill:var(--moon-glow)"/></g>
+    <circle cx="98" cy="100" r="42" fill="url(#moonfill)" mask="url(#crescentMask)"/>
+    <g filter="url(#soft4)" opacity=".6" style="fill:var(--cloud)">
+      <ellipse cx="70" cy="146" rx="34" ry="10"/>
+      <ellipse cx="126" cy="152" rx="42" ry="11"/>
+      <ellipse cx="102" cy="164" rx="56" ry="12" opacity=".7"/>
+    </g>
+  </svg>`;
+}
+
+/* 左上角文案：按当前钟点换一句（用 DATA.clock 的小时，正式实现取手机本地时间） */
+function timeCopy() {
+  const h = parseInt(String(DATA.clock).split(':')[0], 10) || 0;
+  if (h < 5) return ['夜深了，早点休息', '愿你安然入眠'];
+  if (h < 9) return ['早上好', '新的一天，慢慢来'];
+  if (h < 12) return ['上午好', '记得喝口水'];
+  if (h < 14) return ['中午好', '记得好好吃饭'];
+  if (h < 18) return ['下午好', '歇一会儿吧'];
+  if (h < 23) return ['晚上好', '今天辛苦了'];
+  return ['夜深了，早点休息', '愿你安然入眠'];
+}
+
+function renderDetail() {
+  if (state.st === 'loading') {
+    detailEl.innerHTML = statusbar() + `<div class="detail-scroll">
+      <div class="d-top"><button class="backbtn">${icon('chevL', 20, 2)}</button><div class="title">天气</div></div>
+      <div class="d-state"><div class="spinner" style="border-color:var(--line);border-top-color:var(--primary);width:34px;height:34px;"></div>
+        <div class="t" style="margin-top:18px;">正在获取位置…</div>
+        <div class="s">拿到位置后会自动刷新天气</div>
+      </div>
+    </div>`;
+    return;
+  }
+  if (state.st === 'denied') {
+    detailEl.innerHTML = detailState('denied', 'loc-off', '还没有开启定位权限', '开启定位后，这里会显示你所在地的实时天气。', '点这里重新授权', '也可以到 系统设置 › 应用 › LxAI › 权限 里打开');
+    return;
+  }
+  if (state.st === 'failed') {
+    detailEl.innerHTML = detailState('failed', 'loc-off', '暂时定不到你的位置', '已尝试 8 秒仍未拿到位置。请确认系统定位服务（GPS）已打开，或到开阔一点的地方再试。', '点这里重试', '定位成功后会自动刷新');
+    return;
+  }
+  if (state.st === 'none') {
+    detailEl.innerHTML = detailState('none', 'pin', '还没有位置', '在手机 App 打开一次天气后，这里会自动同步显示。', '', '');
+    return;
+  }
+
+  /* ok / offline 共用完整详情 */
+  const tc = timeCopy();
+  const minT = -8, maxT = 5, span = maxT - minT;
+  const hoursHtml = HOURS.map(([h, t, ic, p], i) => `
+    <div class="hour ${i === 0 ? 'now' : ''}">
+      <div class="ht">${h}</div>
+      <div class="hi2" style="color:${ic === 'moon' ? '#818CF8' : ic === 'sun' ? '#F59E0B' : '#94A3B8'}">${icon(ic, 22, 1.6)}</div>
+      <div class="hv">${t > 0 ? '+' : t < 0 ? '−' : ''}${Math.abs(t)}°</div>
+      <div class="hp">${p > 0 ? p + '%' : ''}</div>
+    </div>`).join('');
+  const daysHtml = DAYS.map(([n, ic, p, lo, hi]) => {
+    const left = (lo - minT) / span * 100, width = Math.max((hi - lo) / span * 100, 6);
+    return `<div class="dayrow">
+      <span class="dn">${n}</span>
+      <span style="color:${ic === 'sun' ? '#F59E0B' : ic === 'snow' ? '#60A5FA' : '#94A3B8'};display:inline-flex">${icon(ic, 20, 1.6)}</span>
+      <span class="dp">${p > 0 ? p + '%' : ''}</span>
+      <span class="dlo">${lo < 0 ? '−' + Math.abs(lo) : lo}°</span>
+      <span class="range"><i style="left:${left}%;width:${width}%;"></i></span>
+      <span class="dhi">${hi}°</span>
+    </div>`;
+  }).join('');
+
+  detailEl.innerHTML = statusbar() + `
+    <div class="detail-scroll">
+      <div class="d-top">
+        <button class="backbtn">${icon('chevL', 20, 2)}</button>
+        <div class="title">天气</div>
+      </div>
+      ${state.st === 'offline' ? `<div style="margin:8px 2px 0;"><span class="cache-chip" style="background:var(--surface2);color:var(--sub);border:1px solid var(--line);">${icon('drop', 11, 2)} 网络不佳 · 显示 2 分钟前的缓存</span></div>` : ''}
+      <div class="d-hero-head">
+        <div class="time-copy">
+          <div class="tc-main">${tc[0]}</div>
+          <div class="tc-sub">${tc[1]}</div>
+        </div>
+        <span class="loc-pill">${icon('pin', 12, 1.9)}${DATA.district}</span>
+      </div>
+      <div class="d-hero2">
+        <div class="hmain">
+          <div class="hart">${moonArt()}</div>
+          <div class="htemp">
+            <div class="hbig">${DATA.temp}</div>
+            <div class="hcond">${DATA.cond}</div>
+          </div>
+        </div>
+        <div class="hpills">
+          <div class="hpill"><span class="hico">${icon('thermo', 15, 2)}</span><span class="hlbl">体感</span><span class="hval">${DATA.feels}</span></div>
+          <span class="hsep"></span>
+          <div class="hpill"><span class="hico">${icon('up', 15, 2.2)}</span><span class="hlbl">最高</span><span class="hval">${DATA.hi}</span></div>
+          <span class="hsep"></span>
+          <div class="hpill"><span class="hico">${icon('down', 15, 2.2)}</span><span class="hlbl">最低</span><span class="hval">${DATA.lo}</span></div>
+        </div>
+      </div>
+      <div class="hero-meta">
+        <span class="hm-upd">${DATA.updated}</span>
+        <span class="hm-aqi">空气质量 <b>AQI ${DATA.aqi}</b></span>
+      </div>
+      <div class="card">
+        <div class="ct">${icon('refresh', 13, 1.8)} 逐小时预报</div>
+        <div class="hourly-row">${hoursHtml}</div>
+      </div>
+      <div class="card">
+        <div class="ct">${icon('sun', 13, 1.8)} 7 天预报</div>
+        ${daysHtml}
+      </div>
+      <div class="metrics">
+        <div class="metric"><div class="ml">${icon('drop', 13, 1.8)} 湿度</div><div class="mv">${DATA.humidity}</div><div class="mn">体感偏干</div></div>
+        <div class="metric"><div class="ml">${icon('wind', 13, 1.8)} 风</div><div class="mv" style="font-size:15px">${DATA.wind}</div><div class="mn">2 级</div></div>
+        <div class="metric"><div class="ml">${icon('drop', 13, 1.8)} 降水概率</div><div class="mv">${DATA.precip}</div><div class="mn">今天不会下雪</div></div>
+        <div class="metric"><div class="ml">${icon('sun', 13, 1.8)} 紫外线</div><div class="mv">${DATA.uv}</div><div class="mn">很弱</div></div>
+        <div class="metric"><div class="ml">${icon('gauge', 13, 1.8)} 气压</div><div class="mv">${DATA.pressure}</div><div class="mn">平稳</div></div>
+        <div class="metric"><div class="ml">${icon('eye', 13, 1.8)} 能见度</div><div class="mv">${DATA.vis}</div><div class="mn">通透</div></div>
+      </div>
+      <div class="metric" style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;">
+        <div><div class="ml">${icon('sunrise', 13, 1.8)} 日出</div><div class="mv">${DATA.sunrise}</div></div>
+        <div style="color:var(--faint);font-size:12px;">昼长 9 小时 20 分</div>
+        <div style="text-align:right;"><div class="ml" style="justify-content:flex-end;">${icon('sunrise', 13, 1.8)} 日落</div><div class="mv">${DATA.sunset}</div></div>
+      </div>
+    </div>`;
+}
+
+function render() {
+  document.body.dataset.theme = state.theme;
+  renderHome();
+  renderDetail();
+}
+
+/* ───────────── 交互 ───────────── */
+function pulseDetail() {
+  phoneDetail.classList.remove('pulse');
+  void phoneDetail.offsetWidth;
+  phoneDetail.classList.add('pulse');
+  setTimeout(() => phoneDetail.classList.remove('pulse'), 700);
+}
+function showToast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => toastEl.classList.remove('show'), 1800);
+}
+function locate() {
+  state.st = 'loading'; syncSeg(); render();
+  setTimeout(() => { if (state.st === 'loading') { state.st = 'ok'; syncSeg(); render(); } }, 900);
+}
+function openPerm() { permScrim.classList.add('show'); }
+function closePerm() { permScrim.classList.remove('show'); }
+
+homeEl.addEventListener('click', (e) => {
+  const card = e.target.closest('.wcard, .wmin');
+  if (!card) return;
+  const act = card.dataset.act;
+  if (act === 'detail') pulseDetail();
+  else if (act === 'perm') openPerm();
+  else if (act === 'retry') locate();
+  else if (act === 'none') showToast('在手机上打开一次天气后再来看吧');
+});
+detailEl.addEventListener('click', (e) => {
+  const retry = e.target.closest('.retry');
+  if (retry) {
+    if (state.st === 'denied') openPerm();
+    else if (state.st === 'failed') locate();
+  }
+});
+document.getElementById('perm-allow').addEventListener('click', () => { closePerm(); locate(); });
+document.getElementById('perm-deny').addEventListener('click', () => { closePerm(); showToast('已拒绝 · 再点卡片仍会再次请求授权'); });
+document.getElementById('perm-ic').innerHTML = icon('pin', 24, 1.8);
+
+document.getElementById('seg-theme').addEventListener('click', (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  state.theme = b.dataset.t; syncSeg(); render();
+});
+document.getElementById('seg-state').addEventListener('click', (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  closePerm();
+  state.st = b.dataset.s; syncSeg(); render();
+});
+function syncSeg() {
+  document.querySelectorAll('#seg-theme button').forEach(b => b.classList.toggle('on', b.dataset.t === state.theme));
+  document.querySelectorAll('#seg-state button').forEach(b => b.classList.toggle('on', b.dataset.s === state.st));
+}
+
+// 支持用地址栏参数打开某个状态（截图验收用）：?theme=dark&state=denied
+const q = new URLSearchParams(location.search);
+if (q.get('theme') === 'dark' || q.get('theme') === 'light') state.theme = q.get('theme');
+if (q.get('state')) state.st = q.get('state');
+syncSeg();
+render();
+if (q.get('perm') === '1') openPerm();
+</script>
+</body>
+</html>

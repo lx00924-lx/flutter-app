@@ -546,6 +546,15 @@ const getDb = (): DatabaseSync => {
       created_at INTEGER NOT NULL,
       PRIMARY KEY (user_id, op_id)
     );
+
+    -- 位置与天气（2026-12-24，#78/#66）
+    -- 每个账号只保留**最新一条**位置 + 当前天气/AQI 快照，不存历史轨迹。
+    -- weather_refresher 按最新位置刷新；坐标属于隐私数据，由注销流程一并删除。
+    CREATE TABLE IF NOT EXISTS weather_state (
+      user_id    TEXT PRIMARY KEY,
+      data       TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
   `);
   // 老库补 rev 列（2026-12-16）。守卫理由同下面的 lyrics / cover_state：
   // SQLite 没有 ADD COLUMN IF NOT EXISTS，已有的老库不能重复 ALTER。
@@ -3452,6 +3461,388 @@ const upload = multer({
   limits: { fileSize: 100 * 1024 * 1024 } // 100MB limit for ultra-high-res photos (up to 9248x6930)
 });
 
+// ==================== 天气 / 定位（2026-12-24，#78/#66） ====================
+//
+// 数据流（用户 2026-12-24 定稿）：
+//   手机 App（geolocator 前台定位）→ POST /api/weather/location → 中继只存最新一条位置
+//   → 中继自己调 Open-Meteo 拉天气 / AQI、调 BigDataCloud 反查区县名 → 存 weather_state.data
+//   → 手机 / 电脑 App 读 GET /api/weather/:userId；DSH 插件读 GET /api/weather/dsh/latest。
+// 不存历史轨迹；注销账号时删 weather_state 行。
+//
+// ⚠️ 天气 / AQI 的刷新都在中继做（后台每 2 分钟查一次谁的快照过期，外加按需单飞刷新），
+//    不依赖 App 是否打开。Open-Meteo 免费接口没有 key；失败时保留旧快照并冷却 60 秒，
+//    不要把「取不到」伪造成新天气。
+const WEATHER_TTL_MS = 15 * 60 * 1000;
+const WEATHER_AQI_TTL_MS = 30 * 60 * 1000;
+const WEATHER_PLACE_TTL_MS = 24 * 60 * 60 * 1000;
+const WEATHER_FETCH_TIMEOUT_MS = 9000;
+const WEATHER_FORECAST_URL = "https://api.open-meteo.com/v1/forecast";
+const WEATHER_AIR_URL = "https://air-quality-api.open-meteo.com/v1/air-quality";
+const WEATHER_GEO_URL = "https://api.bigdatacloud.net/data/reverse-geocode-client";
+const weatherRefreshInFlight = new Map<string, Promise<void>>();
+const weatherFailUntil = new Map<string, number>();
+const weatherAqiFailUntil = new Map<string, number>();
+
+type WeatherState = {
+  location: { lat: number; lon: number; accuracy: number | null; updatedAt: number } | null;
+  place: { district: string; city: string; region: string; country: string; lat: number; lon: number; fetchedAt: number } | null;
+  weather: any | null;
+  aqi: any | null;
+};
+
+function weatherNum(v: any): number | null {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function weatherCoord(v: any, min: number, max: number): number | null {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < min || n > max) return null;
+  return n;
+}
+
+function readWeatherState(userId: string): WeatherState | null {
+  try {
+    const row = getDb().prepare("SELECT data FROM weather_state WHERE user_id = ?").get(userId) as { data: string } | undefined;
+    if (!row) return null;
+    const parsed = JSON.parse(row.data);
+    if (!parsed || typeof parsed !== "object") return null;
+    return {
+      location: parsed.location ?? null,
+      place: parsed.place ?? null,
+      weather: parsed.weather ?? null,
+      aqi: parsed.aqi ?? null,
+    };
+  } catch (e: any) {
+    console.warn(`[Weather] 读取快照失败 user=${userId}: ${e?.message ?? e}`);
+    return null;
+  }
+}
+
+function writeWeatherState(userId: string, state: WeatherState): void {
+  getDb().prepare("INSERT OR REPLACE INTO weather_state (user_id, data, updated_at) VALUES (?, ?, ?)")
+    .run(userId, JSON.stringify(state), Date.now());
+}
+
+async function weatherFetchJson(url: string, timeoutMs = WEATHER_FETCH_TIMEOUT_MS): Promise<any> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      signal: ctl.signal,
+      headers: { accept: "application/json", "user-agent": "LxAI-Weather/1.0" },
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return await resp.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchWeatherFromOpenMeteo(lat: number, lon: number): Promise<any> {
+  const q = new URLSearchParams({
+    latitude: String(lat),
+    longitude: String(lon),
+    current: "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,cloud_cover,pressure_msl,surface_pressure,wind_speed_10m,wind_direction_10m",
+    hourly: "temperature_2m,weather_code,precipitation_probability,is_day,visibility",
+    daily: "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_probability_max",
+    timezone: "auto",
+    forecast_days: "7",
+  });
+  const j = await weatherFetchJson(`${WEATHER_FORECAST_URL}?${q.toString()}`);
+  const c = j?.current ?? {};
+  const h = j?.hourly ?? {};
+  const d = j?.daily ?? {};
+  const hTimes: string[] = Array.isArray(h.time) ? h.time : [];
+  const cTime = String(c.time ?? "");
+  const cHour = cTime.slice(0, 13);
+  let hStart = hTimes.findIndex((t) => String(t).slice(0, 13) === cHour);
+  if (hStart < 0) hStart = 0;
+  const hourly = hTimes.slice(hStart, hStart + 24).map((time, i) => ({
+    time: String(time),
+    temperature: weatherNum(h.temperature_2m?.[hStart + i]),
+    weatherCode: weatherNum(h.weather_code?.[hStart + i]),
+    precipProb: weatherNum(h.precipitation_probability?.[hStart + i]),
+    isDay: weatherNum(h.is_day?.[hStart + i]) === 1,
+    visibility: weatherNum(h.visibility?.[hStart + i]),
+  }));
+  const dTimes: string[] = Array.isArray(d.time) ? d.time : [];
+  const daily = dTimes.slice(0, 7).map((date, i) => ({
+    date: String(date),
+    weatherCode: weatherNum(d.weather_code?.[i]),
+    tMax: weatherNum(d.temperature_2m_max?.[i]),
+    tMin: weatherNum(d.temperature_2m_min?.[i]),
+    sunrise: String(d.sunrise?.[i] ?? ""),
+    sunset: String(d.sunset?.[i] ?? ""),
+    uvMax: weatherNum(d.uv_index_max?.[i]),
+    precipProbMax: weatherNum(d.precipitation_probability_max?.[i]),
+  }));
+  return {
+    fetchedAt: Date.now(),
+    timezone: String(j?.timezone ?? ""),
+    utcOffsetSeconds: weatherNum(j?.utc_offset_seconds) ?? 0,
+    current: {
+      time: cTime,
+      temperature: weatherNum(c.temperature_2m),
+      apparent: weatherNum(c.apparent_temperature),
+      humidity: weatherNum(c.relative_humidity_2m),
+      weatherCode: weatherNum(c.weather_code),
+      isDay: weatherNum(c.is_day) === 1,
+      precipitation: weatherNum(c.precipitation),
+      cloudCover: weatherNum(c.cloud_cover),
+      pressure: weatherNum(c.pressure_msl),
+      windSpeed: weatherNum(c.wind_speed_10m),
+      windDirection: weatherNum(c.wind_direction_10m),
+      // 实况里没有 visibility，取当前小时的逐小时能见度（米）。
+      visibility: hourly[0]?.visibility ?? null,
+    },
+    hourly,
+    daily,
+  };
+}
+
+async function fetchWeatherAqi(lat: number, lon: number): Promise<any> {
+  const q = new URLSearchParams({
+    latitude: String(lat),
+    longitude: String(lon),
+    current: "us_aqi,pm2_5,pm10",
+    timezone: "auto",
+  });
+  const j = await weatherFetchJson(`${WEATHER_AIR_URL}?${q.toString()}`);
+  const c = j?.current ?? {};
+  const usAqi = weatherNum(c.us_aqi);
+  if (usAqi === null) throw new Error("响应里没有 us_aqi");
+  return {
+    fetchedAt: Date.now(),
+    usAqi,
+    pm25: weatherNum(c.pm2_5),
+    pm10: weatherNum(c.pm10),
+  };
+}
+
+/**
+ * 反查最小一级地名（区 / 县）。
+ * BigDataCloud 对北京朝阳的 adminLevel=6 条目是「朝阳区」；zh-Hans 才是简体
+ * （zh / zh-CN 会返回「朝陽區」）。取不到区县就退到 locality / city。
+ */
+async function fetchWeatherPlace(lat: number, lon: number): Promise<WeatherState["place"] & {}> {
+  const q = new URLSearchParams({
+    latitude: String(lat),
+    longitude: String(lon),
+    localityLanguage: "zh-Hans",
+  });
+  const j = await weatherFetchJson(`${WEATHER_GEO_URL}?${q.toString()}`);
+  const adm: any[] = Array.isArray(j?.localityInfo?.administrative) ? j.localityInfo.administrative : [];
+  const districtEntry = [...adm].reverse().find(
+    (a) => Number(a?.adminLevel) === 6 && String(a?.name ?? "").trim() !== "",
+  );
+  const clean = (v: any) => String(v ?? "").trim();
+  return {
+    district: clean(districtEntry?.name) || clean(j?.locality) || clean(j?.city),
+    city: clean(j?.city),
+    region: clean(j?.principalSubdivision),
+    country: clean(j?.countryName),
+    lat,
+    lon,
+    fetchedAt: Date.now(),
+  };
+}
+
+function isWeatherFresh(weather: any): boolean {
+  return !!weather && Number.isFinite(Number(weather.fetchedAt)) && Date.now() - Number(weather.fetchedAt) <= WEATHER_TTL_MS;
+}
+
+function weatherStateNeedsRefresh(st: WeatherState | null): boolean {
+  if (!st?.location) return false;
+  if (!isWeatherFresh(st.weather)) return true;
+  if (!st.place) return true;
+  if (!st.aqi || Date.now() - Number(st.aqi.fetchedAt || 0) > WEATHER_AQI_TTL_MS) return true;
+  if (!st.place || Date.now() - Number(st.place.fetchedAt || 0) > WEATHER_PLACE_TTL_MS) return true;
+  return false;
+}
+
+/**
+ * 按该用户的最新位置刷新地名 / 天气 / AQI。同一用户同一时刻只有一个刷新在跑（单飞）。
+ * 失败只记 warn + 冷却，旧快照保持原样（由上层按 fetchedAt 标过期），不编造新值。
+ */
+async function refreshWeatherState(userId: string, opts?: { forceWeather?: boolean }): Promise<void> {
+  const running = weatherRefreshInFlight.get(userId);
+  if (running) return running;
+  const job = (async () => {
+    const st = readWeatherState(userId);
+    if (!st?.location) return;
+    const { lat, lon } = st.location;
+    const now = Date.now();
+    let changed = false;
+    const place = st.place;
+    const placeMoved = !place || !Number.isFinite(Number(place.lat)) || !Number.isFinite(Number(place.lon)) ||
+      Math.abs(Number(place.lat) - lat) > 0.01 || Math.abs(Number(place.lon) - lon) > 0.01;
+    if (placeMoved || now - Number(place?.fetchedAt || 0) > WEATHER_PLACE_TTL_MS) {
+      try {
+        st.place = await fetchWeatherPlace(lat, lon);
+        changed = true;
+      } catch (e: any) {
+        console.warn(`[Weather] 逆地理失败 user=${userId}: ${e?.message ?? e}`);
+      }
+    }
+    const weatherCooldown = (weatherFailUntil.get(userId) || 0) > now;
+    if (opts?.forceWeather || (!isWeatherFresh(st.weather) && !weatherCooldown)) {
+      try {
+        st.weather = await fetchWeatherFromOpenMeteo(lat, lon);
+        weatherFailUntil.delete(userId);
+        changed = true;
+      } catch (e: any) {
+        weatherFailUntil.set(userId, Date.now() + 60 * 1000);
+        console.warn(`[Weather] Open-Meteo 天气失败 user=${userId}: ${e?.message ?? e}`);
+      }
+    }
+    const aqiCooldown = (weatherAqiFailUntil.get(userId) || 0) > now;
+    if ((!st.aqi || now - Number(st.aqi.fetchedAt || 0) > WEATHER_AQI_TTL_MS) && !aqiCooldown) {
+      try {
+        st.aqi = await fetchWeatherAqi(lat, lon);
+        weatherAqiFailUntil.delete(userId);
+        changed = true;
+      } catch (e: any) {
+        weatherAqiFailUntil.set(userId, Date.now() + 5 * 60 * 1000);
+        console.warn(`[Weather] Open-Meteo 空气质量失败 user=${userId}: ${e?.message ?? e}`);
+      }
+    }
+    if (changed) writeWeatherState(userId, st);
+  })();
+  weatherRefreshInFlight.set(userId, job);
+  try {
+    await job;
+  } finally {
+    weatherRefreshInFlight.delete(userId);
+  }
+}
+
+/** 给 App / 插件看的那一份：不含内部字段，没有位置时返回 null（「还没有位置」）。 */
+function publicWeatherSnapshot(st: WeatherState | null): any | null {
+  if (!st?.location) return null;
+  return {
+    location: st.location,
+    place: st.place
+      ? { district: st.place.district, city: st.place.city, region: st.place.region, country: st.place.country }
+      : null,
+    weather: st.weather || null,
+    aqi: st.aqi
+      ? { fetchedAt: st.aqi.fetchedAt, usAqi: st.aqi.usAqi, pm25: st.aqi.pm25, pm10: st.aqi.pm10 }
+      : null,
+    serverTime: Date.now(),
+  };
+}
+
+async function refreshAllWeatherSnapshots(): Promise<void> {
+  try {
+    const rows = getDb().prepare("SELECT user_id FROM weather_state").all() as Array<{ user_id: string }>;
+    for (const row of rows) {
+      const st = readWeatherState(row.user_id);
+      if (st?.location && weatherStateNeedsRefresh(st)) {
+        await refreshWeatherState(row.user_id);
+      }
+    }
+  } catch (e: any) {
+    console.warn("[Weather] 后台刷新失败:", e?.message ?? e);
+  }
+}
+
+/**
+ * DSH 插件的只读凭证。
+ * 为什么不复用 x-client-session-id：它登录一次换一次，插件存不住；
+ * 单独一把 WEATHER_DSH_TOKEN 只授予「读位置天气」，配合 WEATHER_DSH_USER_ID 绑定到单账号。
+ */
+function verifyWeatherPluginToken(req: any, res: any): boolean {
+  const configured = String(process.env.WEATHER_DSH_TOKEN || "").trim();
+  if (!configured || configured.length < 16) {
+    res.status(503).json({ error: "天气插件读取凭证未配置（WEATHER_DSH_TOKEN）", code: "WEATHER_TOKEN_UNCONFIGURED" });
+    return false;
+  }
+  const got = String(req.headers["x-lxai-weather-token"] || "").trim();
+  const a = Buffer.from(configured);
+  const b = Buffer.from(got);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    res.status(403).json({ error: "无权限读取位置天气", code: "WEATHER_TOKEN_INVALID" });
+    return false;
+  }
+  return true;
+}
+
+function registerWeatherRoutes(app: any): void {
+  // 手机 App 上报最新位置（前台定位一次，只存这一条；不存历史）
+  app.post("/api/weather/location", async (req: any, res: any) => {
+    const userId = String(req.body?.userId || req.headers["x-user-id"] || "").trim();
+    if (!(await verifyUserIdentity(req, res, userId, "上报位置"))) return;
+    const lat = weatherCoord(req.body?.lat, -90, 90);
+    const lon = weatherCoord(req.body?.lon, -180, 180);
+    if (lat === null || lon === null) {
+      return res.status(400).json({ error: "经纬度无效", code: "INVALID_COORD" });
+    }
+    const rawAccuracy = Number(req.body?.accuracy);
+    const accuracy = Number.isFinite(rawAccuracy) && rawAccuracy >= 0 && rawAccuracy <= 1000000 ? rawAccuracy : null;
+    try {
+      const prev = readWeatherState(userId);
+      const movedFar = !!prev?.location &&
+        (Math.abs(prev.location.lat - lat) > 0.01 || Math.abs(prev.location.lon - lon) > 0.01);
+      const st: WeatherState = prev || { location: null, place: null, weather: null, aqi: null };
+      st.location = { lat, lon, accuracy, updatedAt: Date.now() };
+      if (movedFar) {
+        // 位置跨了足够远的距离：强制重拉天气 / AQI（TTL 未到也不能拿旧城市的天）。
+        weatherFailUntil.delete(userId);
+        weatherAqiFailUntil.delete(userId);
+      }
+      writeWeatherState(userId, st);
+      await refreshWeatherState(userId, { forceWeather: movedFar });
+      return res.json({ ok: true, snapshot: publicWeatherSnapshot(readWeatherState(userId)) });
+    } catch (e: any) {
+      console.error("[Weather] 上报位置失败:", e?.message ?? e);
+      return res.status(500).json({ error: "保存位置失败", code: "WEATHER_SAVE_FAILED" });
+    }
+  });
+
+  // DSH 插件只读接口（固定 token，不走登录槽位）
+  app.get("/api/weather/dsh/latest", async (req: any, res: any) => {
+    if (!verifyWeatherPluginToken(req, res)) return;
+    const envUser = String(process.env.WEATHER_DSH_USER_ID || "").trim();
+    const userId = envUser || String(req.query?.userId || "").trim();
+    if (!userId) return res.status(400).json({ error: "缺少 userId", code: "USER_REQUIRED" });
+    try {
+      const st = readWeatherState(userId);
+      // 立即返回现存快照；过期时顺手在后台触发一次单飞刷新（不卡插件这一轮）。
+      if (st?.location && weatherStateNeedsRefresh(st)) {
+        void refreshWeatherState(userId).catch(() => {});
+      }
+      return res.json({ ok: true, snapshot: publicWeatherSnapshot(st), serverTime: Date.now() });
+    } catch (e: any) {
+      console.error("[Weather] DSH 读取天气失败:", e?.message ?? e);
+      return res.status(500).json({ error: "读取位置天气失败", code: "WEATHER_READ_FAILED" });
+    }
+  });
+
+  // 手机 / 电脑 App 读取同一份最新位置 + 天气快照
+  app.get("/api/weather/:userId", async (req: any, res: any) => {
+    const userId = String(req.params.userId || "").trim();
+    if (!(await verifyUserIdentity(req, res, userId, "读取天气"))) return;
+    try {
+      const before = readWeatherState(userId);
+      if (before?.location && weatherStateNeedsRefresh(before)) {
+        await refreshWeatherState(userId);
+      }
+      return res.json({ ok: true, snapshot: publicWeatherSnapshot(readWeatherState(userId)), serverTime: Date.now() });
+    } catch (e: any) {
+      console.error("[Weather] 读取天气失败:", e?.message ?? e);
+      return res.status(500).json({ error: "读取位置天气失败", code: "WEATHER_READ_FAILED" });
+    }
+  });
+}
+
+function startWeatherBackgroundRefresh(): void {
+  const timer = setInterval(() => {
+    void refreshAllWeatherSnapshots();
+  }, 2 * 60 * 1000);
+  // 不要因为这个定时器把测试 / 短命进程挂住
+  try { timer.unref?.(); } catch { /* ignore */ }
+}
 async function startServer() {
   await ensureDirs();
   // 清掉历史上 rename 失败留下的 .tmp 残骸（不影响数据，只是脏文件）
@@ -4053,6 +4444,14 @@ async function startServer() {
       } catch (err: any) {
         // 不阻断注销主流程：账号本体已删，音乐清理失败要说出来，但不能让整个注销失败
         console.warn("[DeleteAccount] 清理音乐曲库失败（可能有残留）:", err?.message ?? err);
+      }
+
+      // 2g) 最新位置与天气快照（#78/#66，2026-12-24）。只存最新一条，注销时直接删行。
+      try {
+        const delWeather = getDb().prepare("DELETE FROM weather_state WHERE user_id = ?").run(username) as any;
+        if (delWeather && delWeather.changes) removed.weather = Number(delWeather.changes);
+      } catch (err: any) {
+        console.warn("[DeleteAccount] 清理位置天气快照失败（可能有残留）:", err?.message ?? err);
       }
 
       /**
@@ -11671,6 +12070,10 @@ if %errorlevel% neq 0 (
     console.log(`\x1b[33m[Admin] 已断开桥接 ${tokenMasked}\x1b[0m`);
     res.json({ success: true, message: `已断开 ${tokenMasked}（桥接可能会自动重连）` });
   });
+
+  // 天气 / 定位（#78/#66）：接口挂载在 Vite 之前，并启动后台天气刷新定时器。
+  registerWeatherRoutes(app);
+  startWeatherBackgroundRefresh();
 
   // Vite integration
   if (process.env.NODE_ENV !== "production") {

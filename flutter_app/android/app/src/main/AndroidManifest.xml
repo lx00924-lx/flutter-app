@@ -30,11 +30,8 @@
     <!-- ===== 定位（让 DSH 能取设备位置）===== -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
-    <!-- 后台定位：App 不在前台也能取位置时才需要。
-         ⚠️ 同样是特殊权限，Android 11+ 必须单独跳设置页选「始终允许」，不能和前台定位一起弹窗 -->
-    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
-    <!-- 用前台服务持续取位置时要声明这个类型（Android 14+） -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION"/>
+    <!-- 定位只做前台单次取位置（#78/#66），不声明后台定位（ACCESS_BACKGROUND_LOCATION）
+         和前台服务定位类型（FOREGROUND_SERVICE_LOCATION）—— 不需要「始终允许」特殊权限。 -->
 
     <application
         android:label="LxAI"
