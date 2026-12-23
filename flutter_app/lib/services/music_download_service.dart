@@ -185,10 +185,12 @@ class MusicDownloadService extends ChangeNotifier {
   /// [url] 必须是**带票据的完整 URL**（调用方用 `MusicApiService.absoluteStreamUrl`
   /// 拼）。[targetDir] 由调用方决定 —— 平台差异（Android 系统音乐目录 / Windows
   /// 安装目录）和用户自定义路径都在外面，本服务不猜。
-  Future<void> enqueue({
+  /// 返回本次是否真正入队；重复活动任务、已完成任务不会重复计数。
+  Future<bool> enqueue({
     required MusicTrack track,
     required String url,
     required String targetDir,
+    bool notify = true,
   }) async {
     final id = track.serverId.isNotEmpty ? track.serverId : track.id;
 
@@ -214,16 +216,17 @@ class MusicDownloadService extends ChangeNotifier {
           (t) => t.copyWith(state: DownloadState.queued, clearError: true),
         );
         if (!_queue.contains(id)) _queue.add(id);
-        _notifyNow();
+        if (notify) _notifyNow();
         _pump();
+        return true;
       }
-      return;
+      return false;
     }
     // 已下载完成且文件还在：直接返回，别覆盖用户已有的文件。
     if (existing != null && existing.state == DownloadState.done) {
       final job = _jobs[id];
       final p = job?.destPath;
-      if (p != null && await File(p).exists()) return;
+      if (p != null && await File(p).exists()) return false;
     }
 
     // 2026-12-18：升级前下到一半的残片可能位于旧默认目录。scanExistingDirs
@@ -268,8 +271,15 @@ class MusicDownloadService extends ChangeNotifier {
           : (carry != null && carry.total > 0 ? carry.total : 0),
     );
     if (!_queue.contains(id)) _queue.add(id);
-    _notifyNow();
+    if (notify) _notifyNow();
     _pump();
+    return true;
+  }
+
+  /// 批量入队结束后统一启动队列并通知一次，避免逐首歌触发整表重建。
+  void flushBulkQueue() {
+    _pump();
+    _notifyNow();
   }
 
   // ------------------------------------------------------------------ 暂停 / 继续 / 取消

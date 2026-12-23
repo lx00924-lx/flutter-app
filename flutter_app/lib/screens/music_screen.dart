@@ -865,12 +865,22 @@ class _MusicScreenState extends State<MusicScreen>
         ),
       );
     }
+    const actionCount = 1;
     final headerCount = headline == null ? 0 : 1;
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-      itemCount: headerCount + uploads.length + items.length,
+      itemCount: actionCount + headerCount + uploads.length + items.length,
       itemBuilder: (_, i) {
-        if (i < headerCount) {
+        if (i == 0) {
+          return _CloudDownloadActionBar(
+            player: player,
+            onDownloadAll: () => _downloadAllCloudTracks(context, player),
+            onPauseAll: () => _pauseAllCloudDownloads(context, player),
+            onResumeAll: () => _resumeAllCloudDownloads(context, player),
+          );
+        }
+        final j = i - actionCount;
+        if (j < headerCount) {
           return _UploadHeadline(
             text: headline!,
             progress:
@@ -878,9 +888,9 @@ class _MusicScreenState extends State<MusicScreen>
             isDark: isDark,
           );
         }
-        final j = i - headerCount;
-        if (j < uploads.length) {
-          final u = uploads[j];
+        final k = j - headerCount;
+        if (k < uploads.length) {
+          final u = uploads[k];
           // ⚠️ 上传条目不是服务器曲目：不给 onTap，不走播放 / 下载，只给重试 / 取消。
           return Padding(
             padding: const EdgeInsets.only(bottom: 8),
@@ -892,7 +902,7 @@ class _MusicScreenState extends State<MusicScreen>
             ),
           );
         }
-        final item = items[j - uploads.length];
+        final item = items[k - uploads.length];
         return Padding(
           padding: const EdgeInsets.only(bottom: 8),
           child: _TrackTile(
@@ -910,6 +920,47 @@ class _MusicScreenState extends State<MusicScreen>
         );
       },
     );
+  }
+
+  Future<void> _downloadAllCloudTracks(
+    BuildContext context,
+    MusicPlayerProvider player,
+  ) async {
+    await player.downloadAllServerTracks();
+    if (!context.mounted) return;
+    final notice = player.takeNotice();
+    if (notice != null) {
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text(notice)));
+    }
+  }
+
+  void _pauseAllCloudDownloads(
+    BuildContext context,
+    MusicPlayerProvider player,
+  ) {
+    player.pauseAllDownloads();
+    final notice = player.takeNotice();
+    if (context.mounted && notice != null) {
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text(notice)));
+    }
+  }
+
+  Future<void> _resumeAllCloudDownloads(
+    BuildContext context,
+    MusicPlayerProvider player,
+  ) async {
+    await player.resumeAllDownloads();
+    if (!context.mounted) return;
+    final notice = player.takeNotice();
+    if (notice != null) {
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text(notice)));
+    }
   }
 
   Future<void> _cleanMissing(BuildContext context) async {
@@ -1504,6 +1555,56 @@ class _TrackTag extends StatelessWidget {
         borderRadius: BorderRadius.circular(4),
       ),
       child: Text(text, style: TextStyle(fontSize: 10, color: color)),
+    );
+  }
+}
+
+class _CloudDownloadActionBar extends StatelessWidget {
+  const _CloudDownloadActionBar({
+    required this.player,
+    required this.onDownloadAll,
+    required this.onPauseAll,
+    required this.onResumeAll,
+  });
+
+  final MusicPlayerProvider player;
+  final VoidCallback onDownloadAll;
+  final VoidCallback onPauseAll;
+  final VoidCallback onResumeAll;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: [
+          OutlinedButton.icon(
+            onPressed: !player.isBulkDownloadBusy &&
+                    player.hasDownloadableServerTracks
+                ? onDownloadAll
+                : null,
+            icon: const Icon(Icons.cloud_download_outlined, size: 18),
+            label: const Text('全部下载'),
+          ),
+          OutlinedButton.icon(
+            onPressed: !player.isBulkDownloadBusy && player.hasActiveDownloads
+                ? onPauseAll
+                : null,
+            icon: const Icon(Icons.pause, size: 18),
+            label: const Text('暂停全部'),
+          ),
+          OutlinedButton.icon(
+            onPressed: !player.isBulkDownloadBusy &&
+                    player.hasResumableDownloads
+                ? onResumeAll
+                : null,
+            icon: const Icon(Icons.play_arrow, size: 18),
+            label: const Text('继续全部'),
+          ),
+        ],
+      ),
     );
   }
 }
