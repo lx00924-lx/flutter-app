@@ -3707,7 +3707,26 @@ async function refreshWeatherState(userId: string, opts?: { forceWeather?: boole
         console.warn(`[Weather] Open-Meteo 空气质量失败 user=${userId}: ${e?.message ?? e}`);
       }
     }
-    if (changed) writeWeatherState(userId, st);
+    if (changed) {
+      // 并发保护：刷新期间用户可能又上报了新位置（POST 会先写 location 再等刷新）。
+      // 不能把开始时读到的旧位置整份写回去，否则新位置会被这次刷新覆盖。
+      const latest = readWeatherState(userId);
+      if (!latest?.location) return;
+      const moved =
+        Math.abs(latest.location.lat - lat) > 0.01 ||
+        Math.abs(latest.location.lon - lon) > 0.01;
+      if (moved) return; // 旧坐标的结果直接丢弃；POST 路由会按新位置再强制刷新一次
+      if (st.place && (!latest.place || Number(st.place.fetchedAt) > Number(latest.place.fetchedAt || 0))) {
+        latest.place = st.place;
+      }
+      if (st.weather && (!latest.weather || Number(st.weather.fetchedAt) > Number(latest.weather.fetchedAt || 0))) {
+        latest.weather = st.weather;
+      }
+      if (st.aqi && (!latest.aqi || Number(st.aqi.fetchedAt) > Number(latest.aqi.fetchedAt || 0))) {
+        latest.aqi = st.aqi;
+      }
+      writeWeatherState(userId, latest);
+    }
   })();
   weatherRefreshInFlight.set(userId, job);
   try {
@@ -3793,6 +3812,14 @@ function registerWeatherRoutes(app: any): void {
       }
       writeWeatherState(userId, st);
       await refreshWeatherState(userId, { forceWeather: movedFar });
+      // 若上一次刷新正好在跑（读到的是旧位置并被并发保护丢弃），等它结束后再按新位置补一次。
+      const after = readWeatherState(userId);
+      const needsNewAreaWeather = movedFar && !!after?.location && (
+        !after.weather || Number(after.weather.fetchedAt || 0) < Number(after.location.updatedAt || 0) - 1000
+      );
+      if (after?.location && (needsNewAreaWeather || !isWeatherFresh(after.weather))) {
+        await refreshWeatherState(userId, { forceWeather: true });
+      }
       return res.json({ ok: true, snapshot: publicWeatherSnapshot(readWeatherState(userId)) });
     } catch (e: any) {
       console.error("[Weather] 上报位置失败:", e?.message ?? e);
