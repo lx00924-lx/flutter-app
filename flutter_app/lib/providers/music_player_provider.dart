@@ -1965,7 +1965,8 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   /// 下载一首云端歌。本地曲目本来就在磁盘上，直接忽略。
   Future<void> downloadTrack(MusicTrack track, {bool bulk = false}) async {
-    final prepared = await _prepareServerDownload(track, bulk: bulk);
+    final result = await _prepareServerDownload(track, bulk: bulk);
+    final prepared = result.prepared;
     if (prepared == null) return;
     await _enqueuePreparedDownload(prepared);
   }
@@ -1989,12 +1990,18 @@ class MusicPlayerProvider extends ChangeNotifier {
     return idx >= 0 ? _tracks[idx] : null;
   }
 
-  Future<_PreparedServerDownload?> _prepareServerDownload(
+  Future<_PrepareResult> _prepareServerDownload(
     MusicTrack track, {
     required bool bulk,
     bool allowTicketRefresh = true,
   }) async {
-    if (!track.isServer) return null;
+    _PrepareResult skip(_PrepareSkipReason reason) => (
+          prepared: null,
+          reason: reason,
+          terminal: reason != _PrepareSkipReason.refreshFailed,
+        );
+
+    if (!track.isServer) return skip(_PrepareSkipReason.missingRemote);
     // 本地已有同 size 的文件（用户自己放的 / 以前下过、可能改了名）→ 不再下第二份。
     // ⚠️ 不入队、也不标成 done：列表上没有任务才是对的。
     if (track.sizeBytes > 0 &&
@@ -2005,20 +2012,21 @@ class MusicPlayerProvider extends ChangeNotifier {
         _notice = '本地已有这首歌，没有重复下载';
         notifyListeners();
       }
-      return null;
+      return skip(_PrepareSkipReason.localExists);
     }
     var usable = track;
     // 和 _buildSource 同一个道理：拿快过期的票据去下，只会换来一个 401 再刷一次。
     if (!usable.ticketUsable) {
-      if (!allowTicketRefresh) return null;
-      await refreshServerLibrary(silent: true);
+      if (!allowTicketRefresh) return skip(_PrepareSkipReason.refreshFailed);
+      final refreshed = await refreshServerLibrary(silent: true);
+      if (!refreshed) return skip(_PrepareSkipReason.refreshFailed);
       final idx = _tracks.indexWhere((t) => t.serverId == track.serverId);
       if (idx < 0) {
         if (!bulk) {
           _error = '服务器曲库里已经没有这首歌了';
           notifyListeners();
         }
-        return null;
+        return skip(_PrepareSkipReason.missingRemote);
       }
       usable = _tracks[idx];
     }
@@ -2028,9 +2036,13 @@ class MusicPlayerProvider extends ChangeNotifier {
         _error = '这首歌没有下载地址';
         notifyListeners();
       }
-      return null;
+      return skip(_PrepareSkipReason.noUrl);
     }
-    return _PreparedServerDownload(track: usable, url: url);
+    return (
+      prepared: _PreparedServerDownload(track: usable, url: url),
+      reason: null,
+      terminal: true,
+    );
   }
 
   /// 是否存在排队中或下载中的任务，给「暂停全部」按钮判断启用态。
@@ -2072,14 +2084,19 @@ class MusicPlayerProvider extends ChangeNotifier {
       var unavailable = 0;
       final dir = await _resolveDownloadDir();
       for (final oldTrack in tracks) {
-        final track = _trackForServerId(oldTrack.serverId) ?? oldTrack;
+        final track = _trackForServerId(oldTrack.serverId);
+        if (track == null) {
+          unavailable++;
+          continue;
+        }
         if (!_canStartNewDownload(track)) continue;
 
-        final prepared = await _prepareServerDownload(
+        final result = await _prepareServerDownload(
           track,
           bulk: true,
           allowTicketRefresh: refreshOk,
         );
+        final prepared = result.prepared;
         if (prepared == null) {
           unavailable++;
           continue;
@@ -2156,6 +2173,7 @@ class MusicPlayerProvider extends ChangeNotifier {
 
       var resumed = 0;
       var skipped = 0;
+      var transient = 0;
       final dir = await _resolveDownloadDir();
       for (final task in resumable) {
         final track = _trackForServerId(task.serverId);
@@ -2165,19 +2183,25 @@ class MusicPlayerProvider extends ChangeNotifier {
           continue;
         }
 
-        final prepared = await _prepareServerDownload(
+        final result = await _prepareServerDownload(
           track,
           bulk: true,
           allowTicketRefresh: refreshOk,
         );
+        final prepared = result.prepared;
         if (prepared == null) {
-          skipped++;
-          // 本地已有完整文件、曲目下架或无地址时，清掉这条旧暂停/失败记录；
-          // 只移除任务状态，不删除磁盘音频或残片。
-          await MusicDownloadService.instance.cancel(
-            task.serverId,
-            deletePartial: false,
-          );
+          if (result.terminal) {
+            skipped++;
+            // 本地已有完整文件、曲目下架或无地址属于终态：连 `.part` 残片一起清掉，
+            // 避免下次启动扫描又把旧任务复活；磁盘完整音频不受影响。
+            await MusicDownloadService.instance.cancel(
+              task.serverId,
+              deletePartial: true,
+            );
+          } else {
+            // 刷票失败是临时网络问题：保留 paused/failed 状态和残片，本轮不继续。
+            transient++;
+          }
           continue;
         }
         final started = await _enqueuePreparedDownload(
@@ -2196,6 +2220,7 @@ class MusicPlayerProvider extends ChangeNotifier {
       final summary = <String>[
         if (resumed > 0) '已继续 $resumed 首下载',
         if (skipped > 0) '$skipped 首本地已存在或不可下载',
+        if (transient > 0) '$transient 首网络暂不可用，任务已保留',
       ];
       _notice = summary.isEmpty ? '没有可继续的下载任务' : summary.join('，');
     } finally {
@@ -4401,3 +4426,11 @@ class _PreparedServerDownload {
   final MusicTrack track;
   final String url;
 }
+
+enum _PrepareSkipReason { localExists, missingRemote, noUrl, refreshFailed }
+
+typedef _PrepareResult = ({
+  _PreparedServerDownload? prepared,
+  _PrepareSkipReason? reason,
+  bool terminal,
+});
