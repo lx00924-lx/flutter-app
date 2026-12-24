@@ -28,7 +28,7 @@ enum WeatherUiStatus {
 /// - 手机端前台用 geolocator 取一次位置 → 上报中继；Windows 端不定位，只读中继同一份快照。
 /// - 首次进 App 申请权限；拒绝后再点天气卡还会请求；永久拒绝只能去系统设置，回来 onResume 自动重查。
 /// - 没有刷新按钮：前台每 30 秒检查一次，天气超过 15 分钟 / 回前台过期 / 失败退避（30s→60s→120s）自动刷；
-///   下拉刷新和点失败卡片走 refresh()。
+///   详情页定位胶囊点按刷新和点失败卡片走 refresh()。
 /// - 每次刷新成功都把快照写进账号隔离的 Hive 缓存；断网时显示上次结果并标「缓存」。
 class WeatherProvider extends ChangeNotifier with WidgetsBindingObserver {
   WeatherProvider({

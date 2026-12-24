@@ -15,13 +15,12 @@ import '../widgets/weather_metrics.dart';
 ///
 /// 顶部返回 + 标题 → 左上随钟点文案 / 右上只显示最小一级地名的小胶囊 →
 /// 动态天气主视觉 → 更新时间 + 空气质量 → 逐小时 / 7 天 / 指标。
-/// 无刷新按钮：下拉刷新；未授权、定位失败、无位置、断网各有对应文案与点按动作。
+/// 无刷新按钮：点右上角定位胶囊刷新（图标转圈表示正在更新）；未授权、定位失败、无位置、断网各有对应文案与点按动作。
 class WeatherDetailScreen extends StatelessWidget {
   const WeatherDetailScreen({super.key});
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     final wp = context.watch<WeatherProvider>();
     final snap = wp.snapshot;
 
@@ -44,19 +43,18 @@ class WeatherDetailScreen extends StatelessWidget {
               ),
             ),
             Expanded(
-              child: RefreshIndicator(
-                color: scheme.primary,
-                backgroundColor: scheme.surface,
-                onRefresh: () => context.read<WeatherProvider>().refresh(),
-                child: (wp.status == WeatherUiStatus.ready &&
-                        snap != null &&
-                        snap.weather != null)
-                    ? _ReadyBody(snapshot: snap, usingCache: wp.usingCache)
-                    : _StateBody(
-                        status: wp.status,
-                        isMobile: wp.supportsForegroundLocation,
-                      ),
-              ),
+              child: (wp.status == WeatherUiStatus.ready &&
+                      snap != null &&
+                      snap.weather != null)
+                  ? _ReadyBody(
+                      snapshot: snap,
+                      usingCache: wp.usingCache,
+                      isRefreshing: wp.isRefreshing,
+                    )
+                  : _StateBody(
+                      status: wp.status,
+                      isMobile: wp.supportsForegroundLocation,
+                    ),
             ),
           ],
         ),
@@ -90,10 +88,15 @@ class _BackButton extends StatelessWidget {
 }
 
 class _ReadyBody extends StatelessWidget {
-  const _ReadyBody({required this.snapshot, required this.usingCache});
+  const _ReadyBody({
+    required this.snapshot,
+    required this.usingCache,
+    required this.isRefreshing,
+  });
 
   final WeatherSnapshot snapshot;
   final bool usingCache;
+  final bool isRefreshing;
 
   @override
   Widget build(BuildContext context) {
@@ -103,9 +106,6 @@ class _ReadyBody extends StatelessWidget {
     final aqi = snapshot.aqi?.usAqi;
     final updated = formatUpdatedTime(snapshot.updatedAt);
     return ListView(
-      physics: const AlwaysScrollableScrollPhysics(
-        parent: BouncingScrollPhysics(),
-      ),
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
       children: [
         if (usingCache) ...[
@@ -144,7 +144,11 @@ class _ReadyBody extends StatelessWidget {
           children: [
             const Expanded(child: _TimeCopyBlock()),
             const SizedBox(width: 10),
-            _LocationPill(label: snapshot.smallestPlaceName),
+            _LocationPill(
+              label: snapshot.smallestPlaceName,
+              isRefreshing: isRefreshing,
+              onTap: () => context.read<WeatherProvider>().refresh(),
+            ),
           ],
         ),
         const SizedBox(height: 12),
@@ -241,56 +245,81 @@ class _TimeCopyBlockState extends State<_TimeCopyBlock> {
 }
 
 /// 右上角小胶囊：只显示最小一级地名（如「朝阳区」），不做手动选城市。
+/// 点一下刷新天气/位置；刷新期间定位图标变成转圈，表示正在更新。
 class _LocationPill extends StatelessWidget {
-  const _LocationPill({required this.label});
+  const _LocationPill({
+    required this.label,
+    required this.isRefreshing,
+    required this.onTap,
+  });
 
   final String label;
+  final bool isRefreshing;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final dark = Theme.of(context).brightness == Brightness.dark;
-    return Container(
-      height: 32,
-      padding: const EdgeInsets.symmetric(horizontal: 11),
-      decoration: BoxDecoration(
-        color: scheme.surface,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: scheme.outlineVariant.withValues(alpha: 0.35),
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: (dark ? Colors.black : const Color(0xFF64748B))
-                .withValues(alpha: dark ? 0.22 : 0.08),
-            blurRadius: 12,
-            offset: const Offset(0, 3),
-          ),
-        ],
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            Icons.location_on_outlined,
-            size: 12,
-            color: scheme.onSurface.withValues(alpha: 0.56),
-          ),
-          const SizedBox(width: 4),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 110),
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w600,
-                color: scheme.onSurface,
-              ),
+    final iconColor = scheme.onSurface.withValues(alpha: 0.56);
+    return Semantics(
+      button: true,
+      label: isRefreshing ? '正在更新天气' : '刷新天气，当前位置 $label',
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Container(
+          height: 32,
+          padding: const EdgeInsets.symmetric(horizontal: 11),
+          decoration: BoxDecoration(
+            color: scheme.surface,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+              color: scheme.outlineVariant.withValues(alpha: 0.35),
             ),
+            boxShadow: [
+              BoxShadow(
+                color: (dark ? Colors.black : const Color(0xFF64748B))
+                    .withValues(alpha: dark ? 0.22 : 0.08),
+                blurRadius: 12,
+                offset: const Offset(0, 3),
+              ),
+            ],
           ),
-        ],
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: 12,
+                height: 12,
+                child: isRefreshing
+                    ? CircularProgressIndicator(
+                        strokeWidth: 1.6,
+                        color: iconColor,
+                      )
+                    : Icon(
+                        Icons.location_on_outlined,
+                        size: 12,
+                        color: iconColor,
+                      ),
+              ),
+              const SizedBox(width: 4),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 110),
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: scheme.onSurface,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -363,9 +392,6 @@ class _StateBody extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         return SingleChildScrollView(
-          physics: const AlwaysScrollableScrollPhysics(
-            parent: BouncingScrollPhysics(),
-          ),
           child: ConstrainedBox(
             constraints: BoxConstraints(minHeight: constraints.maxHeight),
             child: Center(
