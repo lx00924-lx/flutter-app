@@ -2377,8 +2377,6 @@ async def execute_dsh_sse_stream(
                 break
 
         final_content = "".join(accumulated_content).strip()
-        if final_content and not is_html_content(final_content):
-            return True, final_content
 
         # 流在 turn/end 之前断了（插件/网络/旧版 10 分钟超时都算）：不直接把整轮判失败。
         # 只要知道是哪个 DSH 会话、从哪个 seq 起算本轮，就等 DSH 自己跑完，再从会话事件
@@ -2391,6 +2389,9 @@ async def execute_dsh_sse_stream(
             if recovered:
                 await on_step_callback("✅ 已从 DSH 会话事件补回本轮最终回答")
                 return True, recovered
+
+        if final_content and not is_html_content(final_content):
+            return True, final_content
 
         # ⚠️ 2026-12-24：**绝不能把思考过程当成正式回答回传**。
         # 长任务时 SSE 可能在思考阶段就断开（正文事件还没到），以前这里用
