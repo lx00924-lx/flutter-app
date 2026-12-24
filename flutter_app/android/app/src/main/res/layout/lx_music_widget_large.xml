@@ -28,7 +28,7 @@
         android:minWidth="72dp"
         android:adjustViewBounds="true"
         android:scaleType="centerCrop"
-        android:src="@drawable/ic_stat_music"
+        android:src="@drawable/music_widget_art_placeholder"
         android:contentDescription="专辑封面" />
 
     <LinearLayout

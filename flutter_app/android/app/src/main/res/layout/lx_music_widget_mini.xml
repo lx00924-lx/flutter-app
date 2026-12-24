@@ -27,7 +27,7 @@
         android:layout_width="38dp"
         android:layout_height="38dp"
         android:scaleType="centerCrop"
-        android:src="@drawable/ic_stat_music"
+        android:src="@drawable/music_widget_art_placeholder"
         android:contentDescription="专辑封面" />
 
     <TextView

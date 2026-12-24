@@ -23,7 +23,7 @@
         android:layout_height="0dp"
         android:layout_weight="1"
         android:scaleType="centerCrop"
-        android:src="@drawable/ic_stat_music"
+        android:src="@drawable/music_widget_art_placeholder"
         android:contentDescription="专辑封面" />
 
     <LinearLayout

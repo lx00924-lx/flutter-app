@@ -240,10 +240,10 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
                 views.setImageViewBitmap(R.id.music_widget_art, bmp)
             } else {
                 // 解码失败退回默认图标 —— 不能因为封面坏了整个小组件空白。
-                views.setImageViewResource(R.id.music_widget_art, R.drawable.ic_stat_music)
+                views.setImageViewResource(R.id.music_widget_art, R.drawable.music_widget_art_placeholder)
             }
         } else {
-            views.setImageViewResource(R.id.music_widget_art, R.drawable.ic_stat_music)
+            views.setImageViewResource(R.id.music_widget_art, R.drawable.music_widget_art_placeholder)
         }
 
         // RemoteViews 没有 setAlpha(id, float)，API 31 起要走 setFloat。
