@@ -1351,6 +1351,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     required String sessionId,
     required String prompt,
     List<Map<String, dynamic>> dshImages = const [],
+    List<String>? attachments,
     String mode = 'queue',
   }) async {
     final token = settingsProvider.settings.harnessToken.trim();
@@ -1363,6 +1364,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       sessionId: sessionId,
       prompt: prompt,
       images: dshImages,
+      attachments: attachments,
       mode: mode,
       clientSessionId: settingsProvider.clientSessionId,
     );
@@ -1431,23 +1433,20 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         throw StateError('DSH 当前轮次取消失败：$cancelError，插话消息没有发送');
       }
 
-      _streamSub?.cancel();
-      _streamSub = null;
-      _cancelToken?.cancel('interrupted by user');
-      _cancelToken = null;
-      _isGenerating = false;
-      unawaited(TtsService.instance.stop());
+      _cancelLocalGenerationRuntime();
 
-      if (streaming != null) {
-        final hasContent = streaming.content.trim().isNotEmpty ||
-            (streaming.reasoningContent?.trim().isNotEmpty ?? false);
+      final interrupted = streaming;
+      if (interrupted != null) {
+        final interruptedId = interrupted.id;
+        final hasContent = interrupted.content.trim().isNotEmpty ||
+            (interrupted.reasoningContent?.trim().isNotEmpty ?? false);
         if (!hasContent) {
-          _messages.removeWhere((m) => m.id == streaming.id);
-          await _storage.deleteMessage(streaming.id);
+          _messages.removeWhere((m) => m.id == interruptedId);
+          await _storage.deleteMessage(interruptedId);
         } else {
-          streaming.isStreaming = false;
-          streaming.content = '${streaming.content.trimRight()}\n\n*（已被新消息打断）*';
-          await _storage.saveMessage(streaming);
+          interrupted.isStreaming = false;
+          interrupted.content = '${interrupted.content.trimRight()}\n\n*（已被新消息打断）*';
+          await _storage.saveMessage(interrupted);
         }
       }
       notifyListeners();
@@ -1456,7 +1455,22 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         sessionId: mirrorSession.id.substring(4),
         prompt: cleanText,
         dshImages: dshImages ?? const [],
+        attachments: attachments,
       );
+
+      if (attachments != null && attachments.isNotEmpty) {
+        final mediaMsg = ChatMessage(
+          id: const Uuid().v4(),
+          sessionId: mirrorSession.id,
+          role: MessageRole.user,
+          content: '',
+          attachments: List<String>.from(attachments),
+          status: 'completed',
+        );
+        _insertMessageByDshOrder(mediaMsg);
+        await _storage.saveMessage(mediaMsg);
+      }
+      notifyListeners();
       return;
     }
 
@@ -1483,16 +1497,18 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     // 插话会开新一轮：旧朗读立即停，队列清空（新轮若开自动朗读会重新 begin）。
     unawaited(TtsService.instance.stop());
 
-    if (streaming != null) {
-      final hasContent = streaming.content.trim().isNotEmpty ||
-          (streaming.reasoningContent?.trim().isNotEmpty ?? false);
+    final interrupted = streaming;
+    if (interrupted != null) {
+      final interruptedId = interrupted.id;
+      final hasContent = interrupted.content.trim().isNotEmpty ||
+          (interrupted.reasoningContent?.trim().isNotEmpty ?? false);
       if (!hasContent) {
-        _messages.removeWhere((m) => m.id == streaming.id);
-        await _storage.deleteMessage(streaming.id);
+        _messages.removeWhere((m) => m.id == interruptedId);
+        await _storage.deleteMessage(interruptedId);
       } else {
-        streaming.isStreaming = false;
-        streaming.content = '${streaming.content.trimRight()}\n\n*（已被新消息打断）*';
-        await _storage.saveMessage(streaming);
+        interrupted.isStreaming = false;
+        interrupted.content = '${interrupted.content.trimRight()}\n\n*（已被新消息打断）*';
+        await _storage.saveMessage(interrupted);
         // 刻意不 pushMessages：半截内容同步到另一端只会造成状态打架
       }
     }
@@ -2248,41 +2264,84 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  static final RegExp _interruptedMarkerPattern =
+      RegExp(r'\n\n\*（已被新消息打断）\*');
+
+  int _dshStatusPriority(String status) {
+    switch (status) {
+      case 'completed':
+        return 3;
+      case 'error':
+        return 2;
+      case 'cancelled':
+      case 'canceled':
+        return 1;
+      default:
+        return 0;
+    }
+  }
+
   /// 把取回来 / 推送来的 DSH 消息合并进本地缓存（只存本机，不上云）。
-  /// @returns 是否新增了消息。
-  void _mergeDshAssistantMessage(ChatMessage local, ChatMessage incoming) {
-    if (incoming.content.trim().isNotEmpty) {
+  /// @returns 本地气泡是否被实际更新。
+  bool _mergeDshAssistantMessage(ChatMessage local, ChatMessage incoming) {
+    var changed = false;
+    final localContent = local.content.replaceAll(_interruptedMarkerPattern, '').trim();
+    final incomingContent = incoming.content.trim();
+    if (incomingContent.isNotEmpty &&
+        (localContent.isEmpty || incomingContent.length >= localContent.length)) {
       local.content = incoming.content;
+      changed = true;
     }
-    if ((incoming.reasoningContent?.trim().isNotEmpty ?? false)) {
+
+    final incomingReasoning = incoming.reasoningContent?.trim() ?? '';
+    final localReasoning = local.reasoningContent?.trim() ?? '';
+    if (incomingReasoning.isNotEmpty &&
+        (localReasoning.isEmpty || incomingReasoning.length > localReasoning.length)) {
       local.reasoningContent = incoming.reasoningContent;
+      changed = true;
     }
-    if (incoming.agentExecution != null) {
+
+    final incomingTimeline = incoming.agentExecution?.timeline ?? const [];
+    final existingTimeline = local.agentExecution?.timeline ?? const [];
+    if (incomingTimeline.length > existingTimeline.length) {
       local.agentExecution = incoming.agentExecution;
+      changed = true;
     }
-    local.status = incoming.status;
+
+    if (_dshStatusPriority(incoming.status) > _dshStatusPriority(local.status)) {
+      local.status = incoming.status;
+      changed = true;
+    }
     local.isStreaming = false;
+
     if (incoming.status == 'completed' &&
         local.content.contains('已被新消息打断')) {
       local.content = local.content
-          .replaceAll(RegExp(r'\n\n\*（已被新消息打断）\*'), '')
+          .replaceAll(_interruptedMarkerPattern, '')
           .trim();
+      changed = true;
     }
+
     final createdAtDiff =
         local.createdAt.difference(incoming.createdAt).inMilliseconds.abs();
-    if (createdAtDiff < 5000) {
+    if (createdAtDiff < 5000 && local.createdAt != incoming.createdAt) {
       local.createdAt = incoming.createdAt;
+      changed = true;
     }
-    final liveIdx = _messages.indexWhere((m) => m.id == local.id);
-    if (liveIdx >= 0) {
-      final live = _messages[liveIdx];
-      live.content = local.content;
-      live.reasoningContent = local.reasoningContent;
-      live.agentExecution = local.agentExecution;
-      live.status = local.status;
-      live.isStreaming = false;
-      live.createdAt = local.createdAt;
+
+    if (changed) {
+      final liveIdx = _messages.indexWhere((m) => m.id == local.id);
+      if (liveIdx >= 0) {
+        final live = _messages[liveIdx];
+        live.content = local.content;
+        live.reasoningContent = local.reasoningContent;
+        live.agentExecution = local.agentExecution;
+        live.status = local.status;
+        live.isStreaming = false;
+        live.createdAt = local.createdAt;
+      }
     }
+    return changed;
   }
 
   Future<bool> _mergeDshHistoryMessages(String sessionId, List<ChatMessage> incoming) async {
@@ -2323,13 +2382,8 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       final existing = localById[m.id];
       if (existing != null) {
         if (m.role == MessageRole.assistant && m.isAgentMode) {
-          final incomingTimeline = m.agentExecution?.timeline.length ?? 0;
-          final existingTimeline = existing.agentExecution?.timeline.length ?? 0;
-          final upgrade = (m.content.trim().isNotEmpty &&
-                  existing.content.trim().isEmpty) ||
-              incomingTimeline > existingTimeline;
-          _mergeDshAssistantMessage(existing, m);
-          if (upgrade || incomingTimeline > 0) {
+          final merged = _mergeDshAssistantMessage(existing, m);
+          if (merged) {
             await _storage.saveMessage(existing);
             localById[m.id] = existing;
             changed = true;
@@ -2361,9 +2415,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       if (hit != null) {
         claimed.add(hit.id);
         if (m.role == MessageRole.assistant && m.isAgentMode) {
-          _mergeDshAssistantMessage(hit, m);
-          await _storage.saveMessage(hit);
-          changed = true;
+          final merged = _mergeDshAssistantMessage(hit, m);
+          if (merged) {
+            await _storage.saveMessage(hit);
+            changed = true;
+          }
         }
         continue;
       }
@@ -2648,13 +2704,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   void _insertMessageByDshOrder(ChatMessage msg) {
     final existingIdx = _messages.indexWhere((m) => m.id == msg.id);
     if (existingIdx >= 0) {
-      _messages[existingIdx] = msg;
-      return;
+      _messages.removeAt(existingIdx);
     }
     var insertAt = _messages.indexWhere((m) => m.createdAt.isAfter(msg.createdAt));
     if (insertAt < 0) insertAt = _messages.length;
     while (insertAt > 0 &&
-        insertAt <= _messages.length &&
         _messages[insertAt - 1].createdAt.isAfter(msg.createdAt)) {
       insertAt--;
     }
@@ -2877,6 +2931,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         final seq = int.tryParse(ev['seq']?.toString() ?? '');
         if (seq != null && !seg.eventSeqs.contains(seq)) seg.eventSeqs.add(seq);
         _rebuildDshLiveMessage(seg);
+        _insertMessageByDshOrder(seg.message);
         changed = true;
       } else if (kind == 'tool_call') {
         _dshLiveStep(seg, turn, step);
@@ -3322,8 +3377,6 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         // 排队发送的图片+文字：图片本身不随 DSH 的 user/message 文本事件回来，
         // 先把本机缩略图气泡落下来（与普通发图的「图片气泡 + 文字气泡」形状一致）。
         if (_dshMirrorRunning &&
-            !imageOnly &&
-            imgs.isNotEmpty &&
             attachments != null &&
             attachments.isNotEmpty) {
           final mediaMsg = ChatMessage(
@@ -3334,14 +3387,15 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
             attachments: List<String>.from(attachments),
             status: 'completed',
           );
-          _messages.add(mediaMsg);
-          _storage.saveMessage(mediaMsg);
+          _insertMessageByDshOrder(mediaMsg);
+          await _storage.saveMessage(mediaMsg);
           notifyListeners();
         }
         await _enqueueDshMirrorMessage(
           sessionId: mirrorSessionId!.substring(4),
           prompt: resolvedText,
           dshImages: imgs,
+          attachments: attachments,
         );
         return;
       }
@@ -4783,11 +4837,35 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     return null;
   }
 
+  /// 只清理本地流式运行状态：取消订阅、停止朗读、复位生成标记。
+  /// DSH 镜像会话不能复用 `stopGeneration()`，因为它会再打旧的 `/api/chat/cancel`。
+  void _cancelLocalGenerationRuntime() {
+    _cancelToken?.cancel('Generation stopped by user');
+    _cancelToken = null;
+    _streamSub?.cancel();
+    _streamSub = null;
+    _isGenerating = false;
+    unawaited(TtsService.instance.stop());
+  }
+
   /// 终止电脑端 DSH 当前轮次（App 没有本地 SSE，不能走 stopGeneration）。
   /// 返回错误文案；null 表示已成功发出 session/cancel。
   Future<String?> stopCurrentTurn() async {
     if (_isDshMirrorSession(_currentSession?.id)) {
-      return _cancelDshMirrorTurn();
+      final cancelError = await _cancelDshMirrorTurn();
+      if (_isGenerating) {
+        _cancelLocalGenerationRuntime();
+        final streaming = _messages.where((m) => m.isStreaming).toList();
+        for (final message in streaming) {
+          message.isStreaming = false;
+          if (message.agentExecution == null && _stepLog.isNotEmpty) {
+            message.agentExecution = _composeExecution(status: 'cancelled');
+          }
+          await _storage.saveMessage(message);
+        }
+        notifyListeners();
+      }
+      return cancelError;
     }
     stopGeneration();
     return null;

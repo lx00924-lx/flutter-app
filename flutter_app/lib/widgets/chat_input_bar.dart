@@ -25,7 +25,7 @@ import 'slash_command_menu.dart';
 /// `attachments` 存的是 <400px 缩略图 + 本地路径>，用于界面显示与本地留存（也随消息
 /// 落库上云，所以必须小）；而发给宿主的必须是高清原图，且不能进消息体，否则云端
 /// 消息会被几 MB 的 base64 撑爆。所以单独走一路，用完即弃。
-typedef ChatSendCallback = Function(
+typedef ChatSendCallback = FutureOr<void> Function(
   String text, {
   List<String>? attachments,
   List<Map<String, dynamic>>? dshImages,
@@ -536,26 +536,45 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
 
       // 生成中发送 → 先弹「插话 / 排队」让用户选，和官方宿主一致
       if (widget.isGenerating) {
-        _showSendModeSheet(finalText, attachments.isNotEmpty ? attachments : null, dshImages);
+        unawaited(_showSendModeSheet(finalText, attachments.isNotEmpty ? attachments : null, dshImages));
         return;
       }
 
-      _submitSend(finalText, attachments.isNotEmpty ? attachments : null, widget.onSend, dshImages);
+      unawaited(_submitSend(finalText, attachments.isNotEmpty ? attachments : null, widget.onSend, dshImages));
     }
   }
 
-  /// 真正把消息交出去并清空输入区
-  void _submitSend(
+  /// 真正把消息交出去并清空输入区；失败时把文本和附件留在输入区供用户重发。
+  Future<void> _submitSend(
     String text,
     List<String>? attachments,
     ChatSendCallback action,
     List<Map<String, dynamic>>? dshImages,
-  ) {
-    action(
-      text,
-      attachments: attachments,
-      dshImages: (dshImages != null && dshImages.isNotEmpty) ? dshImages : null,
-    );
+  ) async {
+    try {
+      await action(
+        text,
+        attachments: attachments,
+        dshImages: (dshImages != null && dshImages.isNotEmpty) ? dshImages : null,
+      );
+    } catch (_) {
+      if (mounted) {
+        _controller.text = text;
+        setState(() {
+          _pendingAttachments
+            ..clear()
+            ..addAll(attachments ?? const <String>[]);
+          _pendingFileDisplayNames.clear();
+          _pendingDshImages
+            ..clear()
+            ..addAll(dshImages ?? const <Map<String, dynamic>>[]);
+          _recordedPendingAudioUri = null;
+          _recordedPendingAudioSec = 0;
+        });
+      }
+      rethrow;
+    }
+
     _controller.clear();
     // 消息确实发出去了，这时才消费掉引用卡片
     if (mounted) context.read<ChatProvider>().clearQuotedMessage();
@@ -680,7 +699,8 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
 
     if (mode == 'interject') {
       final action = widget.onInterject ?? widget.onSend;
-      _submitSend(text, attachments, action, dshImages);
+      await _submitSend(text, attachments, action, dshImages);
+      if (!mounted) return;
       ScaffoldMessenger.of(context)..clearSnackBars()..showSnackBar(
         const SnackBar(
           content: Text('⚡ 已插话：当前这轮已打断'),
@@ -691,7 +711,7 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
     } else {
       final action = widget.onEnqueue;
       if (action == null) return;
-      _submitSend(text, attachments, action, dshImages);
+      await _submitSend(text, attachments, action, dshImages);
       ScaffoldMessenger.of(context)..clearSnackBars()..showSnackBar(
         SnackBar(
           content: Text('⏳ 已加入排队（当前排队 ${chat.queuedCount} 条）'),
