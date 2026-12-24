@@ -2624,6 +2624,50 @@ class SyncService {
     }
   }
 
+  /// 终止电脑端 DSH 当前正在跑的一轮（session/cancel，保留排队消息）。
+  Future<Map<String, dynamic>> cancelDshTurn({
+    required String userId,
+    required String token,
+    required String sessionId,
+    required String clientSessionId,
+  }) async {
+    final cleanToken = token.trim();
+    if (cleanToken.isEmpty) {
+      return {'ok': false, 'state': const {}, 'error': '没有桥接 Token'};
+    }
+    try {
+      final resp = await _dio.post(
+        '$serverBaseUrl/api/agent/dsh-cancel',
+        data: {
+          'userId': userId.trim(),
+          'token': cleanToken,
+          'sessionId': sessionId.trim(),
+        },
+        options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),
+      );
+      if (resp.statusCode == 200 && resp.data is Map) {
+        final data = Map<String, dynamic>.from(resp.data as Map);
+        if (data['success'] == true) {
+          return {
+            'ok': true,
+            'state': _dshStateFromResponse(data),
+            'error': '',
+          };
+        }
+        return {
+          'ok': false,
+          'state': _dshStateFromResponse(data),
+          'error': (data['error'] ?? '终止失败').toString(),
+        };
+      }
+      return {'ok': false, 'state': const {}, 'error': '中继返回 HTTP ${resp.statusCode}'};
+    } catch (e) {
+      _checkAndTriggerForceLogout(e);
+      debugPrint('[SyncService] cancelDshTurn error: $e');
+      return _dshErrorBody(e, '连接不到中继');
+    }
+  }
+
   /// App 上的「归档 / 取消归档」按钮：经中继转发给电脑端 DSH 执行，成功才算成功。
   Future<Map<String, dynamic>> setDshSessionArchived({
     required String userId,

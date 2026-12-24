@@ -1100,8 +1100,19 @@ class _ChatScreenState extends State<ChatScreen> {
                         ));
                     }
                   },
-                  onStop: () => chat.stopGeneration(),
+                  onStop: () async {
+                    final err = await chat.stopCurrentTurn();
+                    if (err != null && mounted) {
+                      ScaffoldMessenger.of(context)
+                        ..clearSnackBars()
+                        ..showSnackBar(SnackBar(
+                          content: Text('终止失败：$err'),
+                          duration: const Duration(seconds: 4),
+                        ));
+                    }
+                  },
                   isGenerating: chat.isGenerating,
+                  isMirrorRunning: chat.isDshMirrorRunning,
                   // 生成中发送：输入栏弹出「插话 / 排队」选择后回调到这里
                   onInterject: (text, {attachments, dshImages}) => chat.interjectMessage(
                     text,

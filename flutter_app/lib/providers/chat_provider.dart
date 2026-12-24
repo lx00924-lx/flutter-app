@@ -66,13 +66,15 @@ class _DshLiveSegment {
   final String sessionId;
   final String id;
   final int turn;
-  final DateTime startedAt;
+  DateTime startedAt;
   final ChatMessage message;
   final List<int> stepOrder = [];
   final Map<int, _DshLiveStepBuf> steps = {};
   final List<Map<String, dynamic>> timeline = [];
   final Map<String, int> actionIndex = {};
   final List<int> eventSeqs;
+  /// 插话前无正文段并入时带来的思考文本（timeline 里已有其 thinking 条目）。
+  String preReasoning = '';
   bool ended = false;
 
   _DshLiveSegment({
@@ -82,6 +84,30 @@ class _DshLiveSegment {
     required this.startedAt,
     required this.message,
     required this.eventSeqs,
+  });
+}
+
+/// 插话前只有过程、没有正文的助手段：先暂存，等同一 turn 下一段助手出现时
+/// 把它并入新气泡顶部（不单独留一个空气泡）。
+class _DshLivePrefix {
+  final String sessionId;
+  final int turn;
+  final String oldSegmentId;
+  final List<Map<String, dynamic>> timeline;
+  final List<int> eventSeqs;
+  final String reasoning;
+  final DateTime startedAt;
+  final int steps;
+
+  const _DshLivePrefix({
+    required this.sessionId,
+    required this.turn,
+    required this.oldSegmentId,
+    required this.timeline,
+    required this.eventSeqs,
+    required this.reasoning,
+    required this.startedAt,
+    required this.steps,
   });
 }
 
@@ -760,6 +786,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// 接管的排队与插话轮次）。只有当前打开的镜像会话会消费 dsh_stream。
   String? _dshLiveSessionId;
   _DshLiveSegment? _dshLiveSeg;
+  _DshLivePrefix? _dshLivePrefix;
 
   Timer? _periodicSyncTimer;
 
@@ -1276,6 +1303,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (wasRunning && !_dshMirrorRunning && _isDshMirrorSession(curId)) {
       // 旁观流若漏了 turn/end（例如桥接重连），轮询到 running=false 时兜底封存
       // 当前过程气泡；已执行的思考/步骤/正文都保留在气泡里。
+      _dshLivePrefix = null;
       _finalizeDshLiveSegment('completed');
       unawaited(refreshCurrentDshMirrorHistory(force: true));
     }
@@ -2189,13 +2217,42 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (coveredSeqs.isNotEmpty) {
       await _purgeLegacyDshMessageSeqs(sessionId, coveredSeqs);
     }
+    // 历史里插话前无正文的段已被并入下一段；本地之前按旧逻辑落盘的空正文
+    // 过程气泡（不在 incoming 里）要清掉，避免旧空气泡一直留在列表里。
+    final incomingIds = incoming.map((m) => m.id).toSet();
+    final storedBefore = _storage.getMessagesForSession(sessionId);
+    for (final l in storedBefore) {
+      if (l.role != MessageRole.assistant || !l.isAgentMode) continue;
+      if (!l.id.startsWith('$sessionId:') || !l.id.contains(':seg:')) continue;
+      if (incomingIds.contains(l.id)) continue;
+      if (_dshLiveSeg?.id == l.id) continue;
+      if (l.content.trim().isEmpty) {
+        await _storage.deleteMessage(l.id);
+        if (!_isDisposed) _messages.removeWhere((m) => m.id == l.id);
+      }
+    }
     await _dedupeDshMirrorMessages(sessionId);
     final local = _storage.getMessagesForSession(sessionId);
-    final localIds = local.map((m) => m.id).toSet();
+    final localById = {for (final m in local) m.id: m};
     final claimed = <String>{};
     final toSave = <ChatMessage>[];
+    var changed = false;
     for (final m in incoming) {
-      if (localIds.contains(m.id)) continue;
+      final existing = localById[m.id];
+      if (existing != null) {
+        final incomingTimeline = m.agentExecution?.timeline.length ?? 0;
+        final existingTimeline = existing.agentExecution?.timeline.length ?? 0;
+        final upgrade = m.role == MessageRole.assistant &&
+            m.isAgentMode &&
+            ((m.content.trim().isNotEmpty && existing.content.trim().isEmpty) ||
+                incomingTimeline > existingTimeline);
+        if (upgrade) {
+          await _storage.saveMessage(m);
+          localById[m.id] = m;
+          changed = true;
+        }
+        continue;
+      }
       ChatMessage? hit;
       var bestDiffSec = 1 << 60;
       for (final l in local) {
@@ -2223,7 +2280,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       }
       toSave.add(m);
     }
-    if (toSave.isEmpty) return false;
+    if (toSave.isEmpty && !changed) return false;
     for (final m in toSave) {
       await _storage.saveMessage(m);
     }
@@ -2369,6 +2426,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     }).toList(growable: false);
     final texts = <String>[];
     final reasonings = <String>[];
+    if (seg.preReasoning.trim().isNotEmpty) reasonings.add(seg.preReasoning.trim());
     for (final step in seg.stepOrder) {
       final buf = seg.steps[step];
       if (buf == null) continue;
@@ -2394,8 +2452,80 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     );
     seg.message.isStreaming = !ended;
     if (ended) {
-      seg.message.elapsedSeconds = DateTime.now().difference(seg.startedAt).inSeconds;
+      final elapsed = DateTime.now().difference(seg.startedAt).inSeconds;
+      seg.message.elapsedSeconds = elapsed > 0 ? elapsed : 1;
     }
+  }
+
+  bool _dshLiveHasProcess(_DshLiveSegment seg) {
+    return seg.timeline.isNotEmpty ||
+        (seg.message.reasoningContent?.trim().isNotEmpty ?? false);
+  }
+
+  int _dshTimelineStepCount(List<Map<String, dynamic>> timeline) {
+    final steps = <String>{};
+    for (final e in timeline) {
+      if (e['kind'] == 'divider') continue;
+      final raw = e['step'] ?? e['_step'];
+      if (raw != null && raw.toString().isNotEmpty) steps.add(raw.toString());
+    }
+    if (steps.isNotEmpty) return steps.length;
+    return timeline.where((e) => e['kind'] == 'action').length;
+  }
+
+  /// 插话前只有过程、没有正文：不保留独立气泡，暂存时间线等下一段助手气泡
+  /// 出现时并到它顶部（用户插话气泡仍留在中间，顺序不变）。
+  void _stashDshLiveSegmentAsPrefix(_DshLiveSegment seg) {
+    final timeline = seg.timeline.map((e) {
+      final copy = Map<String, dynamic>.from(e);
+      copy.remove('_step');
+      return copy;
+    }).toList(growable: false);
+    _dshLivePrefix = _DshLivePrefix(
+      sessionId: seg.sessionId,
+      turn: seg.turn,
+      oldSegmentId: seg.id,
+      timeline: timeline,
+      eventSeqs: List<int>.from(seg.eventSeqs),
+      reasoning: seg.message.reasoningContent ?? '',
+      startedAt: seg.startedAt,
+      steps: _dshTimelineStepCount(timeline),
+    );
+    seg.ended = true;
+    if (!_isDisposed) _messages.removeWhere((m) => m.id == seg.id);
+    unawaited(_storage.deleteMessage(seg.id));
+    _dshLiveSeg = null;
+    _dshLiveSessionId = null;
+  }
+
+  void _applyDshLivePrefix(_DshLiveSegment seg) {
+    final prefix = _dshLivePrefix;
+    if (prefix == null) return;
+    _dshLivePrefix = null;
+    if (prefix.sessionId != seg.sessionId || prefix.turn != seg.turn) return;
+    seg.timeline.add({
+      'kind': 'divider',
+      'text': '插话前 · 已执行 ${prefix.steps} 步',
+      'tool': '',
+      'detail': '',
+    });
+    for (final e in prefix.timeline) {
+      seg.timeline.add(Map<String, dynamic>.from(e));
+    }
+    seg.timeline.add({
+      'kind': 'divider',
+      'text': '插话后',
+      'tool': '',
+      'detail': '',
+    });
+    seg.preReasoning = prefix.reasoning;
+    for (final seq in prefix.eventSeqs) {
+      if (!seg.eventSeqs.contains(seq)) seg.eventSeqs.add(seq);
+    }
+    seg.startedAt = prefix.startedAt;
+    if (!_isDisposed) _messages.removeWhere((m) => m.id == prefix.oldSegmentId);
+    unawaited(_storage.deleteMessage(prefix.oldSegmentId));
+    _rebuildDshLiveMessage(seg);
   }
 
   void _finalizeDshLiveSegment(String status) {
@@ -2410,10 +2540,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     _dshLiveSeg = null;
     _dshLiveSessionId = null;
     final msg = seg.message;
-    final empty = msg.content.trim().isEmpty &&
-        (msg.reasoningContent?.trim().isEmpty ?? true) &&
-        (msg.agentExecution?.timeline.isEmpty ?? true);
-    if (empty) {
+    // 没有正文的过程气泡（被停止 / 空段）不再作为独立空气泡留在列表里；
+    // 插话场景下前一段已在 user 事件里暂存并会并入下一段，这里只处理无下文的情况。
+    if (msg.content.trim().isEmpty) {
       if (!_isDisposed) _messages.removeWhere((m) => m.id == msg.id);
       unawaited(_storage.deleteMessage(msg.id));
       return;
@@ -2434,8 +2563,15 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     final cur = _dshLiveSeg;
     if (cur != null && _dshLiveSessionId == sessionId && cur.id == segId) return cur;
     if (cur != null && _dshLiveSessionId == sessionId) {
-      // 新段开始前，旧段封存（保留已经执行过的思考/行动/正文，不删除）。
-      _finalizeDshLiveSegment('completed');
+      if (cur.turn == turn &&
+          cur.message.content.trim().isEmpty &&
+          _dshLiveHasProcess(cur)) {
+        // 同一 turn 的新段：旧段没有正文，暂存并入新气泡顶部。
+        _stashDshLiveSegmentAsPrefix(cur);
+      } else {
+        // 有正文的旧段封存保留（执行过的东西不删除）；无正文的旧段丢弃。
+        _finalizeDshLiveSegment('completed');
+      }
     }
     _messages.removeWhere((m) => m.id == segId);
     final createdAt = _parseDshTime(ev['createdAt']);
@@ -2463,6 +2599,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     _messages.add(msg);
     _dshLiveSessionId = sessionId;
     _dshLiveSeg = seg;
+    _applyDshLivePrefix(seg);
     _notifyThrottled();
     return seg;
   }
@@ -2474,12 +2611,32 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     var changed = false;
+    var runningChanged = false;
     for (final ev in events) {
       final kind = ev['kind']?.toString() ?? '';
+      // 电脑端 DSH 发起的轮次也把 running 状态同步到输入栏（立即切终止按钮，
+      // 不等 2 秒一次的队列轮询）。
+      if (kind != 'turn_end' && !_dshMirrorRunning) {
+        _dshMirrorRunning = true;
+        runningChanged = true;
+      }
       if (kind == 'user') {
-        // 插话/排队用户消息到达：封存上面的助手过程气泡（保留所有已执行过程），
-        // 在用户气泡下面等下一段助手气泡 —— 与 DSH 网页插话后的排列一致。
-        _finalizeDshLiveSegment('completed');
+        // 插话/排队用户消息到达：
+        // · 旧段有正文 → 封存保留在用户消息上方；
+        // · 旧段只有过程、没有正文 → 取消旧空气泡，时间线暂存，等同一 turn
+        //   下一段助手气泡出现时并到新气泡顶部（标「插话前」）。
+        final cur = _dshLiveSeg;
+        if (cur != null && _dshLiveSessionId == sessionId) {
+          final evTurn = int.tryParse(ev['turn']?.toString() ?? '');
+          final sameTurn = evTurn == null || evTurn == cur.turn;
+          if (sameTurn &&
+              cur.message.content.trim().isEmpty &&
+              _dshLiveHasProcess(cur)) {
+            _stashDshLiveSegmentAsPrefix(cur);
+          } else {
+            _finalizeDshLiveSegment('completed');
+          }
+        }
         final seq = int.tryParse(ev['seq']?.toString() ?? '');
         final id = ev['id']?.toString() ??
             (seq != null ? '$sessionId:$seq' : '');
@@ -2503,7 +2660,13 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         final status = rawStatus == 'error'
             ? 'error'
             : (rawStatus == 'cancelled' ? 'cancelled' : 'completed');
+        // 没有下一段助手可并入的暂存空段直接丢弃；当前段无正文也不留空气泡。
+        _dshLivePrefix = null;
         _finalizeDshLiveSegment(status);
+        if (_dshMirrorRunning) {
+          _dshMirrorRunning = false;
+          runningChanged = true;
+        }
         changed = true;
         unawaited(refreshDshMirrorQueueState());
         continue;
@@ -2596,7 +2759,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         changed = true;
       }
     }
-    if (changed && !_isDisposed) _notifyThrottled();
+    if ((changed || runningChanged) && !_isDisposed) _notifyThrottled();
   }
 
   /// #7：在镜像会话里发消息时，agentSessionId 用镜像的真实 DSH 会话 id（续写它），
@@ -2714,6 +2877,10 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   void selectSession(ChatSession session) {
     final leaving = _currentSession;
     final switchingAway = leaving != null && leaving.id != session.id;
+    if (switchingAway) {
+      // 切会话时丢掉上一条会话未消费的插话前暂存段，避免串到别的会话。
+      _dshLivePrefix = null;
+    }
     // 旧会话还有一轮在跑：**不取消流**（取消了这一轮永远收不到 done，消息会一直
     // 停在 streaming），但当前界面不能继续显示它的过程、引用和拍板卡片。
     // 那一轮仍在后台跑完并写回它自己的会话，切回去能看到结果。
@@ -4415,6 +4582,34 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         }
       }
     }
+  }
+
+  /// 终止电脑端 DSH 当前轮次（App 没有本地 SSE，不能走 stopGeneration）。
+  /// 返回错误文案；null 表示已成功发出 session/cancel。
+  Future<String?> stopCurrentTurn() async {
+    final curId = _currentSession?.id;
+    if (_isDshMirrorSession(curId) && !_isGenerating && _dshMirrorRunning) {
+      final token = settingsProvider.settings.harnessToken.trim();
+      if (token.isEmpty) return '还没有配置电脑端桥接 Token';
+      final res = await SyncService.instance.cancelDshTurn(
+        userId: settingsProvider.syncUserId,
+        token: token,
+        sessionId: curId!.substring(4),
+        clientSessionId: settingsProvider.clientSessionId,
+      );
+      if (res['state'] is Map && (res['state'] as Map).isNotEmpty) {
+        _applyDshQueueState(Map<String, dynamic>.from(res['state'] as Map));
+      }
+      if (res['ok'] != true) {
+        final err = (res['error'] ?? '终止失败').toString();
+        debugPrint('[ChatProvider] DSH 终止失败: $err');
+        return err;
+      }
+      unawaited(refreshDshMirrorQueueState());
+      return null;
+    }
+    stopGeneration();
+    return null;
   }
 
   void stopGeneration() {

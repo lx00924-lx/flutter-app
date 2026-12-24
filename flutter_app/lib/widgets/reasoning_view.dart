@@ -255,6 +255,38 @@ class _TimelineRow extends StatelessWidget {
     final muted = isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
     final strong = isDark ? const Color(0xFFCBD5E1) : const Color(0xFF475569);
 
+    // 插话前后分节标记：只是分隔说明，不是一步行动/思考，也不可展开。
+    if (_kind == 'divider') {
+      return Padding(
+        padding: const EdgeInsets.only(top: 4, bottom: 8),
+        child: Row(
+          children: [
+            Expanded(
+              child: Divider(
+                height: 1,
+                thickness: 0.5,
+                color: isDark ? const Color(0xFF334155) : const Color(0xFFCBD5E1),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Text(
+                _rawText,
+                style: TextStyle(fontSize: 11.5, color: muted),
+              ),
+            ),
+            Expanded(
+              child: Divider(
+                height: 1,
+                thickness: 0.5,
+                color: isDark ? const Color(0xFF334155) : const Color(0xFFCBD5E1),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     // 宿主对我们说的话：按正文排版，不当作步骤行
     if (_kind == 'text') {
       return Padding(

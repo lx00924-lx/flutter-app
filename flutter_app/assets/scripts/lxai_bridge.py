@@ -3619,6 +3619,7 @@ def dsh_sync_messages_from_events(session_id: str, events: list) -> list:
     }
     segments = {}
     segment_order = []
+    turn_status = {}
 
     def _seg_for(turn_val, seq):
         turn = int(turn_val) if isinstance(turn_val, (int, float)) else int(ctx.get("turn") or 0)
@@ -3633,6 +3634,7 @@ def dsh_sync_messages_from_events(session_id: str, events: list) -> list:
                 segments[sid_seg] = {
                     "turn": turn, "seqs": [], "texts": [], "timeline": [],
                     "reasoning": [], "actions": {}, "created": None, "time": 0,
+                    "owner_seq": owner, "first_time": None,
                 }
                 segment_order.append(sid_seg)
         ctx["has_assistant"] = True
@@ -3644,6 +3646,7 @@ def dsh_sync_messages_from_events(session_id: str, events: list) -> list:
             seg = {
                 "turn": ctx.get("turn") or 0, "seqs": [], "texts": [], "timeline": [],
                 "reasoning": [], "actions": {}, "created": None, "time": 0,
+                "owner_seq": None, "first_time": None,
             }
             segments[sid_seg] = seg
             segment_order.append(sid_seg)
@@ -3651,6 +3654,8 @@ def dsh_sync_messages_from_events(session_id: str, events: list) -> list:
         if seg["created"] is None:
             seg["created"] = _dsh_iso_time(ev)
         if isinstance(ts, (int, float)):
+            if seg.get("first_time") is None:
+                seg["first_time"] = ts
             seg["time"] = ts
         return seg
 
@@ -3689,6 +3694,17 @@ def dsh_sync_messages_from_events(session_id: str, events: list) -> list:
                     # 用 u<seq> 开新气泡，前一个气泡及其中过程保持不动。
                     ctx["pending_owner_seq"] = seq
                     ctx["seg_id"] = None
+            continue
+
+        if etype == "turn/end":
+            t = data.get("turn")
+            if isinstance(t, (int, float)):
+                reason = data.get("reason") if isinstance(data.get("reason"), dict) else {}
+                kind = str(reason.get("kind") or "completed")
+                turn_status[int(t)] = (
+                    "completed" if kind == "completed"
+                    else ("cancelled" if kind in ("aborted", "cancelled") else "error")
+                )
             continue
 
         turn_val = data.get("turn")
@@ -3754,31 +3770,37 @@ def dsh_sync_messages_from_events(session_id: str, events: list) -> list:
                     "step": data.get("step"),
                 })
 
-    for sid_seg in segment_order:
-        seg = segments[sid_seg]
-        content = "\n\n".join(t for t in seg["texts"] if t)
-        reasoning = "\n\n".join(t for t in seg["reasoning"] if t)
-        timeline = []
-        for entry in seg["timeline"]:
-            e = dict(entry)
-            # 与 App 的过程气泡形状对齐：行动行自身带 output 字段名 result，
-            # 详情页/展开只看 detail/result；steps/stepDetails 只作旧版兜底。
-            timeline.append(e)
-        steps = [str(e.get("text") or "") for e in timeline if e.get("text")]
-        details = [str(e.get("detail") or "") for e in timeline]
-        if not content and not timeline and not reasoning:
-            continue
-        out.append({
-            "id": sid_seg,
+    def _dsh_step_count(timeline: list) -> int:
+        steps = {
+            str(e.get("step"))
+            for e in timeline
+            if isinstance(e, dict) and e.get("kind") != "divider" and e.get("step") is not None
+        }
+        if steps:
+            return len(steps)
+        return sum(1 for e in timeline if isinstance(e, dict) and e.get("kind") == "action")
+
+    def _build_assistant_message(item: dict) -> dict:
+        seg = item["seg"]
+        content = item["content"]
+        timeline = item["timeline"]
+        reasoning = item["reasoning"]
+        # 与 App 的过程气泡形状对齐：行动行自身带 output 字段名 result，
+        # 详情页/展开只看 detail/result；steps/stepDetails 只作旧版兜底。
+        steps = [str(e.get("text") or "") for e in timeline if e.get("kind") != "divider" and e.get("text")]
+        details = [str(e.get("detail") or "") for e in timeline if e.get("kind") != "divider" and e.get("text")]
+        status = turn_status.get(seg["turn"], "completed")
+        msg = {
+            "id": item["id"],
             "sessionId": f"dsh:{session_id}",
             "role": "assistant",
             "content": content,
             "reasoningContent": reasoning or None,
             "createdAt": seg["created"] or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "isAgentMode": True,
-            "status": "completed",
+            "status": status,
             "agentExecution": {
-                "status": "completed",
+                "status": status,
                 "steps": steps,
                 "stepDetails": details,
                 "timeline": timeline,
@@ -3786,7 +3808,86 @@ def dsh_sync_messages_from_events(session_id: str, events: list) -> list:
                 "timestamp": seg["created"],
             },
             "dshEventSeqs": seg["seqs"],
+        }
+        first_t = seg.get("first_time")
+        last_t = seg.get("time")
+        if isinstance(first_t, (int, float)) and isinstance(last_t, (int, float)) and last_t >= first_t:
+            msg["elapsedSeconds"] = max(1, int(round((last_t - first_t) / 1000.0)))
+        return msg
+
+    built = []
+    for sid_seg in segment_order:
+        seg = segments[sid_seg]
+        content = "\n\n".join(t for t in seg["texts"] if t)
+        reasoning = "\n\n".join(t for t in seg["reasoning"] if t)
+        timeline = [dict(entry) for entry in seg["timeline"]]
+        if not content and not timeline and not reasoning:
+            continue
+        built.append({
+            "id": sid_seg, "seg": seg, "content": content,
+            "timeline": timeline, "reasoning": reasoning,
         })
+
+    # 插话前只有思考/工具、没有正文的助手段不单独留空气泡：把它的时间线并入
+    # 同一 turn 后面那段助手（正文所在）的顶部，并标出「插话前 / 插话后」。
+    # 同一 turn 最后仍是空正文的段（被停止/无最终回答）也不输出空气泡。
+    assistant_out = []
+    i = 0
+    while i < len(built):
+        turn = built[i]["seg"]["turn"]
+        group = []
+        while i < len(built) and built[i]["seg"]["turn"] == turn:
+            group.append(built[i])
+            i += 1
+        pending_empty = []
+        for item in group:
+            if item["content"].strip():
+                if pending_empty:
+                    old_timeline = []
+                    old_reasoning = []
+                    old_seqs = []
+                    start_time = None
+                    for old in pending_empty:
+                        old_timeline.extend(old["timeline"])
+                        if old["reasoning"]:
+                            old_reasoning.append(old["reasoning"])
+                        old_seqs.extend(old["seg"]["seqs"])
+                        ft = old["seg"].get("first_time")
+                        if isinstance(ft, (int, float)) and (start_time is None or ft < start_time):
+                            start_time = ft
+                    step_n = _dsh_step_count(old_timeline)
+                    item["timeline"] = (
+                        [{
+                            "kind": "divider",
+                            "text": f"插话前 · 已执行 {step_n} 步",
+                            "tool": "", "detail": "",
+                        }]
+                        + old_timeline
+                        + [{
+                            "kind": "divider",
+                            "text": "插话后",
+                            "tool": "", "detail": "",
+                        }]
+                        + item["timeline"]
+                    )
+                    item["reasoning"] = "\n\n".join(
+                        [r for r in old_reasoning if r]
+                        + ([item["reasoning"]] if item["reasoning"] else [])
+                    )
+                    seqs = []
+                    seen = set()
+                    for s in old_seqs + item["seg"]["seqs"]:
+                        if s not in seen:
+                            seen.add(s)
+                            seqs.append(s)
+                    item["seg"]["seqs"] = seqs
+                    if start_time is not None:
+                        item["seg"]["first_time"] = start_time
+                assistant_out.append(_build_assistant_message(item))
+                pending_empty = []
+            else:
+                pending_empty.append(item)
+    out.extend(assistant_out)
     return out
 
 
@@ -3880,6 +3981,7 @@ def _dsh_live_handle_durable(ev: dict, ctx: dict, out: list) -> None:
             "seq": seq,
             "id": f"dsh:{sid}:{seq}",
             "content": text,
+            "turn": ctx.get("turn"),
             "createdAt": _dsh_iso_time(ev),
         })
         if ctx.get("turn_has_assistant"):
@@ -4350,6 +4452,21 @@ async def dsh_update_queue_direct(harness_url: str, session_id: str, item_id: st
         if "/" in cand:
             code = cand
     return False, err, code
+
+
+async def dsh_cancel_direct(harness_url: str, session_id: str, timeout: float = 10.0):
+    """调 DSH session/cancel 终止当前正在跑的一轮（保留待处理队列，不删排队消息）。"""
+    if not session_id:
+        return False, "缺少 sessionId"
+    ok, val = await dsh_remote_rpc(
+        harness_url,
+        "session/cancel",
+        {"request": {"sessionId": session_id}},
+        timeout=timeout,
+    )
+    if not ok:
+        return False, str(val)
+    return True, val if isinstance(val, dict) else {"cancelled": True}
 
 
 def dsh_sync_collect_records(page: dict) -> list:
@@ -5341,6 +5458,33 @@ async def run_bridge_client(args):
                                 "error": "" if q_ok else str(q_val),
                                 "code": q_code,
                                 "stateError": q_state_err,
+                            }))
+                            continue
+
+                        if mtype == "dsh_cancel":
+                            c_task_id = msg.get("taskId")
+                            c_sid = str(msg.get("sessionId") or "").strip()
+                            c_url = msg.get("harnessUrl", args.harness_url)
+                            if c_sid:
+                                c_ok, c_val = await dsh_cancel_direct(c_url, c_sid)
+                            else:
+                                c_ok, c_val = False, "缺少 sessionId"
+                            c_state = None
+                            c_state_err = ""
+                            if c_sid:
+                                s_ok, s_val = await dsh_session_state_snapshot(c_url, c_sid)
+                                if s_ok:
+                                    c_state = s_val
+                                else:
+                                    c_state_err = str(s_val)
+                            await ws.send(json.dumps({
+                                "type": "dsh_cancel_result",
+                                "taskId": c_task_id,
+                                "sessionId": c_sid,
+                                "success": bool(c_ok),
+                                "state": c_state,
+                                "error": "" if c_ok else str(c_val),
+                                "stateError": c_state_err,
                             }))
                             continue
 

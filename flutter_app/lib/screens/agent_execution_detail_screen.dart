@@ -192,6 +192,40 @@ class AgentExecutionDetailScreen extends StatelessWidget {
     final result = (item['result'] ?? '').toString();
     final failed = (item['status'] ?? '') == 'error';
 
+    if (kind == 'divider') {
+      return Padding(
+        padding: const EdgeInsets.only(top: 4, bottom: 10),
+        child: Row(
+          children: [
+            Expanded(
+              child: Divider(
+                height: 1,
+                thickness: 0.5,
+                color: isDark ? const Color(0xFF334155) : const Color(0xFFCBD5E1),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Text(
+                text,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B),
+                ),
+              ),
+            ),
+            Expanded(
+              child: Divider(
+                height: 1,
+                thickness: 0.5,
+                color: isDark ? const Color(0xFF334155) : const Color(0xFFCBD5E1),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     if (kind == 'note') {
       return Padding(
         padding: const EdgeInsets.only(bottom: 8),

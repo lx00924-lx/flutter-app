@@ -9155,6 +9155,60 @@ if %errorlevel% neq 0 (
     }
   });
 
+  // DSH 当前轮终止：走 session/cancel（只终止这一轮，保留 Inbox 里待处理消息）。
+  app.post("/api/agent/dsh-cancel", async (req, res) => {
+    try {
+      const userId = String(req.body?.userId || "").trim();
+      const token = String(req.body?.token || "").trim();
+      let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
+      if (!userId || !rawSid) return res.status(400).json({ error: "缺少 userId 或 sessionId" });
+      if (!(await verifyUserIdentity(req, res, userId, "终止 DSH 当前轮次"))) return;
+      if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
+      const owner = await resolveTokenOwnerUserId(token);
+      if (owner !== userId) return res.status(403).json({ error: "该桥接不属于当前账号" });
+      const agent = connectedAgents.get(token);
+      const ws = agent?.ws;
+      if (!agent || !ws || ws.readyState !== WSWebSocket.OPEN) {
+        return res.status(503).json({ error: "电脑端桥接未在线，暂时不能终止" });
+      }
+      const taskId = `dsh_cancel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      ws.send(JSON.stringify({
+        type: "dsh_cancel",
+        taskId,
+        sessionId: rawSid,
+      }));
+      const result = await new Promise<any>((resolve) => {
+        const timer = setTimeout(() => {
+          ws.off("message", listener);
+          resolve({ success: false, error: "电脑端终止操作超时" });
+        }, 15000);
+        const listener = (raw: any) => {
+          try {
+            const msg = JSON.parse(raw.toString());
+            if (msg.type === "dsh_cancel_result" && msg.taskId === taskId) {
+              clearTimeout(timer);
+              ws.off("message", listener);
+              resolve(msg);
+            }
+          } catch {}
+        };
+        ws.on("message", listener);
+      });
+      if (result?.success !== true) {
+        return res.status(200).json({
+          success: false,
+          error: result?.error || "电脑端未能终止当前轮次",
+          state: result?.state || null,
+        });
+      }
+      return res.json({ success: true, state: result?.state || null });
+    } catch (err: any) {
+      console.error("[DSH Cancel] 失败:", err?.message ?? err);
+      return res.status(500).json({ error: "Failed to cancel DSH turn" });
+    }
+  });
+
   // DSH 排队消息操作：steer（插话发送）/ remove / edit，走 session/updateQueue。
   app.post("/api/agent/dsh-queue-action", async (req, res) => {
     try {

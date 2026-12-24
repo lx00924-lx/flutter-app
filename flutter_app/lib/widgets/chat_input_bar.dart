@@ -35,6 +35,9 @@ class ChatInputBar extends StatefulWidget {
   final ChatSendCallback onSend;
   final VoidCallback onStop;
   final bool isGenerating;
+  /// 电脑端 DSH 镜像会话当前是否在跑一轮（App 本地没有 SSE，但输入栏要显示
+  /// 和 DSH 网页一致的终止按钮状态）。
+  final bool isMirrorRunning;
   /// 生成中发送时，用户选择「插话发送」后的回调
   final ChatSendCallback? onInterject;
   /// 生成中发送时，用户选择「排队发送」后的回调
@@ -45,6 +48,7 @@ class ChatInputBar extends StatefulWidget {
     required this.onSend,
     required this.onStop,
     required this.isGenerating,
+    this.isMirrorRunning = false,
     this.onInterject,
     this.onEnqueue,
   });
@@ -2041,9 +2045,10 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
                   ),
                   const SizedBox(width: 8),
 
-                  // 3. 右侧按钮：生成中同时给「发送」和「停止」——
-                  //    点发送会弹出「插话 / 排队」选择（和官方宿主的交互一致）
-                  if (widget.isGenerating && canSend)
+                  // 3. 右侧按钮：运行中同时给「发送」和「停止」——
+                  //    本地生成中点发送会弹「插话 / 排队」选择；DSH 镜像运行中
+                  //    输入框为空时显示终止图标（和 DSH 网页一致），点它发 session/cancel。
+                  if ((widget.isGenerating || widget.isMirrorRunning) && canSend)
                     IconButton.filled(
                       onPressed: _handleSend,
                       icon: const Icon(Icons.arrow_upward_rounded, size: 20),
@@ -2052,9 +2057,9 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
                         foregroundColor: Colors.white,
                         padding: const EdgeInsets.all(10),
                       ),
-                      tooltip: '发送（可选插话或排队）',
+                      tooltip: widget.isMirrorRunning ? '发送消息（排队）' : '发送（可选插话或排队）',
                     )
-                  else if (widget.isGenerating)
+                  else if (widget.isGenerating || widget.isMirrorRunning)
                     IconButton.filled(
                       onPressed: widget.onStop,
                       icon: const Icon(Icons.stop_rounded, size: 20),
@@ -2063,7 +2068,7 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
                         foregroundColor: Colors.white,
                         padding: const EdgeInsets.all(10),
                       ),
-                      tooltip: '停止生成',
+                      tooltip: widget.isMirrorRunning ? '终止当前轮次' : '停止生成',
                     )
                   else if (canSend)
                     IconButton.filled(
