@@ -3549,11 +3549,16 @@ def dsh_sync_text_of_content(content) -> str:
     return "\n\n".join(parts).strip()
 
 
+def _dsh_now_iso_time() -> str:
+    now = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + ".%03dZ" % (int((now % 1.0) * 1000))
+
+
 def _dsh_iso_time(ev: dict) -> str:
     ts = ev.get("time") if isinstance(ev, dict) else None
     if isinstance(ts, (int, float)) and ts > 0:
         return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ts / 1000.0)) + ".%03dZ" % (int(ts) % 1000)
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return _dsh_now_iso_time()
 
 
 def _dsh_visible_user_text(data: dict) -> str:
@@ -4208,7 +4213,7 @@ async def dsh_live_follow_loop(harness_url: str, server_base: str, token: str,
                             pending.append({
                                 "kind": "step_start", "segmentId": seg,
                                 "turn": aturn, "step": astep,
-                                "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                "createdAt": _dsh_now_iso_time(),
                             })
                         await flush()
                     elif vtype == "event":
@@ -4235,7 +4240,7 @@ async def dsh_live_follow_loop(harness_url: str, server_base: str, token: str,
                                 pending.append({
                                     "kind": "step_start", "segmentId": seg,
                                     "turn": aturn, "step": astep,
-                                    "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                    "createdAt": _dsh_now_iso_time(),
                                 })
                         elif aft == "chunk":
                             attempt = str(af.get("attemptId") or "")
