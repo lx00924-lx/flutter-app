@@ -2532,6 +2532,7 @@ class SyncService {
     required String sessionId,
     required String prompt,
     List<Map<String, dynamic>> images = const [],
+    List<String>? attachments,
     String mode = 'queue',
     required String clientSessionId,
   }) async {
@@ -2548,6 +2549,7 @@ class SyncService {
           'sessionId': sessionId.trim(),
           'prompt': prompt,
           'images': images,
+          'attachments': attachments ?? const [],
           'mode': mode,
         },
         options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),

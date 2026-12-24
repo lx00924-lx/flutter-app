@@ -96,7 +96,7 @@ class ChatMessage {
         t == interruptedTimeoutNoteAgent;
   }
   String? reasoningContent; // 思考链过程
-  final DateTime createdAt;
+  DateTime createdAt;
   bool isStreaming;
   int? elapsedSeconds;
   List<String>? attachments;

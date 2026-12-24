@@ -9100,10 +9100,11 @@ if %errorlevel% neq 0 (
       if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
       const prompt = String(req.body?.prompt || "");
       const images = Array.isArray(req.body?.images) ? req.body.images : [];
+      const attachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
       const mode = String(req.body?.mode || "queue").trim().toLowerCase() === "steer" ? "steer" : "queue";
       if (!userId || !rawSid) return res.status(400).json({ error: "缺少 userId 或 sessionId" });
-      if (prompt.trim().length === 0 && images.length === 0) {
-        return res.status(400).json({ error: "消息不能为空（需要文字或图片）" });
+      if (prompt.trim().length === 0 && images.length === 0 && attachments.length === 0) {
+        return res.status(400).json({ error: "消息不能为空（需要文字、图片或附件）" });
       }
       if (!(await verifyUserIdentity(req, res, userId, "向 DSH 会话发送消息"))) return;
       if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
@@ -9121,6 +9122,7 @@ if %errorlevel% neq 0 (
         sessionId: rawSid,
         prompt,
         images: images.slice(0, 12),
+        attachments: attachments.slice(0, 12),
         mode,
       }));
       const result = await new Promise<any>((resolve) => {

@@ -1005,6 +1005,13 @@ class _ChatScreenState extends State<ChatScreen> {
                                 cacheExtent: 600,
                                 addRepaintBoundaries: true,
                                 itemCount: chat.messages.length,
+                                findChildIndexCallback: (key) {
+                                  final messageId =
+                                      (key is ValueKey ? key.value : null) as String?;
+                                  if (messageId == null) return null;
+                                  return chat.messages
+                                      .indexWhere((m) => m.id == messageId);
+                                },
                                 itemBuilder: (ctx, index) {
                                   final msg = chat.messages[index];
                                   // 「重新生成 / 重试」出不出，规则只在 ChatProvider 里一处：
@@ -1020,7 +1027,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                     groupedWithPrev: prev != null && prev.role == msg.role,
                                   );
                                   // 跨天时插一条居中日期分隔（微信/QQ 都有），长会话里定位快很多
-                                  final Widget row;
+                                  Widget row;
                                   if (prev != null && _isSameDay(prev.createdAt, msg.createdAt)) {
                                     row = bubble;
                                   } else {
@@ -1032,6 +1039,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                       ],
                                     );
                                   }
+                                  row = KeyedSubtree(key: ValueKey(msg.id), child: row);
                                   // 最后一条用户消息挂锚点：发消息后滚到它顶部
                                   final isLastUser = msg.role == MessageRole.user &&
                                       index ==
@@ -1098,6 +1106,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           content: Text(msg),
                           duration: const Duration(seconds: 6),
                         ));
+                      rethrow;
                     }
                   },
                   onStop: () async {
@@ -1114,11 +1123,25 @@ class _ChatScreenState extends State<ChatScreen> {
                   isGenerating: chat.isGenerating,
                   isMirrorRunning: chat.isDshMirrorRunning,
                   // 生成中发送：输入栏弹出「插话 / 排队」选择后回调到这里
-                  onInterject: (text, {attachments, dshImages}) => chat.interjectMessage(
-                    text,
-                    attachments: attachments,
-                    dshImages: dshImages,
-                  ),
+                  onInterject: (text, {attachments, dshImages}) async {
+                    try {
+                      await chat.interjectMessage(
+                        text,
+                        attachments: attachments,
+                        dshImages: dshImages,
+                      );
+                    } catch (e) {
+                      if (!mounted) return;
+                      final msg = e is StateError ? e.message : '插话失败：$e';
+                      ScaffoldMessenger.of(context)
+                        ..clearSnackBars()
+                        ..showSnackBar(SnackBar(
+                          content: Text(msg),
+                          duration: const Duration(seconds: 6),
+                        ));
+                      rethrow;
+                    }
+                  },
                   onEnqueue: (text, {attachments, dshImages}) => chat.enqueueMessage(
                     text,
                     attachments: attachments,

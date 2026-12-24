@@ -3549,11 +3549,16 @@ def dsh_sync_text_of_content(content) -> str:
     return "\n\n".join(parts).strip()
 
 
+def _dsh_now_iso_time() -> str:
+    now = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + ".%03dZ" % (int((now % 1.0) * 1000))
+
+
 def _dsh_iso_time(ev: dict) -> str:
     ts = ev.get("time") if isinstance(ev, dict) else None
     if isinstance(ts, (int, float)) and ts > 0:
         return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ts / 1000.0)) + ".%03dZ" % (int(ts) % 1000)
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return _dsh_now_iso_time()
 
 
 def _dsh_visible_user_text(data: dict) -> str:
@@ -4208,7 +4213,7 @@ async def dsh_live_follow_loop(harness_url: str, server_base: str, token: str,
                             pending.append({
                                 "kind": "step_start", "segmentId": seg,
                                 "turn": aturn, "step": astep,
-                                "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                "createdAt": _dsh_now_iso_time(),
                             })
                         await flush()
                     elif vtype == "event":
@@ -4235,7 +4240,7 @@ async def dsh_live_follow_loop(harness_url: str, server_base: str, token: str,
                                 pending.append({
                                     "kind": "step_start", "segmentId": seg,
                                     "turn": aturn, "step": astep,
-                                    "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                    "createdAt": _dsh_now_iso_time(),
                                 })
                         elif aft == "chunk":
                             attempt = str(af.get("attemptId") or "")
@@ -4403,11 +4408,12 @@ def _dsh_prompt_blocks(prompt: str, images) -> list:
     return content
 
 
-async def dsh_prompt_direct(harness_url: str, session_id: str, prompt: str, images, mode: str = "queue", timeout: float = 20.0):
+async def dsh_prompt_direct(harness_url: str, session_id: str, prompt: str, images, attachments=None, mode: str = "queue", timeout: float = 20.0):
     """直接调 DSH session/prompt 入队/插话。
 
     mode=queue → agent.followup（下一条排队消息）；mode=steer → agent.steer
     （当前 running turn 的下一步边界注入）。返回 (ok, value_or_error)。
+    attachments 仅保留给 App 本地附件气泡；DSH prompt 协议当前只定义 text/image 块。
     """
     content = _dsh_prompt_blocks(prompt, images)
     if not content:
@@ -5407,8 +5413,9 @@ async def run_bridge_client(args):
                             p_mode = str(msg.get("mode") or "queue").strip().lower()
                             p_prompt = str(msg.get("prompt") or "")
                             p_images = msg.get("images") or []
+                            p_attachments = msg.get("attachments") or []
                             if p_sid:
-                                p_ok, p_val = await dsh_prompt_direct(p_url, p_sid, p_prompt, p_images, mode=p_mode)
+                                p_ok, p_val = await dsh_prompt_direct(p_url, p_sid, p_prompt, p_images, attachments=p_attachments, mode=p_mode)
                             else:
                                 p_ok, p_val = False, "缺少 sessionId"
                             p_state = None
