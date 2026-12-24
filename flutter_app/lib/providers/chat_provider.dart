@@ -2238,6 +2238,10 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     final toSave = <ChatMessage>[];
     var changed = false;
     for (final m in incoming) {
+      if (_dshLiveSeg?.id == m.id) {
+        // 当前正在流式的气泡由实时通道维护，历史快照不要覆盖/落盘半成品。
+        continue;
+      }
       final existing = localById[m.id];
       if (existing != null) {
         final incomingTimeline = m.agentExecution?.timeline.length ?? 0;
@@ -2287,6 +2291,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (_isDisposed) return false;
     if (_currentSession?.id == sessionId && !_isGenerating) {
       _messages = _storage.getMessagesForSession(sessionId);
+      _restoreDshLiveMessageIntoList();
       notifyListeners();
     } else {
       notifyListeners();
@@ -2341,6 +2346,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (_isDisposed) return;
     if (_currentSession?.id == sessionId && !_isGenerating) {
       _messages = _storage.getMessagesForSession(sessionId);
+      _restoreDshLiveMessageIntoList();
       notifyListeners();
     }
   }
@@ -2528,6 +2534,22 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     _rebuildDshLiveMessage(seg);
   }
 
+  /// 按需取历史 / 去重会从本地缓存整份重载 `_messages`；当前正在流式的
+  /// DSH 旁观气泡还没落盘，重载后必须把它放回列表，否则接下来增量还会
+  /// 更新那个对象、但界面已经看不到它了。
+  void _restoreDshLiveMessageIntoList() {
+    final seg = _dshLiveSeg;
+    if (seg == null || seg.ended) return;
+    if (_currentSession?.id != seg.sessionId) return;
+    final id = seg.message.id;
+    final idx = _messages.indexWhere((m) => m.id == id);
+    if (idx >= 0) {
+      _messages[idx] = seg.message;
+    } else {
+      _messages.add(seg.message);
+    }
+  }
+
   void _finalizeDshLiveSegment(String status) {
     final seg = _dshLiveSeg;
     if (seg == null || seg.ended) {
@@ -2547,6 +2569,14 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       unawaited(_storage.deleteMessage(msg.id));
       return;
     }
+    if (!_isDisposed && _currentSession?.id == seg.sessionId) {
+      final idx = _messages.indexWhere((m) => m.id == msg.id);
+      if (idx >= 0) {
+        _messages[idx] = msg;
+      } else {
+        _messages.add(msg);
+      }
+    }
     unawaited(_saveFinalizedDshSegment(seg));
   }
 
@@ -2561,7 +2591,12 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (segId.isEmpty) return null;
     final turn = int.tryParse(ev['turn']?.toString() ?? '') ?? 0;
     final cur = _dshLiveSeg;
-    if (cur != null && _dshLiveSessionId == sessionId && cur.id == segId) return cur;
+    if (cur != null && _dshLiveSessionId == sessionId && cur.id == segId) {
+      if (!_isDisposed && !_messages.any((m) => m.id == cur.message.id)) {
+        _messages.add(cur.message);
+      }
+      return cur;
+    }
     if (cur != null && _dshLiveSessionId == sessionId) {
       if (cur.turn == turn &&
           cur.message.content.trim().isEmpty &&
@@ -2906,6 +2941,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
     _currentSession = session;
     _messages = _storage.getMessagesForSession(session.id);
+    _restoreDshLiveMessageIntoList();
     notifyListeners();
     _prefetchMediaForCurrentSession();
     unawaited(refreshDshMirrorQueueState());
