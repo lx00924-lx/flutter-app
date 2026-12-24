@@ -241,13 +241,20 @@ class WeatherProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (_status == WeatherUiStatus.denied ||
         _status == WeatherUiStatus.deniedForever) {
       // 用户可能刚从系统设置授权回来：只检查、不自动再弹；授权了就立刻定位刷新。
+      // 权限弹框关闭时也会触发一次 resumed；此时请求还在进行中，交给请求流程处理，
+      // 否则这里的检查会把刚得到的 deniedForever 又冲回 denied。
+      if (_refreshing) return;
+      final previous = _status;
       final access = await _location.checkPermission();
       if (_disposed) return;
       if (access == LocationAccess.granted) {
         await _performRefresh(
             requestPermission: false, userInitiated: true, force: true);
       } else {
-        _status = access == LocationAccess.deniedForever
+        // checkPermission 在 Android 上只会返回 granted/denied，不能拿它把
+        // 已确认的 deniedForever 降级成 denied。
+        _status = previous == WeatherUiStatus.deniedForever ||
+                access == LocationAccess.deniedForever
             ? WeatherUiStatus.deniedForever
             : WeatherUiStatus.denied;
         _safeNotify();
