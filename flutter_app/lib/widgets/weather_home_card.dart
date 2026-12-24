@@ -144,8 +144,15 @@ class _WeatherHomeCardState extends State<WeatherHomeCard> {
         loading: true,
       );
     }
-    if (status == WeatherUiStatus.denied ||
-        status == WeatherUiStatus.deniedForever) {
+    if (status == WeatherUiStatus.deniedForever) {
+      return _buildState(
+        icon: Icons.location_off_outlined,
+        title: '定位权限已被拒绝',
+        subtitle: '请到系统设置里开启定位权限',
+        hint: '点这里去系统设置',
+      );
+    }
+    if (status == WeatherUiStatus.denied) {
       return _buildState(
         icon: Icons.location_off_outlined,
         title: '还没开启定位权限',
