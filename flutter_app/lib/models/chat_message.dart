@@ -115,6 +115,11 @@ class ChatMessage {
 
   AgentExecutionRecord? agentExecution;
 
+  /// DSH 镜像会话的助手过程消息覆盖的事件序号：历史/实时合并时用它清掉
+  /// 升级前按单个 assistant/message 落下的旧文本气泡（`dsh:<sid>:<seq>`），
+  /// 避免同一步既留在旧气泡里、又出现在新的过程气泡里。
+  final List<int> dshEventSeqs;
+
   ChatMessage({
     required this.id,
     required this.sessionId,
@@ -129,6 +134,7 @@ class ChatMessage {
     this.isAgentMode = false,
     this.neverDispatched = false,
     this.agentExecution,
+    this.dshEventSeqs = const [],
   }) : createdAt = createdAt ?? DateTime.now();
 
   /// 本地持久化与云端极速同步数据结构（图片仅同步轻量缩略图与元数据，极速不占云端存储）
@@ -157,6 +163,7 @@ class ChatMessage {
       // 只在 true 时本地落库；SyncService.pushMessages 会移除此键，不上传云端。
       if (neverDispatched) 'neverDispatched': true,
       'agentExecution': agentExecution?.toMap(),
+      if (dshEventSeqs.isNotEmpty) 'dshEventSeqs': dshEventSeqs,
     };
   }
 
@@ -223,6 +230,7 @@ class ChatMessage {
       'status': status,
       'isAgentMode': isAgentMode,
       'agentExecution': agentExecution?.toMap(),
+      if (dshEventSeqs.isNotEmpty) 'dshEventSeqs': dshEventSeqs,
     };
   }
 
@@ -268,6 +276,11 @@ class ChatMessage {
       isAgentMode: map['isAgentMode'] == true,
       neverDispatched: map['neverDispatched'] == true,
       agentExecution: agentExec,
+      dshEventSeqs: (map['dshEventSeqs'] as List<dynamic>?)
+              ?.whereType<num>()
+              .map((e) => e.toInt())
+              .toList() ??
+          const [],
     );
   }
 

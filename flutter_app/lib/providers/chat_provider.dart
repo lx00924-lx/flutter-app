@@ -49,6 +49,42 @@ class QueuedMessage {
   });
 }
 
+/// DSH 镜像会话 live 旁观流的单个步骤缓冲（思考 / 正文 / 工具行动）。
+class _DshLiveStepBuf {
+  final int turn;
+  final int step;
+  String reasoning = '';
+  String text = '';
+  bool committed = false;
+
+  _DshLiveStepBuf(this.turn, this.step);
+}
+
+/// 一条 DSH 助手「过程 + 正文」气泡的实时构建状态（与 DSH 网页同步）：
+/// 按用户消息切段；插话消息到来时旧气泡封存保留、在用户消息下面开新气泡。
+class _DshLiveSegment {
+  final String sessionId;
+  final String id;
+  final int turn;
+  final DateTime startedAt;
+  final ChatMessage message;
+  final List<int> stepOrder = [];
+  final Map<int, _DshLiveStepBuf> steps = {};
+  final List<Map<String, dynamic>> timeline = [];
+  final Map<String, int> actionIndex = {};
+  final List<int> eventSeqs;
+  bool ended = false;
+
+  _DshLiveSegment({
+    required this.sessionId,
+    required this.id,
+    required this.turn,
+    required this.startedAt,
+    required this.message,
+    required this.eventSeqs,
+  });
+}
+
 class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   final SettingsProvider settingsProvider;
   final ApiService _apiService = ApiService();
@@ -720,6 +756,10 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   bool _dshMirrorRunning = false;
   bool _dshQueueFetching = false;
   Timer? _dshQueueTimer;
+  /// 当前正在显示的 DSH 镜像会话实时过程气泡（电脑发起的轮次 / 被 DSH
+  /// 接管的排队与插话轮次）。只有当前打开的镜像会话会消费 dsh_stream。
+  String? _dshLiveSessionId;
+  _DshLiveSegment? _dshLiveSeg;
 
   Timer? _periodicSyncTimer;
 
@@ -855,11 +895,31 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
             if (item is Map) {
               try {
                 final m = ChatMessage.fromMap(Map<String, dynamic>.from(item));
-                if (m.id.isNotEmpty && m.content.trim().isNotEmpty) incoming.add(m);
+                if (m.id.isNotEmpty &&
+                    (m.content.trim().isNotEmpty ||
+                        m.agentExecution != null ||
+                        (m.reasoningContent?.trim().isNotEmpty ?? false))) {
+                  incoming.add(m);
+                }
               } catch (_) {}
             }
           }
           if (incoming.isNotEmpty) unawaited(_applyLiveDshMessages(sid, incoming));
+        }
+        return;
+      case 'dsh_stream':
+        // 2026-12-25：电脑端 DSH 自己发起的轮次（以及 App 发进队列后被 DSH
+        // 接管的轮次）的实时过程帧：占位 / 思考 / 工具步骤 / 正文增量。
+        final sid = data['sessionId']?.toString() ?? '';
+        final rawEvents = data['events'];
+        if (sid.startsWith('dsh:') && rawEvents is List) {
+          final events = <Map<String, dynamic>>[];
+          for (final e in rawEvents) {
+            if (e is Map) events.add(Map<String, dynamic>.from(e));
+          }
+          if (events.isNotEmpty) {
+            unawaited(_applyDshLiveEvents(sid, events));
+          }
         }
         return;
       case 'agent_waiting_approval':
@@ -1211,6 +1271,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     _dshQueueMessages = next;
     if (changed && !_isDisposed) notifyListeners();
     if (wasRunning && !_dshMirrorRunning && _isDshMirrorSession(curId)) {
+      // 旁观流若漏了 turn/end（例如桥接重连），轮询到 running=false 时兜底封存
+      // 当前过程气泡；已执行的思考/步骤/正文都保留在气泡里。
+      _finalizeDshLiveSegment('completed');
       unawaited(refreshCurrentDshMirrorHistory(force: true));
     }
   }
@@ -2087,7 +2150,12 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         if (item is Map) {
           try {
             final msg = ChatMessage.fromMap(Map<String, dynamic>.from(item));
-            if (msg.id.isNotEmpty && msg.content.trim().isNotEmpty) incoming.add(msg);
+            if (msg.id.isNotEmpty &&
+                (msg.content.trim().isNotEmpty ||
+                    msg.agentExecution != null ||
+                    (msg.reasoningContent?.trim().isNotEmpty ?? false))) {
+              incoming.add(msg);
+            }
           } catch (_) {}
         }
       }
@@ -2106,6 +2174,13 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   Future<bool> _mergeDshHistoryMessages(String sessionId, List<ChatMessage> incoming) async {
     if (incoming.isEmpty) return false;
     if (!_sessions.any((s) => s.id == sessionId)) return false; // 本地没有这条目录行：等目录同步回来再取
+    final coveredSeqs = <int>{};
+    for (final m in incoming) {
+      coveredSeqs.addAll(m.dshEventSeqs);
+    }
+    if (coveredSeqs.isNotEmpty) {
+      await _purgeLegacyDshMessageSeqs(sessionId, coveredSeqs);
+    }
     await _dedupeDshMirrorMessages(sessionId);
     final local = _storage.getMessagesForSession(sessionId);
     final localIds = local.map((m) => m.id).toSet();
@@ -2218,6 +2293,302 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (_currentSession?.id == sessionId) {
       unawaited(refreshDshMirrorQueueState());
     }
+  }
+
+  DateTime _parseDshTime(dynamic raw) {
+    final parsed = DateTime.tryParse(raw?.toString() ?? '');
+    if (parsed == null) return DateTime.now();
+    return parsed.isUtc ? parsed.toLocal() : parsed;
+  }
+
+  /// 升级前按单个 assistant/message 落下的旧文本气泡（id = dsh:<sid>:<seq>）：
+  /// 新的过程消息带 dshEventSeqs，合并时把同一批事件的旧气泡清掉，避免重复。
+  Future<void> _purgeLegacyDshMessageSeqs(String sessionId, Iterable<int> seqs) async {
+    final targets = seqs.map((s) => '$sessionId:$s').toSet();
+    if (targets.isEmpty) return;
+    final local = _storage.getMessagesForSession(sessionId);
+    final toDelete = local
+        .where((m) => targets.contains(m.id))
+        .map((m) => m.id)
+        .toList(growable: false);
+    if (toDelete.isEmpty) return;
+    for (final id in toDelete) {
+      await _storage.deleteMessage(id);
+    }
+    if (!_isDisposed) {
+      _messages.removeWhere((m) => targets.contains(m.id));
+    }
+  }
+
+  _DshLiveStepBuf _dshLiveStep(_DshLiveSegment seg, int turn, int step) {
+    final existing = seg.steps[step];
+    if (existing != null) return existing;
+    final buf = _DshLiveStepBuf(turn, step);
+    seg.steps[step] = buf;
+    seg.stepOrder.add(step);
+    return buf;
+  }
+
+  void _dshLiveSetThinking(_DshLiveSegment seg, int step, String text, {bool replace = false}) {
+    final idx = seg.timeline.lastIndexWhere(
+      (e) => e['kind'] == 'thinking' && e['_step'] == step,
+    );
+    if (text.trim().isEmpty) {
+      if (idx >= 0) seg.timeline.removeAt(idx);
+      return;
+    }
+    if (idx >= 0) {
+      seg.timeline[idx]['text'] = replace
+          ? text
+          : '${seg.timeline[idx]['text'] ?? ''}$text';
+    } else {
+      seg.timeline.add({
+        'kind': 'thinking',
+        'text': text,
+        'tool': '',
+        'detail': '',
+        'step': step,
+        '_step': step,
+      });
+    }
+  }
+
+  void _rebuildDshLiveMessage(_DshLiveSegment seg, {bool ended = false, String status = 'running'}) {
+    final timelineOut = seg.timeline.map((e) {
+      final copy = Map<String, dynamic>.from(e);
+      copy.remove('_step');
+      return copy;
+    }).toList(growable: false);
+    final texts = <String>[];
+    final reasonings = <String>[];
+    for (final step in seg.stepOrder) {
+      final buf = seg.steps[step];
+      if (buf == null) continue;
+      if (buf.text.trim().isNotEmpty) texts.add(buf.text.trim());
+      if (buf.reasoning.trim().isNotEmpty) reasonings.add(buf.reasoning.trim());
+    }
+    seg.message.content = texts.join('\n\n');
+    seg.message.reasoningContent = reasonings.join('\n\n');
+    final stepTexts = timelineOut
+        .map((e) => e['text']?.toString() ?? '')
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    final stepDetails = timelineOut
+        .map((e) => e['detail']?.toString() ?? '')
+        .toList(growable: false);
+    seg.message.agentExecution = AgentExecutionRecord(
+      status: status,
+      steps: stepTexts,
+      stepDetails: stepDetails,
+      timeline: timelineOut,
+      rawOutput: seg.message.content,
+      timestamp: DateTime.now().toUtc().toIso8601String(),
+    );
+    seg.message.isStreaming = !ended;
+    if (ended) {
+      seg.message.elapsedSeconds = DateTime.now().difference(seg.startedAt).inSeconds;
+    }
+  }
+
+  void _finalizeDshLiveSegment(String status) {
+    final seg = _dshLiveSeg;
+    if (seg == null || seg.ended) {
+      _dshLiveSeg = null;
+      _dshLiveSessionId = null;
+      return;
+    }
+    seg.ended = true;
+    _rebuildDshLiveMessage(seg, ended: true, status: status);
+    _dshLiveSeg = null;
+    _dshLiveSessionId = null;
+    final msg = seg.message;
+    final empty = msg.content.trim().isEmpty &&
+        (msg.reasoningContent?.trim().isEmpty ?? true) &&
+        (msg.agentExecution?.timeline.isEmpty ?? true);
+    if (empty) {
+      if (!_isDisposed) _messages.removeWhere((m) => m.id == msg.id);
+      unawaited(_storage.deleteMessage(msg.id));
+      return;
+    }
+    unawaited(_saveFinalizedDshSegment(seg));
+  }
+
+  Future<void> _saveFinalizedDshSegment(_DshLiveSegment seg) async {
+    await _purgeLegacyDshMessageSeqs(seg.sessionId, seg.eventSeqs);
+    await _storage.saveMessage(seg.message);
+  }
+
+  _DshLiveSegment? _ensureDshLiveSegment(String sessionId, Map<String, dynamic> ev) {
+    if (_isDisposed || _currentSession?.id != sessionId) return null;
+    final segId = ev['segmentId']?.toString() ?? '';
+    if (segId.isEmpty) return null;
+    final turn = int.tryParse(ev['turn']?.toString() ?? '') ?? 0;
+    final cur = _dshLiveSeg;
+    if (cur != null && _dshLiveSessionId == sessionId && cur.id == segId) return cur;
+    if (cur != null && _dshLiveSessionId == sessionId) {
+      // 新段开始前，旧段封存（保留已经执行过的思考/行动/正文，不删除）。
+      _finalizeDshLiveSegment('completed');
+    }
+    _messages.removeWhere((m) => m.id == segId);
+    final createdAt = _parseDshTime(ev['createdAt']);
+    final seqs = <int>[];
+    final msg = ChatMessage(
+      id: segId,
+      sessionId: sessionId,
+      role: MessageRole.assistant,
+      content: '',
+      reasoningContent: '',
+      isStreaming: true,
+      isAgentMode: true,
+      createdAt: createdAt,
+      agentExecution: AgentExecutionRecord(status: 'running', steps: const [], stepDetails: const [], timeline: const []),
+      dshEventSeqs: seqs,
+    );
+    final seg = _DshLiveSegment(
+      sessionId: sessionId,
+      id: segId,
+      turn: turn,
+      startedAt: DateTime.now(),
+      message: msg,
+      eventSeqs: seqs,
+    );
+    _messages.add(msg);
+    _dshLiveSessionId = sessionId;
+    _dshLiveSeg = seg;
+    _notifyThrottled();
+    return seg;
+  }
+
+  Future<void> _applyDshLiveEvents(String sessionId, List<Map<String, dynamic>> events) async {
+    if (_isDisposed || _currentSession?.id != sessionId) return;
+    if (!_sessions.any((s) => s.id == sessionId)) {
+      if (!_isGenerating) _silentSyncFromServer();
+      return;
+    }
+    var changed = false;
+    for (final ev in events) {
+      final kind = ev['kind']?.toString() ?? '';
+      if (kind == 'user') {
+        // 插话/排队用户消息到达：封存上面的助手过程气泡（保留所有已执行过程），
+        // 在用户气泡下面等下一段助手气泡 —— 与 DSH 网页插话后的排列一致。
+        _finalizeDshLiveSegment('completed');
+        final seq = int.tryParse(ev['seq']?.toString() ?? '');
+        final id = ev['id']?.toString() ??
+            (seq != null ? '$sessionId:$seq' : '');
+        final content = ev['content']?.toString() ?? '';
+        if (id.isNotEmpty && content.trim().isNotEmpty) {
+          final userMsg = ChatMessage(
+            id: id,
+            sessionId: sessionId,
+            role: MessageRole.user,
+            content: content,
+            createdAt: _parseDshTime(ev['createdAt']),
+          );
+          await _mergeDshHistoryMessages(sessionId, [userMsg]);
+          changed = true;
+        }
+        unawaited(refreshDshMirrorQueueState());
+        continue;
+      }
+      if (kind == 'turn_end') {
+        final rawStatus = ev['status']?.toString() ?? 'completed';
+        final status = rawStatus == 'error'
+            ? 'error'
+            : (rawStatus == 'cancelled' ? 'cancelled' : 'completed');
+        _finalizeDshLiveSegment(status);
+        changed = true;
+        unawaited(refreshDshMirrorQueueState());
+        continue;
+      }
+      final seg = _ensureDshLiveSegment(sessionId, ev);
+      if (seg == null) continue;
+      final turn = int.tryParse(ev['turn']?.toString() ?? '') ?? seg.turn;
+      final step = int.tryParse(ev['step']?.toString() ?? '') ?? 0;
+      if (kind == 'step_start') {
+        _dshLiveStep(seg, turn, step);
+        _rebuildDshLiveMessage(seg);
+        changed = true;
+      } else if (kind == 'delta') {
+        final buf = _dshLiveStep(seg, turn, step);
+        final channel = ev['channel']?.toString() ?? '';
+        final text = ev['text']?.toString() ?? '';
+        if (text.isEmpty) continue;
+        if (channel == 'reasoning') {
+          buf.reasoning += text;
+          _dshLiveSetThinking(seg, step, text);
+        } else if (channel == 'text') {
+          buf.text += text;
+        }
+        _rebuildDshLiveMessage(seg);
+        changed = true;
+      } else if (kind == 'assistant_message') {
+        final buf = _dshLiveStep(seg, turn, step);
+        final reasoning = ev['reasoning']?.toString() ?? '';
+        final text = ev['text']?.toString() ?? '';
+        buf.reasoning = reasoning;
+        buf.text = text;
+        buf.committed = true;
+        _dshLiveSetThinking(seg, step, reasoning, replace: true);
+        final seq = int.tryParse(ev['seq']?.toString() ?? '');
+        if (seq != null && !seg.eventSeqs.contains(seq)) seg.eventSeqs.add(seq);
+        _rebuildDshLiveMessage(seg);
+        changed = true;
+      } else if (kind == 'tool_call') {
+        _dshLiveStep(seg, turn, step);
+        final callId = ev['callId']?.toString() ?? '';
+        final entry = <String, dynamic>{
+          'kind': 'action',
+          'text': ev['stepText']?.toString() ?? '',
+          'tool': ev['tool']?.toString() ?? '',
+          'detail': ev['detail']?.toString() ?? '',
+          'callId': callId,
+          'result': '',
+          'status': '',
+          'step': step,
+          '_step': step,
+        };
+        seg.timeline.add(entry);
+        final seq = int.tryParse(ev['seq']?.toString() ?? '');
+        if (seq != null && !seg.eventSeqs.contains(seq)) seg.eventSeqs.add(seq);
+        _rebuildDshLiveMessage(seg);
+        changed = true;
+      } else if (kind == 'tool_result') {
+        _dshLiveStep(seg, turn, step);
+        final callId = ev['callId']?.toString() ?? '';
+        var idx = callId.isEmpty
+            ? -1
+            : seg.timeline.lastIndexWhere(
+                (e) => e['kind'] == 'action' && e['callId'] == callId,
+              );
+        if (idx < 0) {
+          idx = seg.timeline.lastIndexWhere(
+            (e) => e['kind'] == 'action' && (e['result']?.toString() ?? '').isEmpty,
+          );
+        }
+        final output = ev['detail']?.toString() ?? '';
+        final status = ev['status']?.toString() ?? 'success';
+        if (idx >= 0) {
+          seg.timeline[idx]['result'] = output;
+          seg.timeline[idx]['status'] = status;
+        } else {
+          seg.timeline.add({
+            'kind': 'note',
+            'text': ev['stepText']?.toString() ?? '✓ [工具完成]',
+            'tool': ev['tool']?.toString() ?? '',
+            'detail': output,
+            'callId': callId,
+            'status': status,
+            'step': step,
+            '_step': step,
+          });
+        }
+        final seq = int.tryParse(ev['seq']?.toString() ?? '');
+        if (seq != null && !seg.eventSeqs.contains(seq)) seg.eventSeqs.add(seq);
+        _rebuildDshLiveMessage(seg);
+        changed = true;
+      }
+    }
+    if (changed && !_isDisposed) _notifyThrottled();
   }
 
   /// #7：在镜像会话里发消息时，agentSessionId 用镜像的真实 DSH 会话 id（续写它），

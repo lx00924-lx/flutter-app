@@ -3510,6 +3510,8 @@ _dsh_sync_state = {
 _DSH_SYNC_TASK = None
 _DSH_EVENT_TASK = None
 _dsh_event_state = {"wake": None}
+_DSH_LIVE_FOLLOWED = set()
+_DSH_LIVE_FOLLOW_TASKS = {}
 
 
 def dsh_sync_request_wake():
@@ -3526,6 +3528,8 @@ def dsh_sync_note_dispatch(session_id, active: bool):
         return
     if active:
         _dsh_sync_state["suppress_until"][sid] = float("inf")
+        # App 自己派发的 run_agent 走插件 SSE 过程流；镜像旁观流先停掉，避免两份。
+        _stop_dsh_live_follow(sid)
     else:
         _dsh_sync_state["suppress_until"][sid] = time.time() + 3.0
 
@@ -3545,9 +3549,111 @@ def dsh_sync_text_of_content(content) -> str:
     return "\n\n".join(parts).strip()
 
 
+def _dsh_iso_time(ev: dict) -> str:
+    ts = ev.get("time") if isinstance(ev, dict) else None
+    if isinstance(ts, (int, float)) and ts > 0:
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ts / 1000.0)) + ".%03dZ" % (int(ts) % 1000)
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _dsh_visible_user_text(data: dict) -> str:
+    text = dsh_sync_text_of_content(data.get("content"))
+    if not text:
+        blocks = data.get("content")
+        if isinstance(blocks, list) and any(
+            isinstance(b, dict) and b.get("type") != "text" for b in blocks
+        ):
+            # 纯图片/附件没有文字块：给占位正文，用户图片仍可在电脑端看。
+            text = "（图片）"
+    return text
+
+
+def _dsh_format_tool_call(data: dict):
+    tool_name = str(data.get("name") or "工具")
+    tool_input = data.get("arguments")
+    summary = summarize_tool_input(tool_name, tool_input)
+    detail = prettify_tool_input(tool_input)
+    if len(detail) > TOOL_INPUT_MAX_CHARS:
+        detail = detail[:TOOL_INPUT_MAX_CHARS] + "\n…（已截断）"
+    step_line = f"🔧 [执行工具] {tool_name} · {summary}" if summary else f"🔧 [执行工具] {tool_name}"
+    return tool_name, step_line, detail
+
+
+def _dsh_format_tool_result(data: dict, tool_name: str):
+    msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+    output = dsh_sync_text_of_content(msg.get("content"))
+    if not output:
+        blocks = msg.get("content")
+        if isinstance(blocks, list) and any(
+            isinstance(b, dict) and b.get("type") != "text" for b in blocks
+        ):
+            output = "（图片）"
+    if len(output) > TOOL_OUTPUT_MAX_CHARS:
+        output = output[:TOOL_OUTPUT_MAX_CHARS] + "\n…（已截断）"
+    failed = bool(data.get("error")) or msg.get("isError") is True
+    status = "error" if failed else "success"
+    return f"✓ [工具完成] {tool_name} (状态: {status})", output, status
+
+
+def _dsh_segment_id(session_id: str, turn: int, owner_seq) -> str:
+    if owner_seq is not None:
+        return f"dsh:{session_id}:seg:t{turn}:u{owner_seq}"
+    return f"dsh:{session_id}:seg:t{turn}"
+
+
 def dsh_sync_messages_from_events(session_id: str, events: list) -> list:
-    """DSH 事件 → App 消息。只留 source.kind=='user' 的用户消息与助手的 text 正文。"""
+    """DSH 事件 → App 消息。
+
+    用户消息只留 source.kind=='user'；紧跟在用户消息后的若干助手步骤合成一条
+    「过程 + 正文」消息（agentExecution.timeline 带思考/工具行动/工具结果），
+    与 DSH 网页一样：插话用户消息会把本轮助手内容切成前后两个气泡，前面已经
+    执行过的步骤保留在前一个气泡里。新消息的 sessionId 直接是 App 的
+    `dsh:<sid>`，历史按需拉取与实时转发共用同一种消息形状。
+    """
     out = []
+    ctx = {
+        "turn": None,
+        "has_assistant": False,
+        "pending_owner_seq": None,
+        "seg_id": None,
+    }
+    segments = {}
+    segment_order = []
+
+    def _seg_for(turn_val, seq):
+        turn = int(turn_val) if isinstance(turn_val, (int, float)) else int(ctx.get("turn") or 0)
+        if ctx.get("turn") != turn:
+            ctx.update(turn=turn, has_assistant=False, pending_owner_seq=None, seg_id=None)
+        if ctx.get("seg_id") is None:
+            owner = ctx.get("pending_owner_seq") if ctx.get("has_assistant") else None
+            sid_seg = _dsh_segment_id(session_id, turn, owner)
+            ctx["pending_owner_seq"] = None
+            ctx["seg_id"] = sid_seg
+            if sid_seg not in segments:
+                segments[sid_seg] = {
+                    "turn": turn, "seqs": [], "texts": [], "timeline": [],
+                    "reasoning": [], "actions": {}, "created": None, "time": 0,
+                }
+                segment_order.append(sid_seg)
+        ctx["has_assistant"] = True
+        return ctx["seg_id"]
+
+    def _ensure_seg_dict(sid_seg, ev):
+        seg = segments.get(sid_seg)
+        if seg is None:
+            seg = {
+                "turn": ctx.get("turn") or 0, "seqs": [], "texts": [], "timeline": [],
+                "reasoning": [], "actions": {}, "created": None, "time": 0,
+            }
+            segments[sid_seg] = seg
+            segment_order.append(sid_seg)
+        ts = ev.get("time")
+        if seg["created"] is None:
+            seg["created"] = _dsh_iso_time(ev)
+        if isinstance(ts, (int, float)):
+            seg["time"] = ts
+        return seg
+
     for ev in events:
         if not isinstance(ev, dict):
             continue
@@ -3558,42 +3664,548 @@ def dsh_sync_messages_from_events(session_id: str, events: list) -> list:
         data = ev.get("data") or {}
         if not isinstance(data, dict):
             continue
-        role = None
-        text = ""
+
+        if etype == "turn/start":
+            turn = int(data.get("turn") or 0)
+            if ctx.get("turn") != turn:
+                ctx.update(turn=turn, has_assistant=False, pending_owner_seq=None, seg_id=None)
+            continue
+
         if etype == "user/message":
             src = data.get("source") or {}
             if isinstance(src, dict) and src.get("kind") == "user":
-                text = dsh_sync_text_of_content(data.get("content"))
-                # 纯图片/附件消息没有文字块：以前这里 text 为空会被整条丢掉，
-                # App 上只剩助手的回答、看不到用户发过图片。给一个占位正文，
-                # 让镜像会话里至少出现用户气泡（真实图片仍可在电脑端查看）。
+                text = _dsh_visible_user_text(data)
                 if not text:
-                    blocks = data.get("content")
-                    if isinstance(blocks, list) and any(
-                        isinstance(b, dict) and b.get("type") != "text" for b in blocks
-                    ):
-                        text = "（图片）"
-                role = "user"
-        elif etype == "assistant/message":
-            msg = data.get("message") or {}
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
-                text = dsh_sync_text_of_content(msg.get("content"))
-                role = "assistant"
-        if not role or not text:
+                    continue
+                out.append({
+                    "id": f"dsh:{session_id}:{seq}",
+                    "sessionId": f"dsh:{session_id}",
+                    "role": "user",
+                    "content": text,
+                    "createdAt": _dsh_iso_time(ev),
+                })
+                if ctx.get("has_assistant"):
+                    # 本轮助手已经产出过步骤 → 这条是插话（steer）：下一段助手
+                    # 用 u<seq> 开新气泡，前一个气泡及其中过程保持不动。
+                    ctx["pending_owner_seq"] = seq
+                    ctx["seg_id"] = None
             continue
-        ts = ev.get("time")
-        if isinstance(ts, (int, float)) and ts > 0:
-            created = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ts / 1000.0)) + ".%03dZ" % (int(ts) % 1000)
-        else:
-            created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        turn_val = data.get("turn")
+        if etype == "assistant/message":
+            msg = data.get("message") or {}
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            sid_seg = _seg_for(turn_val, seq)
+            seg = _ensure_seg_dict(sid_seg, ev)
+            seg["seqs"].append(seq)
+            blocks = msg.get("content") or []
+            if isinstance(blocks, list):
+                for block in blocks:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "reasoning":
+                        txt = str(block.get("text") or "").strip()
+                        if txt:
+                            seg["reasoning"].append(txt)
+                            seg["timeline"].append({
+                                "kind": "thinking", "text": txt, "tool": "",
+                                "detail": "", "step": data.get("step"),
+                            })
+                    elif btype == "text":
+                        txt = str(block.get("text") or "").strip()
+                        if txt:
+                            seg["texts"].append(txt)
+            continue
+
+        if etype == "tool/call":
+            sid_seg = _seg_for(turn_val, seq)
+            seg = _ensure_seg_dict(sid_seg, ev)
+            seg["seqs"].append(seq)
+            tool_name, step_line, detail = _dsh_format_tool_call(data)
+            call_id = str(data.get("callId") or "")
+            entry = {
+                "kind": "action", "text": step_line, "tool": tool_name,
+                "detail": detail, "callId": call_id, "result": "", "status": "",
+                "step": data.get("step"),
+            }
+            seg["timeline"].append(entry)
+            if call_id:
+                seg["actions"][call_id] = entry
+            continue
+
+        if etype == "tool/result":
+            sid_seg = _seg_for(turn_val, seq)
+            seg = _ensure_seg_dict(sid_seg, ev)
+            seg["seqs"].append(seq)
+            msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+            call_id = str(msg.get("toolCallId") or (msg.get("source") or {}).get("callId") or data.get("callId") or "")
+            entry = seg["actions"].get(call_id)
+            tool_name = entry.get("tool") if isinstance(entry, dict) else "工具"
+            step_line, output, status = _dsh_format_tool_result(data, tool_name)
+            if isinstance(entry, dict):
+                entry["result"] = output
+                entry["status"] = status
+            else:
+                seg["timeline"].append({
+                    "kind": "note", "text": step_line, "tool": tool_name,
+                    "detail": output, "callId": call_id, "status": status,
+                    "step": data.get("step"),
+                })
+
+    for sid_seg in segment_order:
+        seg = segments[sid_seg]
+        content = "\n\n".join(t for t in seg["texts"] if t)
+        reasoning = "\n\n".join(t for t in seg["reasoning"] if t)
+        timeline = []
+        for entry in seg["timeline"]:
+            e = dict(entry)
+            # 与 App 的过程气泡形状对齐：行动行自身带 output 字段名 result，
+            # 详情页/展开只看 detail/result；steps/stepDetails 只作旧版兜底。
+            timeline.append(e)
+        steps = [str(e.get("text") or "") for e in timeline if e.get("text")]
+        details = [str(e.get("detail") or "") for e in timeline]
+        if not content and not timeline and not reasoning:
+            continue
         out.append({
-            "id": f"dsh:{session_id}:{seq}",
-            "sessionId": session_id,
-            "role": role,
-            "content": text,
-            "createdAt": created,
+            "id": sid_seg,
+            "sessionId": f"dsh:{session_id}",
+            "role": "assistant",
+            "content": content,
+            "reasoningContent": reasoning or None,
+            "createdAt": seg["created"] or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "isAgentMode": True,
+            "status": "completed",
+            "agentExecution": {
+                "status": "completed",
+                "steps": steps,
+                "stepDetails": details,
+                "timeline": timeline,
+                "rawOutput": content,
+                "timestamp": seg["created"],
+            },
+            "dshEventSeqs": seg["seqs"],
         })
     return out
+
+
+async def dsh_live_post_stream(server_base: str, token: str, session_id: str, events: list) -> bool:
+    """把 DSH 镜像会话的实时过程帧发给中继，由中继 socket 广播给在线 App（不落库）。"""
+    if not events:
+        return True
+    url = f"{server_base.rstrip('/')}/api/agent/dsh-stream"
+    loop = asyncio.get_running_loop()
+    try:
+        status, _body = await loop.run_in_executor(
+            None,
+            lambda: http_post_json_ex(
+                url,
+                {"token": token, "sessionId": session_id, "events": events},
+                timeout=12,
+            ),
+        )
+        return status == 200
+    except Exception as e:
+        print(f"\033[93m[DSH实况] 转发失败（下批继续）: {e!r}\033[0m")
+        return False
+
+
+def _dsh_live_new_ctx(sid: str, baseline_seq: int) -> dict:
+    return {
+        "sid": sid,
+        "last_seq": int(baseline_seq) if isinstance(baseline_seq, int) else -1,
+        "turn": None,
+        "turn_has_assistant": False,
+        "pending_owner_seq": None,
+        "seg_id": None,
+        "announced_steps": set(),
+        "attempts": {},
+        "call_names": {},
+    }
+
+
+def _dsh_live_reset_turn(ctx: dict, turn) -> None:
+    ctx.update(turn=turn, turn_has_assistant=False, pending_owner_seq=None,
+               seg_id=None, announced_steps=set(), attempts={}, call_names={})
+
+
+def _dsh_live_ensure_segment(ctx: dict, turn, mark_assistant: bool = True) -> str:
+    sid = ctx["sid"]
+    t = int(turn) if isinstance(turn, (int, float)) else int(ctx.get("turn") or 0)
+    if ctx.get("turn") != t:
+        _dsh_live_reset_turn(ctx, t)
+    if ctx.get("seg_id") is None:
+        owner = ctx.get("pending_owner_seq") if ctx.get("turn_has_assistant") else None
+        ctx["seg_id"] = _dsh_segment_id(sid, t, owner)
+        ctx["pending_owner_seq"] = None
+    if mark_assistant:
+        ctx["turn_has_assistant"] = True
+    return ctx["seg_id"]
+
+
+def _dsh_live_handle_durable(ev: dict, ctx: dict, out: list) -> None:
+    """把一条 durable DSH 事件翻译成 App 的 dsh_stream 增量（追加到 out）。"""
+    sid = ctx["sid"]
+    etype = ev.get("type")
+    seq = ev.get("seq")
+    data = ev.get("data") or {}
+    if not isinstance(seq, int) or not isinstance(data, dict):
+        return
+    ctx["last_seq"] = max(int(ctx.get("last_seq", -1)), seq)
+
+    if etype == "turn/start":
+        turn = int(data.get("turn") or 0)
+        if ctx.get("turn") != turn:
+            _dsh_live_reset_turn(ctx, turn)
+        return
+
+    if etype == "step/start":
+        turn = data.get("turn")
+        if isinstance(turn, (int, float)) and ctx.get("turn") != int(turn):
+            _dsh_live_reset_turn(ctx, int(turn))
+        # 注意：step/start 在 user/message 之前，不能在这里先开助手气泡（否则
+        # 占位会跑到用户消息上面）；等 user/message 之后再开。
+        return
+
+    if etype == "user/message":
+        src = data.get("source") or {}
+        if not (isinstance(src, dict) and src.get("kind") == "user"):
+            return
+        text = _dsh_visible_user_text(data)
+        if not text:
+            return
+        out.append({
+            "kind": "user",
+            "seq": seq,
+            "id": f"dsh:{sid}:{seq}",
+            "content": text,
+            "createdAt": _dsh_iso_time(ev),
+        })
+        if ctx.get("turn_has_assistant"):
+            # 本轮已经跑过助手步骤：这条是插话；下一段助手开新气泡。
+            ctx["pending_owner_seq"] = seq
+            ctx["seg_id"] = None
+        return
+
+    if etype == "assistant/message":
+        turn = data.get("turn")
+        seg = _dsh_live_ensure_segment(ctx, turn)
+        msg = data.get("message") or {}
+        blocks = msg.get("content") if isinstance(msg, dict) else []
+        reasoning_parts = []
+        if isinstance(blocks, list):
+            for block in blocks:
+                if isinstance(block, dict) and block.get("type") == "reasoning":
+                    txt = str(block.get("text") or "").strip()
+                    if txt:
+                        reasoning_parts.append(txt)
+        out.append({
+            "kind": "assistant_message",
+            "segmentId": seg,
+            "seq": seq,
+            "turn": turn,
+            "step": data.get("step"),
+            "reasoning": "\n\n".join(reasoning_parts),
+            "text": dsh_sync_text_of_content(blocks) if isinstance(blocks, list) else "",
+            "createdAt": _dsh_iso_time(ev),
+        })
+        return
+
+    if etype == "tool/call":
+        turn = data.get("turn")
+        seg = _dsh_live_ensure_segment(ctx, turn)
+        tool_name, step_line, detail = _dsh_format_tool_call(data)
+        call_id = str(data.get("callId") or "")
+        if call_id:
+            ctx["call_names"][call_id] = tool_name
+        out.append({
+            "kind": "tool_call",
+            "segmentId": seg,
+            "seq": seq,
+            "turn": turn,
+            "step": data.get("step"),
+            "callId": call_id,
+            "tool": tool_name,
+            "stepText": step_line,
+            "detail": detail,
+            "createdAt": _dsh_iso_time(ev),
+        })
+        return
+
+    if etype == "tool/result":
+        turn = data.get("turn")
+        seg = _dsh_live_ensure_segment(ctx, turn)
+        msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+        call_id = str(msg.get("toolCallId") or (msg.get("source") or {}).get("callId") or data.get("callId") or "")
+        tool_name = ctx["call_names"].get(call_id, "工具")
+        step_line, output, status = _dsh_format_tool_result(data, tool_name)
+        out.append({
+            "kind": "tool_result",
+            "segmentId": seg,
+            "seq": seq,
+            "turn": turn,
+            "step": data.get("step"),
+            "callId": call_id,
+            "tool": tool_name,
+            "stepText": step_line,
+            "detail": output,
+            "status": status,
+            "createdAt": _dsh_iso_time(ev),
+        })
+        return
+
+    if etype == "turn/end":
+        reason = data.get("reason") if isinstance(data.get("reason"), dict) else {}
+        kind = str(reason.get("kind") or "completed")
+        status = "completed" if kind == "completed" else ("cancelled" if kind in ("aborted", "cancelled") else "error")
+        out.append({
+            "kind": "turn_end",
+            "turn": data.get("turn"),
+            "segmentId": ctx.get("seg_id") or "",
+            "status": status,
+            "createdAt": _dsh_iso_time(ev),
+        })
+
+
+def _dsh_live_mark_ctx_only(ev: dict, ctx: dict) -> None:
+    """只推进上下文（不发射），用于 snapshot 里 baseline 之前的记录。"""
+    sid = ctx["sid"]
+    etype = ev.get("type")
+    seq = ev.get("seq")
+    data = ev.get("data") or {}
+    if not isinstance(seq, int) or not isinstance(data, dict):
+        return
+    if etype == "turn/start":
+        turn = int(data.get("turn") or 0)
+        if ctx.get("turn") != turn:
+            _dsh_live_reset_turn(ctx, turn)
+        return
+    if etype == "user/message":
+        src = data.get("source") or {}
+        if isinstance(src, dict) and src.get("kind") == "user" and ctx.get("turn_has_assistant"):
+            ctx["pending_owner_seq"] = seq
+            ctx["seg_id"] = None
+        return
+    if etype in ("assistant/message", "tool/call", "tool/result"):
+        _dsh_live_ensure_segment(ctx, data.get("turn"))
+
+
+async def dsh_live_follow_loop(harness_url: str, server_base: str, token: str,
+                               session_id: str, baseline_seq: int, state: dict) -> None:
+    """镜像旁观流：跟在 DSH 的 session/follow 后面，把耗时任务的过程/思考/正文
+    实时发给手机（电脑端 DSH 自己发起的轮次也能看到占位、思考、工具步骤）。
+    """
+    global HAS_WEBSOCKETS
+    if not HAS_WEBSOCKETS:
+        return
+    base = harness_url.rstrip("/")
+    ws_url = base.replace("https://", "wss://").replace("http://", "ws://") + "/api/remote.mux"
+    stream_id = f"lxai-live-{session_id[-12:]}-{int(time.time() * 1000) % 100000}"
+    ctx = _dsh_live_new_ctx(session_id, baseline_seq)
+    pending = []
+    last_flush = time.monotonic()
+    turn_ended_at = None
+    normal_exit = False
+
+    async def flush(force=False):
+        nonlocal last_flush
+        if not pending:
+            return
+        if not force and len(pending) < 16 and (time.monotonic() - last_flush) < 0.08:
+            return
+        batch = pending[:]
+        pending.clear()
+        last_flush = time.monotonic()
+        await dsh_live_post_stream(server_base, token, session_id, batch)
+
+    try:
+        headers = dsh_headers(base, {})
+        headers.pop("Content-Type", None)
+        headers.pop("Accept", None)
+        kwargs = dict(open_timeout=5, ping_interval=20, ping_timeout=15, max_size=16 * 1024 * 1024)
+        try:
+            conn = websockets.connect(ws_url, additional_headers=headers, **kwargs)
+        except TypeError:
+            conn = websockets.connect(ws_url, extra_headers=headers, **kwargs)
+        async with conn as ws:
+            await ws.send(json.dumps({
+                "type": "open",
+                "streamId": stream_id,
+                "endpoint": "session/follow",
+                "payload": {"args": {"request": {
+                    "address": {"kind": "session", "sessionId": session_id},
+                    "assistantStream": True,
+                    "maxMessages": 200,
+                }}},
+            }))
+            while True:
+                await flush()
+                if turn_ended_at is not None and (time.monotonic() - turn_ended_at) >= 2.0:
+                    normal_exit = True
+                    break
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    if turn_ended_at is not None and (time.monotonic() - turn_ended_at) >= 2.0:
+                        normal_exit = True
+                        break
+                    continue
+                if isinstance(raw, (bytes, bytearray)):
+                    raw = raw.decode("utf-8", "replace")
+                try:
+                    frame = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+                ftype = frame.get("type")
+                if ftype == "item":
+                    if frame.get("streamId") != stream_id:
+                        continue
+                    value = frame.get("value") or {}
+                    if not isinstance(value, dict):
+                        continue
+                    vtype = value.get("type")
+                    if vtype == "snapshot":
+                        records = dsh_sync_collect_records(value)
+                        cur = value.get("cursor")
+                        effective_baseline = ctx["last_seq"]
+                        if effective_baseline < 0:
+                            # 没有同步游标（例如桥接刚启动）：只看当前 turn；找不到
+                            # 当前 turn 就只把游标定到最新，不灌历史。
+                            last_turn_seq = None
+                            for rec in records:
+                                if rec.get("type") == "turn/start" and isinstance(rec.get("seq"), int):
+                                    last_turn_seq = rec["seq"]
+                            if last_turn_seq is not None:
+                                effective_baseline = last_turn_seq - 1
+                            elif isinstance(cur, int):
+                                effective_baseline = cur
+                            else:
+                                effective_baseline = -1
+                        # 先无发射地恢复 baseline 之前的 turn/segment 上下文
+                        for rec in records:
+                            rseq = rec.get("seq")
+                            if isinstance(rseq, int) and rseq <= effective_baseline:
+                                _dsh_live_mark_ctx_only(rec, ctx)
+                        for rec in records:
+                            rseq = rec.get("seq")
+                            if isinstance(rseq, int) and rseq > effective_baseline:
+                                _dsh_live_handle_durable(rec, ctx, pending)
+                        # activeAttempt 的 stream 是压缩记录，不回放；但可以续上
+                        # 后续 chunk 的 attemptId → turn/step 映射。
+                        astream = value.get("assistantStream") if isinstance(value.get("assistantStream"), dict) else {}
+                        active = astream.get("activeAttempt") if isinstance(astream.get("activeAttempt"), dict) else None
+                        if active and isinstance(active.get("attemptId"), str):
+                            aturn = int(active.get("turn") or ctx.get("turn") or 0)
+                            astep = int(active.get("step") or 0)
+                            seg = _dsh_live_ensure_segment(ctx, aturn)
+                            ctx["attempts"][active["attemptId"]] = (aturn, astep, seg)
+                            ctx["announced_steps"].add((aturn, astep))
+                            pending.append({
+                                "kind": "step_start", "segmentId": seg,
+                                "turn": aturn, "step": astep,
+                                "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            })
+                        await flush()
+                    elif vtype == "event":
+                        ev = value.get("event")
+                        if isinstance(ev, dict):
+                            _dsh_live_handle_durable(ev, ctx, pending)
+                            if ev.get("type") == "turn/end":
+                                turn_ended_at = time.monotonic()
+                            elif ev.get("type") == "turn/start":
+                                turn_ended_at = None
+                            await flush()
+                    elif vtype == "assistant-stream":
+                        af = value.get("frame") if isinstance(value.get("frame"), dict) else {}
+                        aft = af.get("type")
+                        if aft == "start":
+                            attempt = str(af.get("attemptId") or "")
+                            aturn = int(af.get("turn") or ctx.get("turn") or 0)
+                            astep = int(af.get("step") or 0)
+                            seg = _dsh_live_ensure_segment(ctx, aturn)
+                            if attempt:
+                                ctx["attempts"][attempt] = (aturn, astep, seg)
+                            if (aturn, astep) not in ctx["announced_steps"]:
+                                ctx["announced_steps"].add((aturn, astep))
+                                pending.append({
+                                    "kind": "step_start", "segmentId": seg,
+                                    "turn": aturn, "step": astep,
+                                    "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                })
+                        elif aft == "chunk":
+                            attempt = str(af.get("attemptId") or "")
+                            mapped = ctx["attempts"].get(attempt)
+                            if mapped is not None:
+                                aturn, astep, seg = mapped
+                                chunk = af.get("chunk") if isinstance(af.get("chunk"), dict) else {}
+                                ctype = chunk.get("type")
+                                txt = chunk.get("text")
+                                if isinstance(txt, str) and txt and ctype in ("reasoning-delta", "text-delta"):
+                                    pending.append({
+                                        "kind": "delta",
+                                        "segmentId": seg,
+                                        "turn": aturn,
+                                        "step": astep,
+                                        "channel": "reasoning" if ctype == "reasoning-delta" else "text",
+                                        "text": txt,
+                                    })
+                        elif aft == "end":
+                            ctx["attempts"].pop(str(af.get("attemptId") or ""), None)
+                        await flush()
+                elif ftype in ("end", "error") and frame.get("streamId") == stream_id:
+                    break
+    except asyncio.CancelledError:
+        try:
+            await flush(force=True)
+        except Exception:
+            pass
+        raise
+    except Exception as e:
+        if not normal_exit:
+            print(f"\033[93m[DSH实况] 会话 {session_id[:16]}… 旁观流异常（回退普通同步）: {e!r}\033[0m")
+            _DSH_LIVE_RETRY_AFTER[session_id] = time.time() + 3.0
+    finally:
+        try:
+            await flush(force=True)
+        except Exception:
+            pass
+        cur_last = state["last_seq"].get(session_id, -1)
+        if ctx["last_seq"] > (cur_last if isinstance(cur_last, int) else -1):
+            state["last_seq"][session_id] = ctx["last_seq"]
+        state["was_running"].discard(session_id)
+        _DSH_LIVE_FOLLOWED.discard(session_id)
+        _DSH_LIVE_FOLLOW_TASKS.pop(session_id, None)
+        dsh_sync_request_wake()
+
+
+_DSH_LIVE_RETRY_AFTER = {}
+
+
+def _start_dsh_live_follow(harness_url: str, server_base: str, token: str,
+                           session_id: str, state: dict) -> None:
+    if not HAS_WEBSOCKETS or session_id in _DSH_LIVE_FOLLOWED:
+        return
+    if time.time() < float(_DSH_LIVE_RETRY_AFTER.get(session_id, 0) or 0):
+        return
+    if session_id in state.get("suppress_until", {}):
+        return
+    base_seq = state["last_seq"].get(session_id, -1)
+    _DSH_LIVE_FOLLOWED.add(session_id)
+    task = asyncio.create_task(dsh_live_follow_loop(
+        harness_url, server_base, token, session_id,
+        base_seq if isinstance(base_seq, int) else -1, state,
+    ))
+    _DSH_LIVE_FOLLOW_TASKS[session_id] = task
+
+
+def _stop_dsh_live_follow(session_id: str) -> None:
+    task = _DSH_LIVE_FOLLOW_TASKS.get(session_id)
+    _DSH_LIVE_FOLLOWED.discard(session_id)
+    if task is not None and not task.done():
+        task.cancel()
 
 
 async def dsh_sync_fetch_events(harness_url: str, session_id: str, max_messages: int, before_seq=None):
@@ -3898,6 +4510,22 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
             state["dir_sig"] = new_sig
             state["dir_initialized"] = True
 
+    # ---- 1.5) 正在跑的会话：开一条 session/follow 旁观流，把思考/正文/工具
+    # 实时发给 App（电脑端 DSH 自己发起的轮次也能看到占位和过程）。这条会话
+    # 在有旁观流期间跳过下面的普通增量转发，避免同一轮出两份消息。
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        sid = str(it.get("sessionId") or "").strip()
+        if not sid or it.get("parentSessionId") or it.get("origin") in ("subagent", "side"):
+            continue
+        if not it.get("running"):
+            continue
+        if sid in state["suppress_until"]:
+            continue
+        if sid not in _DSH_LIVE_FOLLOWED:
+            _start_dsh_live_follow(harness_url, server_base, token, sid, state)
+
     # ---- 2) 新消息：实时转发，不落中继 ----
     for it in items:
         if not isinstance(it, dict):
@@ -3911,6 +4539,8 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
             continue
         if sid in state["suppress_until"]:
             continue  # 桥接正在替 App 跑这个会话，等跑完再说
+        if sid in _DSH_LIVE_FOLLOWED:
+            continue  # 正在跑的轮次由 session/follow 旁观流实时转发
         updated = it.get("updatedAt") or 0
         proj = ((it.get("projections") or {}).get("values") or {})
         title = str(proj.get("title") or "未命名")
@@ -4613,7 +5243,10 @@ async def run_bridge_client(args):
                                 hist_limit = max(1, min(200, int(msg.get("limit") or 60)))
                             except Exception:
                                 hist_limit = 60
-                            hist_page = await dsh_sync_fetch_events(hist_url, hist_sid, hist_limit) if hist_sid else None
+                            # 多取一点事件：助手若干步骤会合成一条过程消息，窗口太窄
+                            # 可能从一轮中间截断，看不出插话前后的完整气泡。
+                            hist_fetch_limit = max(200, min(1000, hist_limit * 2))
+                            hist_page = await dsh_sync_fetch_events(hist_url, hist_sid, hist_fetch_limit) if hist_sid else None
                             if hist_page is None:
                                 await ws.send(json.dumps({
                                     "type": "dsh_history_result",

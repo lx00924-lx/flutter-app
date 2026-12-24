@@ -8920,14 +8920,30 @@ if %errorlevel% neq 0 (
       const rawMsgs = Array.isArray(req.body?.messages) ? req.body.messages : [];
       const appSessionId = `dsh:${rawSid}`;
       const messages = rawMsgs
-        .filter((m: any) => m && m.id && m.role && typeof m.content === "string" && m.content.trim() !== "")
-        .map((m: any) => ({
-          id: String(m.id),
-          sessionId: appSessionId,
-          role: m.role === "assistant" ? "assistant" : "user",
-          content: String(m.content),
-          createdAt: m.createdAt || new Date().toISOString(),
-        }));
+        .filter((m: any) =>
+          m && m.id && m.role &&
+          (
+            (typeof m.content === "string" && m.content.trim() !== "") ||
+            (m.agentExecution && typeof m.agentExecution === "object") ||
+            (typeof m.reasoningContent === "string" && m.reasoningContent.trim() !== "")
+          ))
+        .map((m: any) => {
+          const out: any = {
+            id: String(m.id),
+            sessionId: appSessionId,
+            role: m.role === "assistant" ? "assistant" : "user",
+            content: typeof m.content === "string" ? String(m.content) : "",
+            createdAt: m.createdAt || new Date().toISOString(),
+          };
+          // 镜像会话的助手过程消息：带思考/行动时间线一起转发，App 才能渲染
+          // 与 App 发起任务同款的「深度思考 / 执行步骤 / 正文」气泡。
+          if (typeof m.reasoningContent === "string" && m.reasoningContent) out.reasoningContent = m.reasoningContent;
+          if (m.isAgentMode === true) out.isAgentMode = true;
+          if (typeof m.status === "string") out.status = m.status;
+          if (m.agentExecution && typeof m.agentExecution === "object") out.agentExecution = m.agentExecution;
+          if (Array.isArray(m.dshEventSeqs)) out.dshEventSeqs = m.dshEventSeqs;
+          return out;
+        });
       // 只做实时转发，不写任何表。App 不在线/断网时这条广播会丢，下次点开会话时按需补拉。
       if (messages.length > 0) {
         io.to(`user_${owner}`).emit("dsh_messages", { userId: owner, sessionId: appSessionId, messages });
@@ -8936,6 +8952,35 @@ if %errorlevel% neq 0 (
     } catch (err: any) {
       console.error("[DSH Live] 失败:", err?.message ?? err);
       res.status(500).json({ error: "Failed to forward DSH messages" });
+    }
+  });
+
+  // DSH 镜像会话实时过程帧：电脑端 DSH 自己发起的轮次（以及被 DSH 接管的排队/
+  // 插话轮次）由桥接的 session/follow 旁观流转发到这里，只广播给在线设备、不落库。
+  app.post("/api/agent/dsh-stream", async (req, res) => {
+    try {
+      const cleanToken = (req.body?.token || "").toString().trim();
+      if (!isPlausibleAgentToken(cleanToken)) {
+        return res.status(401).json({ error: "无效或缺失的 Agent Token" });
+      }
+      const owner = await resolveTokenOwnerUserId(cleanToken);
+      if (!owner) return res.status(403).json({ error: "Token 未绑定任何账号" });
+      let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
+      const events = Array.isArray(req.body?.events) ? req.body.events.slice(0, 160) : [];
+      if (!rawSid || events.length === 0) {
+        return res.status(400).json({ error: "缺少 sessionId 或 events" });
+      }
+      const appSessionId = `dsh:${rawSid}`;
+      io.to(`user_${owner}`).emit("dsh_stream", {
+        userId: owner,
+        sessionId: appSessionId,
+        events,
+      });
+      res.json({ success: true, forwarded: events.length });
+    } catch (err: any) {
+      console.error("[DSH Stream] 失败:", err?.message ?? err);
+      res.status(500).json({ error: "Failed to forward DSH stream events" });
     }
   });
 
