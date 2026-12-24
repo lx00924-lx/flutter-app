@@ -61,32 +61,73 @@ class LocationService {
     }
   }
 
-  /// 取一次当前位置：先高精度（10s），超时/失败再退到中等精度（8s）。
-  /// 两者都失败且最近 5 分钟有系统缓存位置时，才用缓存位置兜底。
+  /// 系统定位给回来的位置最多允许多旧。Fused 在没有新定位时会立刻回吐
+  /// 几天前的缓存位置（getCurrentPosition 收到第一条就返回），不筛掉就会
+  /// 把旧坐标当成刚定位到的地方上报。
+  static const Duration _maxFixAge = Duration(minutes: 2);
+
+  bool _isFresh(Position p) {
+    final age = DateTime.now().difference(p.timestamp);
+    // 时钟比服务器快时 age 为负，仍算新鲜。
+    return age <= _maxFixAge;
+  }
+
+  /// 等第一条**新鲜**的位置。只监听位置流、不直接拿缓存：
+  /// 缓存位置会先被过滤掉，一直等到真正的新定位或超时。
+  Future<Position> _waitFreshPosition(LocationAccuracy accuracy, Duration limit) async {
+    final completer = Completer<Position>();
+    StreamSubscription<Position>? sub;
+    final timer = Timer(limit, () {
+      if (!completer.isCompleted) {
+        completer.completeError(const LocationUnavailableException('failed'));
+      }
+    });
+    try {
+      sub = Geolocator.getPositionStream(
+        locationSettings: LocationSettings(accuracy: accuracy, timeLimit: limit),
+      ).listen(
+        (p) {
+          if (_isFresh(p) && !completer.isCompleted) {
+            completer.complete(p);
+          }
+        },
+        onError: (Object e, StackTrace st) {
+          if (!completer.isCompleted) completer.completeError(e, st);
+        },
+      );
+      return await completer.future;
+    } finally {
+      timer.cancel();
+      try {
+        await sub?.cancel();
+      } catch (_) {
+        // ignore
+      }
+    }
+  }
+
+  /// 取一次当前位置：先高精度等 20 秒，再退到中等精度等 15 秒；
+  /// 每次只接受 2 分钟内的新定位，系统缓存的旧位置不算数。
+  /// 两者都失败且最近 2 分钟有系统缓存位置时，才用缓存位置兜底。
   Future<Position> getCurrentPosition() async {
     if (!await isServiceEnabled()) {
       throw const LocationUnavailableException('service_disabled');
     }
-    Future<Position> attempt(LocationAccuracy acc, Duration limit) {
-      return Geolocator.getCurrentPosition(
-        locationSettings: LocationSettings(accuracy: acc, timeLimit: limit),
-      );
-    }
-
     try {
-      return await attempt(LocationAccuracy.high, const Duration(seconds: 10));
+      return await _waitFreshPosition(
+          LocationAccuracy.high, const Duration(seconds: 20));
     } catch (_) {
       // 继续试中等精度
     }
     try {
-      return await attempt(LocationAccuracy.medium, const Duration(seconds: 8));
+      return await _waitFreshPosition(
+          LocationAccuracy.medium, const Duration(seconds: 15));
     } catch (_) {
-      // 继续试缓存
+      // 继续试最近缓存（只接受新鲜的）
     }
     try {
       final last = await Geolocator.getLastKnownPosition();
-      if (last != null &&
-          DateTime.now().difference(last.timestamp) <= const Duration(minutes: 5)) {
+      if (last != null && _isFresh(last)) {
         return last;
       }
     } catch (_) {
