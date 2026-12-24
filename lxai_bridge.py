@@ -2360,10 +2360,19 @@ async def execute_dsh_sse_stream(
         if final_content and not is_html_content(final_content):
             return True, final_content
 
+        # ⚠️ 2026-12-24：**绝不能把思考过程当成正式回答回传**。
+        # 长任务时 SSE 可能在思考阶段就断开（正文事件还没到），以前这里用
+        # `【思考过程】\n...` 兜底当结果，手机 App 就会把模型的英文思考过程
+        # 显示成助手回复，而电脑端 DSH 里其实有正式回答。思考过程已经通过
+        # on_step_callback(..., 'thinking') 作为过程步骤展示；没有正文就明确报错。
         if accumulated_reasoning:
-            fallback_res = "".join(accumulated_reasoning).strip()
-            if fallback_res:
-                return True, f"【思考过程】\n{fallback_res}"
+            await on_step_callback(
+                "⚠️ 本轮只收到思考过程，没有收到正式回答（可能是长任务期间流式连接中断）"
+            )
+            return False, (
+                "❌ 本轮没有收到正式回答：只收到了思考/工具过程，可能是长任务期间流式连接中断。\n"
+                "   任务可能仍在电脑端继续执行，请稍后到电脑端 DSH 查看结果，或重新发送。"
+            )
 
     return False, None
 
@@ -2787,6 +2796,11 @@ async def execute_local_harness(
         if sse_ok and sse_out and not is_html_content(sse_out):
             await on_step_callback("✅ [3/3] 本地 Agent 宿主智能体已完成本轮所有操作，正在向 App 调度中心回传结果...")
             return True, str(sse_out)
+        if sse_out and not sse_ok:
+            # execute_dsh_sse_stream 已经给出了明确原因（例如宿主拒绝、只有思考没有正文），
+            # 直接把它透出去，别再套用下面那句误导性的「没有受理本轮任务」。
+            await on_step_callback(str(sse_out))
+            return False, str(sse_out)
         # ⚠️ 不降级（2026-10-25 用户决定）：SSE 是唯一正确的执行通道
         #    （POST /v1/agent/prompt/stream，由 dsh-app-bridge 插件提供，已实测连通）。
         #    原先后面那条降级链（3081 适配器 / /v1/chat/completions / /api/chat）对
