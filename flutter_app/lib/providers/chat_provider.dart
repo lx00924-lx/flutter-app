@@ -2262,6 +2262,12 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
     local.status = incoming.status;
     local.isStreaming = false;
+    if (incoming.status == 'completed' &&
+        local.content.contains('已被新消息打断')) {
+      local.content = local.content
+          .replaceAll(RegExp(r'\n\n\*（已被新消息打断）\*'), '')
+          .trim();
+    }
     final createdAtDiff =
         local.createdAt.difference(incoming.createdAt).inMilliseconds.abs();
     if (createdAtDiff < 5000) {
