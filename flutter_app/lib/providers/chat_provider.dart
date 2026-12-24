@@ -2301,8 +2301,8 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       changed = true;
     }
 
-    final incomingTimeline = incoming.agentExecution?.timeline ?? const [];
-    final existingTimeline = local.agentExecution?.timeline ?? const [];
+    final incomingTimeline = incoming.agentExecution?.timeline ?? const <Map<String, dynamic>>[];
+    final existingTimeline = local.agentExecution?.timeline ?? const <Map<String, dynamic>>[];
     if (incomingTimeline.length > existingTimeline.length) {
       local.agentExecution = incoming.agentExecution;
       changed = true;
