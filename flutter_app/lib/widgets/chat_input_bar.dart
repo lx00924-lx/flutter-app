@@ -1232,7 +1232,9 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
                             const Icon(Icons.playlist_add_rounded, size: 15, color: Color(0xFF0284C7)),
                             const SizedBox(width: 6),
                             Text(
-                              '排队中 ${chat.queuedCount} 条 · 本轮结束后自动发送',
+                              chat.queuedIsDsh
+                                  ? '排队消息 ${chat.queuedCount} 条 · 点「发送」即插话'
+                                  : '排队中 ${chat.queuedCount} 条 · 本轮结束后自动发送',
                               style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                             ),
                             const Spacer(),
@@ -1254,7 +1256,10 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
                             children: [
                               Expanded(
                                 child: Text(
-                                  q.text.isEmpty ? '（附件）' : q.text.replaceAll('\n', ' '),
+                                  q.text.isEmpty
+                                      ? '（附件）'
+                                      : '${q.isDshQueue && q.placement == 'steering' ? '插话中 · ' : ''}'
+                                          '${q.text.replaceAll('\n', ' ')}',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
@@ -1263,6 +1268,38 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
                                   ),
                                 ),
                               ),
+                              if (q.isDshQueue && q.placement != 'steering')
+                                InkWell(
+                                  onTap: () async {
+                                    final ok = await chat.steerQueued(q.id);
+                                    if (!ok && context.mounted) {
+                                      ScaffoldMessenger.of(context)
+                                        ..clearSnackBars()
+                                        ..showSnackBar(const SnackBar(
+                                          content: Text('这一轮已经结束或消息已被处理，排队状态已刷新'),
+                                          duration: Duration(seconds: 2),
+                                        ));
+                                    }
+                                  },
+                                  child: const Padding(
+                                    padding: EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(Icons.send_rounded, size: 13, color: Color(0xFF0284C7)),
+                                        SizedBox(width: 2),
+                                        Text(
+                                          '发送',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                            color: Color(0xFF0284C7),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
                               InkWell(
                                 onTap: () => chat.withdrawQueued(q.id),
                                 child: Padding(

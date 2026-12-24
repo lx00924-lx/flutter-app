@@ -3531,6 +3531,15 @@ def dsh_sync_messages_from_events(session_id: str, events: list) -> list:
             src = data.get("source") or {}
             if isinstance(src, dict) and src.get("kind") == "user":
                 text = dsh_sync_text_of_content(data.get("content"))
+                # 纯图片/附件消息没有文字块：以前这里 text 为空会被整条丢掉，
+                # App 上只剩助手的回答、看不到用户发过图片。给一个占位正文，
+                # 让镜像会话里至少出现用户气泡（真实图片仍可在电脑端查看）。
+                if not text:
+                    blocks = data.get("content")
+                    if isinstance(blocks, list) and any(
+                        isinstance(b, dict) and b.get("type") != "text" for b in blocks
+                    ):
+                        text = "（图片）"
                 role = "user"
         elif etype == "assistant/message":
             msg = data.get("message") or {}
@@ -3566,6 +3575,136 @@ async def dsh_sync_fetch_events(harness_url: str, session_id: str, max_messages:
     if not ok or not isinstance(val, dict):
         return None
     return val
+
+
+def _dsh_queue_items(raw_queue) -> list:
+    """把 DSH session/state 的 inbox 队列规整成 App 能直接渲染的形状。
+
+    只保留用户可见的 queued / steering 项；placement=context 是系统注入的
+    上下文消息，不当作排队消息显示。
+    """
+    items = []
+    if not isinstance(raw_queue, list):
+        return items
+    for item in raw_queue:
+        if not isinstance(item, dict):
+            continue
+        placement = str(item.get("placement") or "")
+        if placement == "context":
+            continue
+        rpc_id = str(item.get("rpcId") or "")
+        # 只把客户端用户消息（session/prompt 入队，带 rpcId）暴露给 App 的排队条；
+        # 插件定时器（日记提醒等）用 agent.followup 塞进来的系统消息没有 rpcId，
+        # 不应当成用户排队消息显示、更不能被当成“可插话”的用户输入。
+        if not rpc_id:
+            continue
+        content = item.get("content")
+        items.append({
+            "id": str(item.get("id") or ""),
+            "placement": placement,
+            "rpcId": rpc_id,
+            "content": content if isinstance(content, list) else [],
+        })
+    return items
+
+
+async def dsh_session_state_snapshot(harness_url: str, session_id: str, timeout: float = 8.0):
+    """直接读 DSH 0.3 的 session/state（HTTP unary Remote RPC）。
+
+    返回 (ok, state_or_error)。state 含 running / queue，用来让 App 显示与
+    DSH 网页一致的排队消息列表。不依赖 app-bridge 插件，因此插件无需重启。
+    """
+    ok, val = await dsh_remote_rpc(
+        harness_url,
+        "session/state",
+        {"request": {"sessionId": session_id}},
+        timeout=timeout,
+    )
+    if not ok:
+        return False, str(val)
+    if not isinstance(val, dict):
+        return False, "session/state 返回格式异常"
+    return True, {
+        "sessionId": session_id,
+        "cursor": val.get("cursor"),
+        "active": bool(val.get("active")),
+        "running": bool(val.get("running")),
+        "queue": _dsh_queue_items(val.get("queue")),
+        "pendingInput": val.get("pendingInput") or [],
+    }
+
+
+def _dsh_prompt_blocks(prompt: str, images) -> list:
+    """构造 session/prompt 的 content 块。纯图片消息不塞空 text 块。"""
+    content = []
+    text = str(prompt or "")
+    if text.strip():
+        content.append({"type": "text", "text": text})
+    if isinstance(images, list):
+        for item in images:
+            if not isinstance(item, dict):
+                continue
+            data = str(item.get("data") or "").strip()
+            media = str(item.get("mediaType") or item.get("media_type") or "").strip().lower()
+            if not data or media not in ("image/png", "image/jpeg", "image/webp"):
+                continue
+            block = {"type": "image", "mediaType": media, "data": data}
+            name = item.get("name")
+            if isinstance(name, str) and name.strip():
+                block["name"] = name.strip()
+            content.append(block)
+    return content
+
+
+async def dsh_prompt_direct(harness_url: str, session_id: str, prompt: str, images, mode: str = "queue", timeout: float = 20.0):
+    """直接调 DSH session/prompt 入队/插话。
+
+    mode=queue → agent.followup（下一条排队消息）；mode=steer → agent.steer
+    （当前 running turn 的下一步边界注入）。返回 (ok, value_or_error)。
+    """
+    content = _dsh_prompt_blocks(prompt, images)
+    if not content:
+        return False, "缺少 prompt 或图片"
+    actual_mode = "steer" if str(mode or "").strip().lower() == "steer" else "queue"
+    request = {
+        "requestId": str(uuid.uuid4()),
+        "sessionId": session_id,
+        "mode": actual_mode,
+        "content": content,
+    }
+    ok, val = await dsh_remote_rpc(
+        harness_url,
+        "session/prompt",
+        {"request": request},
+        timeout=timeout,
+    )
+    if not ok:
+        return False, str(val)
+    return True, val if isinstance(val, dict) else {"accepted": True}
+
+
+async def dsh_update_queue_direct(harness_url: str, session_id: str, item_id: str, action, timeout: float = 10.0):
+    """调 DSH session/updateQueue；返回 (ok, value_or_error, error_code)。"""
+    if not isinstance(action, dict):
+        return False, "无效的队列操作", "gateway/bad-request"
+    kind = str(action.get("kind") or "")
+    if kind not in ("steer", "remove", "edit"):
+        return False, f"不支持的队列操作: {kind}", "gateway/bad-request"
+    ok, val = await dsh_remote_rpc(
+        harness_url,
+        "session/updateQueue",
+        {"request": {"sessionId": session_id, "itemId": item_id, "action": action}},
+        timeout=timeout,
+    )
+    if ok:
+        return True, val if isinstance(val, dict) else {"accepted": True}, ""
+    err = str(val)
+    code = ""
+    if ":" in err:
+        cand = err.split(":", 1)[0].strip()
+        if "/" in cand:
+            code = cand
+    return False, err, code
 
 
 def dsh_sync_collect_records(page: dict) -> list:
@@ -4405,6 +4544,82 @@ async def run_bridge_client(args):
                                     "success": True,
                                     "messages": hist_msgs[-hist_limit:],
                                 }))
+                            continue
+
+                        if mtype == "dsh_queue_state":
+                            st_task_id = msg.get("taskId")
+                            st_sid = str(msg.get("sessionId") or "").strip()
+                            st_url = msg.get("harnessUrl", args.harness_url)
+                            st_ok, st_val = await dsh_session_state_snapshot(st_url, st_sid) if st_sid else (False, "缺少 sessionId")
+                            await ws.send(json.dumps({
+                                "type": "dsh_queue_state_result",
+                                "taskId": st_task_id,
+                                "sessionId": st_sid,
+                                "success": bool(st_ok),
+                                "state": st_val if st_ok else None,
+                                "error": "" if st_ok else str(st_val),
+                            }))
+                            continue
+
+                        if mtype == "dsh_prompt":
+                            p_task_id = msg.get("taskId")
+                            p_sid = str(msg.get("sessionId") or "").strip()
+                            p_url = msg.get("harnessUrl", args.harness_url)
+                            p_mode = str(msg.get("mode") or "queue").strip().lower()
+                            p_prompt = str(msg.get("prompt") or "")
+                            p_images = msg.get("images") or []
+                            if p_sid:
+                                p_ok, p_val = await dsh_prompt_direct(p_url, p_sid, p_prompt, p_images, mode=p_mode)
+                            else:
+                                p_ok, p_val = False, "缺少 sessionId"
+                            p_state = None
+                            p_state_err = ""
+                            if p_ok:
+                                s_ok, s_val = await dsh_session_state_snapshot(p_url, p_sid)
+                                if s_ok:
+                                    p_state = s_val
+                                else:
+                                    p_state_err = str(s_val)
+                            await ws.send(json.dumps({
+                                "type": "dsh_prompt_result",
+                                "taskId": p_task_id,
+                                "sessionId": p_sid,
+                                "success": bool(p_ok),
+                                "state": p_state,
+                                "error": "" if p_ok else str(p_val),
+                                "stateError": p_state_err,
+                            }))
+                            continue
+
+                        if mtype == "dsh_queue_action":
+                            q_task_id = msg.get("taskId")
+                            q_sid = str(msg.get("sessionId") or "").strip()
+                            q_item_id = str(msg.get("itemId") or "").strip()
+                            q_action = msg.get("action")
+                            q_url = msg.get("harnessUrl", args.harness_url)
+                            if q_sid and q_item_id:
+                                q_ok, q_val, q_code = await dsh_update_queue_direct(q_url, q_sid, q_item_id, q_action)
+                            else:
+                                q_ok, q_val, q_code = False, "缺少 sessionId 或 itemId", "gateway/bad-request"
+                            q_state = None
+                            q_state_err = ""
+                            if q_sid:
+                                s_ok, s_val = await dsh_session_state_snapshot(q_url, q_sid)
+                                if s_ok:
+                                    q_state = s_val
+                                else:
+                                    q_state_err = str(s_val)
+                            await ws.send(json.dumps({
+                                "type": "dsh_queue_action_result",
+                                "taskId": q_task_id,
+                                "sessionId": q_sid,
+                                "itemId": q_item_id,
+                                "success": bool(q_ok),
+                                "state": q_state,
+                                "error": "" if q_ok else str(q_val),
+                                "code": q_code,
+                                "stateError": q_state_err,
+                            }))
                             continue
 
                         if mtype == "create_session":

@@ -8976,6 +8976,192 @@ if %errorlevel% neq 0 (
     }
   });
 
+  // DSH 镜像会话的实时 Inbox（排队 / 插话）状态：直接问电脑端 DSH 的 session/state。
+  // 中继只转发，不落库；App 用来显示和 DSH 网页一致的「排队消息」列表。
+  app.post("/api/agent/dsh-queue-state", async (req, res) => {
+    try {
+      const userId = String(req.body?.userId || "").trim();
+      const token = String(req.body?.token || "").trim();
+      let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
+      if (!userId || !rawSid) return res.status(400).json({ error: "缺少 userId 或 sessionId" });
+      if (!(await verifyUserIdentity(req, res, userId, "读取 DSH 队列状态"))) return;
+      if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
+      const owner = await resolveTokenOwnerUserId(token);
+      if (owner !== userId) return res.status(403).json({ error: "该桥接不属于当前账号" });
+      const agent = connectedAgents.get(token);
+      const ws = agent?.ws;
+      if (!agent || !ws || ws.readyState !== WSWebSocket.OPEN) {
+        return res.status(503).json({ error: "电脑端桥接未在线，暂时读不到 DSH 队列" });
+      }
+      const taskId = `dsh_queue_state_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      ws.send(JSON.stringify({ type: "dsh_queue_state", taskId, sessionId: rawSid }));
+      const result = await new Promise<any>((resolve) => {
+        const timer = setTimeout(() => {
+          ws.off("message", listener);
+          resolve({ success: false, error: "电脑端读取队列超时" });
+        }, 10000);
+        const listener = (raw: any) => {
+          try {
+            const msg = JSON.parse(raw.toString());
+            if (msg.type === "dsh_queue_state_result" && msg.taskId === taskId) {
+              clearTimeout(timer);
+              ws.off("message", listener);
+              resolve(msg);
+            }
+          } catch {}
+        };
+        ws.on("message", listener);
+      });
+      if (result?.success !== true || !result?.state) {
+        return res.status(502).json({ error: result?.error || "电脑端未能读取 DSH 队列状态" });
+      }
+      return res.json({ success: true, state: result.state });
+    } catch (err: any) {
+      console.error("[DSH Queue State] 失败:", err?.message ?? err);
+      return res.status(500).json({ error: "Failed to read DSH queue state" });
+    }
+  });
+
+  // DSH 镜像会话发消息：直接调电脑端 DSH 的 session/prompt（mode=queue|steer）。
+  // 不经过 App 本地 Agent 流式任务，这样 DSH 自己的排队/插话/原助手消息继续都由
+  // DSH 会话状态机负责，电脑网页和 App 看到的是同一份队列。
+  app.post("/api/agent/dsh-prompt", async (req, res) => {
+    try {
+      const userId = String(req.body?.userId || "").trim();
+      const token = String(req.body?.token || "").trim();
+      let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
+      const prompt = String(req.body?.prompt || "");
+      const images = Array.isArray(req.body?.images) ? req.body.images : [];
+      const mode = String(req.body?.mode || "queue").trim().toLowerCase() === "steer" ? "steer" : "queue";
+      if (!userId || !rawSid) return res.status(400).json({ error: "缺少 userId 或 sessionId" });
+      if (prompt.trim().length === 0 && images.length === 0) {
+        return res.status(400).json({ error: "消息不能为空（需要文字或图片）" });
+      }
+      if (!(await verifyUserIdentity(req, res, userId, "向 DSH 会话发送消息"))) return;
+      if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
+      const owner = await resolveTokenOwnerUserId(token);
+      if (owner !== userId) return res.status(403).json({ error: "该桥接不属于当前账号" });
+      const agent = connectedAgents.get(token);
+      const ws = agent?.ws;
+      if (!agent || !ws || ws.readyState !== WSWebSocket.OPEN) {
+        return res.status(503).json({ error: "电脑端桥接未在线，暂时不能发送" });
+      }
+      const taskId = `dsh_prompt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      ws.send(JSON.stringify({
+        type: "dsh_prompt",
+        taskId,
+        sessionId: rawSid,
+        prompt,
+        images: images.slice(0, 12),
+        mode,
+      }));
+      const result = await new Promise<any>((resolve) => {
+        const timer = setTimeout(() => {
+          ws.off("message", listener);
+          resolve({ success: false, error: "电脑端处理消息超时" });
+        }, 20000);
+        const listener = (raw: any) => {
+          try {
+            const msg = JSON.parse(raw.toString());
+            if (msg.type === "dsh_prompt_result" && msg.taskId === taskId) {
+              clearTimeout(timer);
+              ws.off("message", listener);
+              resolve(msg);
+            }
+          } catch {}
+        };
+        ws.on("message", listener);
+      });
+      if (result?.success !== true) {
+        return res.status(200).json({
+          success: false,
+          error: result?.error || "电脑端未能接收这条消息",
+          code: result?.code || "",
+          state: result?.state || null,
+        });
+      }
+      return res.json({ success: true, mode, state: result?.state || null });
+    } catch (err: any) {
+      console.error("[DSH Prompt] 失败:", err?.message ?? err);
+      return res.status(500).json({ error: "Failed to send DSH prompt" });
+    }
+  });
+
+  // DSH 排队消息操作：steer（插话发送）/ remove / edit，走 session/updateQueue。
+  app.post("/api/agent/dsh-queue-action", async (req, res) => {
+    try {
+      const userId = String(req.body?.userId || "").trim();
+      const token = String(req.body?.token || "").trim();
+      let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
+      const itemId = String(req.body?.itemId || "").trim();
+      const rawAction = req.body?.action;
+      const kind = String(rawAction?.kind || "");
+      if (!userId || !rawSid || !itemId) return res.status(400).json({ error: "缺少 userId、sessionId 或 itemId" });
+      if (!["steer", "remove", "edit"].includes(kind)) return res.status(400).json({ error: "不支持的队列操作" });
+      let action: any = { kind };
+      if (kind === "edit") {
+        const blocks = Array.isArray(rawAction?.content)
+          ? rawAction.content
+              .filter((b: any) => b && b.type === "text" && typeof b.text === "string")
+              .map((b: any) => ({ type: "text", text: b.text }))
+          : [];
+        if (blocks.length === 0 || blocks.map((b: any) => b.text).join("").trim().length === 0) {
+          return res.status(400).json({ error: "编辑内容不能为空" });
+        }
+        action = { kind, content: blocks };
+      }
+      if (!(await verifyUserIdentity(req, res, userId, "修改 DSH 排队消息"))) return;
+      if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
+      const owner = await resolveTokenOwnerUserId(token);
+      if (owner !== userId) return res.status(403).json({ error: "该桥接不属于当前账号" });
+      const agent = connectedAgents.get(token);
+      const ws = agent?.ws;
+      if (!agent || !ws || ws.readyState !== WSWebSocket.OPEN) {
+        return res.status(503).json({ error: "电脑端桥接未在线，暂时不能操作排队消息" });
+      }
+      const taskId = `dsh_queue_action_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      ws.send(JSON.stringify({
+        type: "dsh_queue_action",
+        taskId,
+        sessionId: rawSid,
+        itemId,
+        action,
+      }));
+      const result = await new Promise<any>((resolve) => {
+        const timer = setTimeout(() => {
+          ws.off("message", listener);
+          resolve({ success: false, error: "电脑端处理队列操作超时" });
+        }, 15000);
+        const listener = (raw: any) => {
+          try {
+            const msg = JSON.parse(raw.toString());
+            if (msg.type === "dsh_queue_action_result" && msg.taskId === taskId) {
+              clearTimeout(timer);
+              ws.off("message", listener);
+              resolve(msg);
+            }
+          } catch {}
+        };
+        ws.on("message", listener);
+      });
+      if (result?.success !== true) {
+        return res.status(200).json({
+          success: false,
+          error: result?.error || "电脑端未能完成队列操作",
+          code: result?.code || "",
+          state: result?.state || null,
+        });
+      }
+      return res.json({ success: true, state: result?.state || null });
+    } catch (err: any) {
+      console.error("[DSH Queue Action] 失败:", err?.message ?? err);
+      return res.status(500).json({ error: "Failed to update DSH queue item" });
+    }
+  });
+
   // App 上点「归档 / 取消归档」：转发给电脑端 DSH 执行（workspace/archiveSession / unarchiveSession），
   // 成功后同步更新中继里该会话目录行的 archived，再通知各设备对账。
   app.post("/api/agent/dsh-archive-session", async (req, res) => {

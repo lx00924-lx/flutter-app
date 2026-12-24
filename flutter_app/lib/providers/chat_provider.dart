@@ -33,6 +33,10 @@ class QueuedMessage {
   /// 与 attachments 同理分工：那份随消息落库上云，这份只在真正发出时交给宿主。
   final List<Map<String, dynamic>> dshImages;
   final DateTime createdAt;
+  /// 是否来自 DSH 会话自己的 Inbox（排队消息由 DSH 管理，可点击发送=插话）。
+  final bool isDshQueue;
+  /// DSH inbox 位置：queued（排队）/ steering（已插话、待下一步注入）。
+  final String placement;
 
   const QueuedMessage({
     required this.id,
@@ -40,6 +44,8 @@ class QueuedMessage {
     this.attachments = const [],
     this.dshImages = const [],
     required this.createdAt,
+    this.isDshQueue = false,
+    this.placement = '',
   });
 }
 
@@ -707,11 +713,20 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// 排队中等待自动发送的消息
   final List<QueuedMessage> _queue = [];
 
+  /// DSH 镜像会话的 Inbox（由电脑端 DSH session/state 返回）：
+  /// next-turn=queued、next-step=steering。只有当前打开的是 DSH 镜像会话且
+  /// App 本地没有在生成时才展示这一份；普通会话仍用上面的本地 _queue。
+  List<QueuedMessage> _dshQueueMessages = [];
+  bool _dshMirrorRunning = false;
+  bool _dshQueueFetching = false;
+  Timer? _dshQueueTimer;
+
   Timer? _periodicSyncTimer;
 
   ChatProvider(this.settingsProvider) {
     _storage.cleanOrphanData().then((_) => loadSessions());
     _startPeriodicSync();
+    _startDshQueuePolling();
     // 前台/后台切换要监听：Android 在 App 切到后台时会**冻结 Flutter 的 Timer**，
     // 那段时间一轮同步都不会跑。等用户切回来，计时器才恢复，而且还要再等一个
     // 周期 —— 表现就是「改完名放下手机，要等下次打开 App 才看到新名字」。
@@ -745,6 +760,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       } else {
         _silentSyncFromServer();
       }
+      unawaited(refreshDshMirrorQueueState());
     }
   }
 
@@ -913,6 +929,17 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     });
   }
 
+  /// DSH 镜像会话轮询自己的 Inbox 状态（排队消息 / running）。
+  /// 只查当前打开的镜像会话，2 秒一次；切到普通会话时回调里直接返回，不发请求。
+  void _startDshQueuePolling() {
+    _dshQueueTimer?.cancel();
+    _dshQueueTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.paused) return;
+      if (!_currentIsDshMirror) return;
+      unawaited(refreshDshMirrorQueueState());
+    });
+  }
+
   /// 重新弹出挂起中的选择框 / 审批通知（幂等：同一个 id 只是刷新）。
   void _refreshPendingNotifications() {
     final question = _pendingQuestion;
@@ -946,6 +973,8 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     _isDisposed = true;
     _periodicSyncTimer?.cancel();
     _periodicSyncTimer = null;
+    _dshQueueTimer?.cancel();
+    _dshQueueTimer = null;
     // 2026-12-01 补：原来只取消了 `_periodicSyncTimer`，另外两个资源漏了 ——
     // ① `_uiFlushTimer`：流式增量的 50ms 合并定时器，它的回调会
     //    `notifyListeners()`（见 `_notifyThrottled`）。不取消的话，
@@ -1010,9 +1039,21 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// 现在插话是否安全：非执行阶段都可以（纯 API 对话、或已经在润色）。
   bool get canInterject => !_isGenerating || _turnPhase != TurnPhase.executing;
 
-  /// 排队中的消息
-  List<QueuedMessage> get queuedMessages => List.unmodifiable(_queue);
-  int get queuedCount => _queue.length;
+  bool get _currentIsDshMirror => _isDshMirrorSession(_currentSession?.id);
+
+  /// 当前打开的会话是不是 DSH 镜像会话（给输入栏决定是否跳过本地插话弹窗用）。
+  bool get isCurrentSessionDshMirror => _currentIsDshMirror;
+
+  /// 电脑端 DSH 当前会话是否正在跑一轮（App 本地没在等 SSE 时也能知道）。
+  bool get isDshMirrorRunning => _currentIsDshMirror && _dshMirrorRunning;
+
+  /// 当前展示的排队列表是不是 DSH 自己的 Inbox（而不是 App 本地队列）。
+  bool get queuedIsDsh => _currentIsDshMirror && !_isGenerating;
+
+  /// 排队中的消息：DSH 镜像会话直接显示 DSH Inbox，其它情况用本地队列。
+  List<QueuedMessage> get queuedMessages =>
+      queuedIsDsh ? List.unmodifiable(_dshQueueMessages) : List.unmodifiable(_queue);
+  int get queuedCount => queuedMessages.length;
 
   /// 加入排队：当前这轮结束后自动发出
   void enqueueMessage(
@@ -1024,6 +1065,16 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     final atts = attachments ?? const <String>[];
     final imgs = dshImages ?? const <Map<String, dynamic>>[];
     if (t.isEmpty && atts.isEmpty && imgs.isEmpty) return;
+    if (_currentIsDshMirror && !_isGenerating) {
+      // DSH 镜像会话的排队走 DSH 自己的 Inbox（mode=queue），不再留在本地队列。
+      final sid = _currentSession!.id.substring(4);
+      unawaited(_enqueueDshMirrorMessage(
+        sessionId: sid,
+        prompt: t,
+        dshImages: imgs,
+      ).catchError((e) => debugPrint('[ChatProvider] DSH 排队失败: $e')));
+      return;
+    }
     _queue.add(QueuedMessage(
       id: const Uuid().v4(),
       text: t,
@@ -1036,14 +1087,196 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   /// 撤回一条排队消息
   void withdrawQueued(String id) {
+    if (queuedIsDsh && _dshQueueMessages.any((q) => q.id == id)) {
+      unawaited(_removeDshQueueItem(id));
+      return;
+    }
     _queue.removeWhere((q) => q.id == id);
     notifyListeners();
   }
 
   /// 清空排队
   void clearQueue() {
+    if (queuedIsDsh) {
+      unawaited(_clearDshQueue());
+      return;
+    }
     _queue.clear();
     notifyListeners();
+  }
+
+  /// 点 DSH 排队消息的「发送」= 插话发送（session/updateQueue action=steer）。
+  /// 返回 false 表示这一轮刚好已经结束 / 消息已被认领，队列状态已刷新。
+  Future<bool> steerQueued(String id) async {
+    final curId = _currentSession?.id;
+    if (!_isDshMirrorSession(curId)) return false;
+    final token = settingsProvider.settings.harnessToken.trim();
+    if (token.isEmpty) return false;
+    final res = await SyncService.instance.dshQueueAction(
+      userId: settingsProvider.syncUserId,
+      token: token,
+      sessionId: curId!.substring(4),
+      itemId: id,
+      action: {'kind': 'steer'},
+      clientSessionId: settingsProvider.clientSessionId,
+    );
+    if (res['state'] is Map && (res['state'] as Map).isNotEmpty) {
+      _applyDshQueueState(Map<String, dynamic>.from(res['state'] as Map));
+    } else {
+      await refreshDshMirrorQueueState();
+    }
+    if (res['ok'] != true) {
+      debugPrint('[ChatProvider] DSH 插话失败: ${res['error']} (${res['code']})');
+      return false;
+    }
+    return true;
+  }
+
+  Future<void> _removeDshQueueItem(String id) async {
+    final curId = _currentSession?.id;
+    if (!_isDshMirrorSession(curId)) return;
+    final token = settingsProvider.settings.harnessToken.trim();
+    if (token.isEmpty) return;
+    final res = await SyncService.instance.dshQueueAction(
+      userId: settingsProvider.syncUserId,
+      token: token,
+      sessionId: curId!.substring(4),
+      itemId: id,
+      action: {'kind': 'remove'},
+      clientSessionId: settingsProvider.clientSessionId,
+    );
+    if (res['state'] is Map && (res['state'] as Map).isNotEmpty) {
+      _applyDshQueueState(Map<String, dynamic>.from(res['state'] as Map));
+    } else {
+      await refreshDshMirrorQueueState();
+    }
+  }
+
+  Future<void> _clearDshQueue() async {
+    final ids = _dshQueueMessages.map((q) => q.id).toList(growable: false);
+    for (final id in ids) {
+      await _removeDshQueueItem(id);
+    }
+  }
+
+  void _applyDshQueueState(Map<String, dynamic> state) {
+    final curId = _currentSession?.id;
+    if (!_isDshMirrorSession(curId)) return;
+    final stateSid = (state['sessionId'] ?? '').toString();
+    if (stateSid.isNotEmpty && stateSid != curId!.substring(4)) return;
+    final rawQueue = state['queue'];
+    final next = <QueuedMessage>[];
+    if (rawQueue is List) {
+      for (final raw in rawQueue) {
+        if (raw is! Map) continue;
+        final placement = (raw['placement'] ?? '').toString();
+        if (placement == 'context') continue;
+        final id = (raw['id'] ?? '').toString();
+        if (id.isEmpty) continue;
+        final buf = StringBuffer();
+        var hasMedia = false;
+        final content = raw['content'];
+        if (content is String) {
+          buf.write(content);
+        } else if (content is List) {
+          for (final block in content) {
+            if (block is Map) {
+              if (block['type'] == 'text' && block['text'] != null) {
+                if (buf.isNotEmpty) buf.write('\n');
+                buf.write(block['text'].toString());
+              } else {
+                hasMedia = true;
+              }
+            }
+          }
+        }
+        var text = buf.toString().trim();
+        if (text.isEmpty && hasMedia) text = '（图片）';
+        next.add(QueuedMessage(
+          id: id,
+          text: text,
+          createdAt: DateTime.now(),
+          isDshQueue: true,
+          placement: placement,
+        ));
+      }
+    }
+    final wasRunning = _dshMirrorRunning;
+    _dshMirrorRunning = state['running'] == true;
+    final oldSig = _dshQueueMessages
+        .map((q) => '${q.id}:${q.placement}:${q.text}')
+        .join('|');
+    final newSig = next.map((q) => '${q.id}:${q.placement}:${q.text}').join('|');
+    final changed = oldSig != newSig || wasRunning != _dshMirrorRunning;
+    _dshQueueMessages = next;
+    if (changed && !_isDisposed) notifyListeners();
+    if (wasRunning && !_dshMirrorRunning && _isDshMirrorSession(curId)) {
+      unawaited(refreshCurrentDshMirrorHistory(force: true));
+    }
+  }
+
+  Future<void> refreshDshMirrorQueueState() async {
+    final curId = _currentSession?.id;
+    if (!_isDshMirrorSession(curId)) {
+      if (_dshMirrorRunning || _dshQueueMessages.isNotEmpty) {
+        _dshMirrorRunning = false;
+        _dshQueueMessages = [];
+        if (!_isDisposed) notifyListeners();
+      }
+      return;
+    }
+    final token = settingsProvider.settings.harnessToken.trim();
+    if (token.isEmpty || _dshQueueFetching) return;
+    _dshQueueFetching = true;
+    try {
+      final res = await SyncService.instance.fetchDshQueueState(
+        userId: settingsProvider.syncUserId,
+        token: token,
+        sessionId: curId!.substring(4),
+        clientSessionId: settingsProvider.clientSessionId,
+      );
+      if (_isDisposed || _currentSession?.id != curId) return;
+      if (res['ok'] == true &&
+          res['state'] is Map &&
+          (res['state'] as Map).isNotEmpty) {
+        _applyDshQueueState(Map<String, dynamic>.from(res['state'] as Map));
+      } else {
+        debugPrint('[ChatProvider] 读取 DSH 队列失败: ${res['error']}');
+      }
+    } catch (e) {
+      debugPrint('[ChatProvider] 读取 DSH 队列异常: $e');
+    } finally {
+      _dshQueueFetching = false;
+    }
+  }
+
+  Future<void> _enqueueDshMirrorMessage({
+    required String sessionId,
+    required String prompt,
+    List<Map<String, dynamic>> dshImages = const [],
+    String mode = 'queue',
+  }) async {
+    final token = settingsProvider.settings.harnessToken.trim();
+    if (token.isEmpty) {
+      throw StateError('还没有配对电脑端桥接，暂时不能发送');
+    }
+    final res = await SyncService.instance.sendDshPrompt(
+      userId: settingsProvider.syncUserId,
+      token: token,
+      sessionId: sessionId,
+      prompt: prompt,
+      images: dshImages,
+      mode: mode,
+      clientSessionId: settingsProvider.clientSessionId,
+    );
+    if (res['state'] is Map && (res['state'] as Map).isNotEmpty) {
+      _applyDshQueueState(Map<String, dynamic>.from(res['state'] as Map));
+    } else if (res['ok'] == true) {
+      await refreshDshMirrorQueueState();
+    }
+    if (res['ok'] != true) {
+      throw StateError((res['error'] ?? '发送失败').toString());
+    }
   }
 
   /// 一轮结束后自动发出下一条排队消息
@@ -1863,6 +2096,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     } finally {
       _dshHistoryFetching = false;
     }
+    if (!_isDisposed && _currentSession?.id == curId) {
+      unawaited(refreshDshMirrorQueueState());
+    }
   }
 
   /// 把取回来 / 推送来的 DSH 消息合并进本地缓存（只存本机，不上云）。
@@ -1979,6 +2215,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
     final added = await _mergeDshHistoryMessages(sessionId, incoming);
     if (added) _markAgentUnread();
+    if (_currentSession?.id == sessionId) {
+      unawaited(refreshDshMirrorQueueState());
+    }
   }
 
   /// #7：在镜像会话里发消息时，agentSessionId 用镜像的真实 DSH 会话 id（续写它），
@@ -2123,6 +2362,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     _messages = _storage.getMessagesForSession(session.id);
     notifyListeners();
     _prefetchMediaForCurrentSession();
+    unawaited(refreshDshMirrorQueueState());
     unawaited(refreshCurrentDshMirrorHistory(force: true));
     _silentSyncFromServer();
     // 切回一个还有轮次在跑的会话时，把服务端挂着的选择框/授权重新拉回来
@@ -2345,6 +2585,44 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
             '检查「设置 → 语音识别」里的端点和 Key。';
       }
       if (asrError != null) throw StateError(asrError);
+    }
+
+    // DSH 镜像会话：电脑端 DSH 正在跑一轮时，App 发消息直接进 DSH 自己的 Inbox
+    // （mode=queue，排队消息），等当前轮结束由 DSH 自己开下一轮；不在 App 本地
+    // 新起助手气泡。纯图片消息（正文为空、有图）也走这条直通，避免宿主插件
+    // startTurn 的“缺少 prompt”校验把有图无文字的消息拒掉。
+    final mirrorSessionId = _currentSession?.id;
+    if (_isDshMirrorSession(mirrorSessionId) && !_isGenerating) {
+      final imgs = dshImages ?? const <Map<String, dynamic>>[];
+      final imageOnly = resolvedText.isEmpty && imgs.isNotEmpty;
+      await refreshDshMirrorQueueState();
+      if (_dshMirrorRunning || imageOnly) {
+        // 排队发送的图片+文字：图片本身不随 DSH 的 user/message 文本事件回来，
+        // 先把本机缩略图气泡落下来（与普通发图的「图片气泡 + 文字气泡」形状一致）。
+        if (_dshMirrorRunning &&
+            !imageOnly &&
+            imgs.isNotEmpty &&
+            attachments != null &&
+            attachments.isNotEmpty) {
+          final mediaMsg = ChatMessage(
+            id: const Uuid().v4(),
+            sessionId: mirrorSessionId!,
+            role: MessageRole.user,
+            content: '',
+            attachments: List<String>.from(attachments),
+            status: 'completed',
+          );
+          _messages.add(mediaMsg);
+          _storage.saveMessage(mediaMsg);
+          notifyListeners();
+        }
+        await _enqueueDshMirrorMessage(
+          sessionId: mirrorSessionId!.substring(4),
+          prompt: resolvedText,
+          dshImages: imgs,
+        );
+        return;
+      }
     }
 
     // 分离图片附件与其他类型，支持图片+文字消息分两个消息框发送（先发图片，再发文字）

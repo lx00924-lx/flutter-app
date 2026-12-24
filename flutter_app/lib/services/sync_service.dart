@@ -2456,6 +2456,174 @@ class SyncService {
     }
   }
 
+  // ==================== DSH 镜像会话：排队 / 插话（2026-12-24） ====================
+  // DSH 0.3 自己维护 inbox（next-turn=queue / next-step=steer）。中继只把 App 的
+  // 请求转给电脑端桥接 → DSH Remote RPC（session/state、session/prompt、
+  // session/updateQueue），不落库、不改 DSH 会话状态机。
+
+  Map<String, dynamic> _dshErrorBody(dynamic e, String fallback) {
+    var msg = fallback;
+    var code = '';
+    dynamic state;
+    try {
+      final data = (e as dynamic).response?.data;
+      if (data is Map) {
+        if (data['error'] != null) msg = data['error'].toString();
+        if (data['code'] != null) code = data['code'].toString();
+        if (data['state'] is Map) {
+          state = Map<String, dynamic>.from(data['state'] as Map);
+        }
+      }
+    } catch (_) {}
+    return {'ok': false, 'error': msg, 'code': code, 'state': state};
+  }
+
+  Map<String, dynamic> _dshStateFromResponse(Map data) {
+    final rawState = data['state'];
+    return rawState is Map ? Map<String, dynamic>.from(rawState) : const {};
+  }
+
+  Future<Map<String, dynamic>> fetchDshQueueState({
+    required String userId,
+    required String token,
+    required String sessionId,
+    required String clientSessionId,
+  }) async {
+    final cleanToken = token.trim();
+    if (cleanToken.isEmpty) {
+      return {'ok': false, 'state': const {}, 'error': '没有桥接 Token'};
+    }
+    try {
+      final resp = await _dio.post(
+        '$serverBaseUrl/api/agent/dsh-queue-state',
+        data: {
+          'userId': userId.trim(),
+          'token': cleanToken,
+          'sessionId': sessionId.trim(),
+        },
+        options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),
+      );
+      if (resp.statusCode == 200 && resp.data is Map) {
+        final data = Map<String, dynamic>.from(resp.data as Map);
+        if (data['success'] == true) {
+          return {
+            'ok': true,
+            'state': _dshStateFromResponse(data),
+            'error': '',
+          };
+        }
+        return {
+          'ok': false,
+          'state': _dshStateFromResponse(data),
+          'error': (data['error'] ?? '读取 DSH 队列失败').toString(),
+        };
+      }
+      return {'ok': false, 'state': const {}, 'error': '中继返回 HTTP ${resp.statusCode}'};
+    } catch (e) {
+      _checkAndTriggerForceLogout(e);
+      debugPrint('[SyncService] fetchDshQueueState error: $e');
+      return _dshErrorBody(e, '连接不到中继');
+    }
+  }
+
+  Future<Map<String, dynamic>> sendDshPrompt({
+    required String userId,
+    required String token,
+    required String sessionId,
+    required String prompt,
+    List<Map<String, dynamic>> images = const [],
+    String mode = 'queue',
+    required String clientSessionId,
+  }) async {
+    final cleanToken = token.trim();
+    if (cleanToken.isEmpty) {
+      return {'ok': false, 'state': const {}, 'error': '没有桥接 Token'};
+    }
+    try {
+      final resp = await _dio.post(
+        '$serverBaseUrl/api/agent/dsh-prompt',
+        data: {
+          'userId': userId.trim(),
+          'token': cleanToken,
+          'sessionId': sessionId.trim(),
+          'prompt': prompt,
+          'images': images,
+          'mode': mode,
+        },
+        options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),
+      );
+      if (resp.statusCode == 200 && resp.data is Map) {
+        final data = Map<String, dynamic>.from(resp.data as Map);
+        if (data['success'] == true) {
+          return {
+            'ok': true,
+            'state': _dshStateFromResponse(data),
+            'error': '',
+          };
+        }
+        return {
+          'ok': false,
+          'state': _dshStateFromResponse(data),
+          'code': (data['code'] ?? '').toString(),
+          'error': (data['error'] ?? '发送失败').toString(),
+        };
+      }
+      return {'ok': false, 'state': const {}, 'error': '中继返回 HTTP ${resp.statusCode}'};
+    } catch (e) {
+      _checkAndTriggerForceLogout(e);
+      debugPrint('[SyncService] sendDshPrompt error: $e');
+      return _dshErrorBody(e, '连接不到中继');
+    }
+  }
+
+  Future<Map<String, dynamic>> dshQueueAction({
+    required String userId,
+    required String token,
+    required String sessionId,
+    required String itemId,
+    required Map<String, dynamic> action,
+    required String clientSessionId,
+  }) async {
+    final cleanToken = token.trim();
+    if (cleanToken.isEmpty) {
+      return {'ok': false, 'state': const {}, 'error': '没有桥接 Token'};
+    }
+    try {
+      final resp = await _dio.post(
+        '$serverBaseUrl/api/agent/dsh-queue-action',
+        data: {
+          'userId': userId.trim(),
+          'token': cleanToken,
+          'sessionId': sessionId.trim(),
+          'itemId': itemId,
+          'action': action,
+        },
+        options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),
+      );
+      if (resp.statusCode == 200 && resp.data is Map) {
+        final data = Map<String, dynamic>.from(resp.data as Map);
+        if (data['success'] == true) {
+          return {
+            'ok': true,
+            'state': _dshStateFromResponse(data),
+            'error': '',
+          };
+        }
+        return {
+          'ok': false,
+          'state': _dshStateFromResponse(data),
+          'code': (data['code'] ?? '').toString(),
+          'error': (data['error'] ?? '队列操作失败').toString(),
+        };
+      }
+      return {'ok': false, 'state': const {}, 'error': '中继返回 HTTP ${resp.statusCode}'};
+    } catch (e) {
+      _checkAndTriggerForceLogout(e);
+      debugPrint('[SyncService] dshQueueAction error: $e');
+      return _dshErrorBody(e, '连接不到中继');
+    }
+  }
+
   /// App 上的「归档 / 取消归档」按钮：经中继转发给电脑端 DSH 执行，成功才算成功。
   Future<Map<String, dynamic>> setDshSessionArchived({
     required String userId,
