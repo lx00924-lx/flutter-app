@@ -19,14 +19,14 @@ class MusicWidgetService {
 
   /// 四种预设尺寸的 Provider 全名。
   ///
-  /// ⚠️ **每次都必须全部刷新**（[updateAll]）：用户可能同时放了 2×1 和 4×2
+/// ⚠️ **每次都必须全部刷新**（[updateAll]）：用户可能同时放了 2×1 和 5×2
   /// 两个，只更新原来那一个的话，另一个就一直是旧数据 ——
   /// 症状是"有个小组件不动了"，而且看不出为什么。
   static const _providers = <String>[
-    'com.lx.app.LxMusicWidgetProvider', // 4x1 标准
+  'com.lx.app.LxMusicWidgetProvider', // 5x1 标准
     'com.lx.app.LxMusicWidgetMiniProvider', // 2x1 迷你
     'com.lx.app.LxMusicWidgetSquareProvider', // 2x2 方形
-    'com.lx.app.LxMusicWidgetLargeProvider', // 4x2 大号
+  'com.lx.app.LxMusicWidgetLargeProvider', // 5x2 大号
   ];
 
   /// 让四个尺寸都重绘一遍。

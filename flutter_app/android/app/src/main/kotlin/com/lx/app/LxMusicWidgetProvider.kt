@@ -25,8 +25,8 @@ import es.antonborri.home_widget.HomeWidgetProvider
  * |---|---|---|---|
  * | 2x1 迷你 | [LxMusicWidgetMiniProvider] | `lx_music_widget_mini` | 播放 |
  * | 2x2 方形 | [LxMusicWidgetSquareProvider] | `lx_music_widget_square` | 播放 / 下一首 |
- * | 4x1 标准 | [LxMusicWidgetProvider] | `lx_music_widget` | 全部 6 颗 |
- * | 4x2 大号 | [LxMusicWidgetLargeProvider] | `lx_music_widget_large` | 全部 6 颗（封面更大、歌词两行） |
+ * | 5x1 标准 | [LxMusicWidgetProvider] | `lx_music_widget` | 5 颗（去掉歌词按钮；封面撑满左侧） |
+ * | 5x2 大号 | [LxMusicWidgetLargeProvider] | `lx_music_widget_large` | 5 颗（去掉歌词按钮；封面更大、歌词两行） |
  *
  * ⚠️ **每种尺寸必须是一个独立的 [HomeWidgetProvider] 子类**：
  * Android 的 `appwidget-provider` 是**在 AndroidManifest 里静态声明**的，
@@ -54,13 +54,13 @@ enum class MusicWidgetForm {
     /** 2x1：只有封面 / 标题 / 播放键。 */
     MINI,
 
-    /** 4x1：原来的布局，六颗按钮。 */
+    /** 5x1：封面独占左侧，五颗按钮靠右（2026-12-24 去掉歌词按钮）。 */
     STANDARD,
 
     /** 2x2：竖排，封面 + 标题 + 歌手 + 播放/下一首。 */
     SQUARE,
 
-    /** 4x2：大封面 + 六颗按钮 + 两行歌词。 */
+    /** 5x2：左侧大封面 + 右侧五颗按钮 + 两行歌词（2026-12-24 去掉歌词按钮）。 */
     LARGE,
 }
 
@@ -123,7 +123,7 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
                 R.id.music_widget_next,
                 controlIntent(context, MusicNotificationBridge.CMD_NEXT)
             )
-            // 2026-11-30 晚用户要的：单曲循环 / 随机播放 / 显示歌词
+            // 2026-11-30 晚用户要的：单曲循环 / 随机播放（歌词按钮 2026-12-24 去掉）
             views.setOnClickPendingIntent(
                 R.id.music_widget_repeat,
                 controlIntent(context, MusicNotificationBridge.CMD_REPEAT)
@@ -131,10 +131,6 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
             views.setOnClickPendingIntent(
                 R.id.music_widget_shuffle,
                 controlIntent(context, MusicNotificationBridge.CMD_SHUFFLE)
-            )
-            views.setOnClickPendingIntent(
-                R.id.music_widget_lyrics,
-                controlIntent(context, MusicNotificationBridge.CMD_LYRICS)
             )
         } else if (form == MusicWidgetForm.SQUARE) {
             views.setOnClickPendingIntent(
@@ -173,16 +169,14 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
         val shuffle = widgetData.getBoolean(KEY_SHUFFLE, false)
         // 「循环」三态：all / one / off，各用一张图（2026-12-07：原来 all 和 one 同图，点了像没反应）。
         val repeatMode = widgetData.getString(KEY_REPEAT, null) ?: "all"
-        val lyricsOn = widgetData.getBoolean(KEY_LYRICS_ON, false)
-
         views.setTextViewText(R.id.music_widget_title, title)
         if (form != MusicWidgetForm.MINI) {
             views.setTextViewText(R.id.music_widget_artist, artist)
         }
 
-        // 歌词：只有 STANDARD / LARGE 有这一行。
+        // 歌词：只有 LARGE 有这一行（STANDARD 5x1 不放歌词行，给大封面和按钮腾地方）。
         // 有内容才显示，否则整行收起（不占高度）。
-        if (form == MusicWidgetForm.STANDARD || form == MusicWidgetForm.LARGE) {
+        if (form == MusicWidgetForm.LARGE) {
             if (lyric.isNotBlank()) {
                 views.setTextViewText(R.id.music_widget_lyric, lyric)
                 views.setViewVisibility(R.id.music_widget_lyric, View.VISIBLE)
@@ -197,7 +191,7 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
             if (playing) R.drawable.ic_music_pause else R.drawable.ic_music_play
         )
 
-        // 循环 / 随机 / 词 三颗的「亮/暗」状态。
+        // 循环 / 随机 两颗的「亮/暗」状态。
         //
         // ⚠️ 不用 `setInt(id, "setColorFilter", ...)`：`RemoteViews` 只允许
         // 反射调用带 `@RemotableViewMethod` 注解的方法，而
@@ -210,7 +204,6 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
             val modeButtonVisibility = if (hasTrack) View.VISIBLE else View.GONE
             views.setViewVisibility(R.id.music_widget_repeat, modeButtonVisibility)
             views.setViewVisibility(R.id.music_widget_shuffle, modeButtonVisibility)
-            views.setViewVisibility(R.id.music_widget_lyrics, modeButtonVisibility)
             if (hasTrack) {
                 views.setImageViewResource(
                     R.id.music_widget_repeat,
@@ -231,10 +224,6 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
                 views.setImageViewResource(
                     R.id.music_widget_shuffle,
                     if (shuffle) R.drawable.ic_music_shuffle_on else R.drawable.ic_music_shuffle
-                )
-                views.setImageViewResource(
-                    R.id.music_widget_lyrics,
-                    if (lyricsOn) R.drawable.ic_music_lyrics_on else R.drawable.ic_music_lyrics_off
                 )
             }
         }
@@ -445,7 +434,7 @@ abstract class MusicWidgetProviderBase : HomeWidgetProvider() {
     }
 }
 
-/** 4x1 标准尺寸（原来唯一的那一个）。六颗按钮。 */
+/** 5x1 标准尺寸：大封面在左、五颗按钮靠右（去掉歌词按钮）。 */
 class LxMusicWidgetProvider : MusicWidgetProviderBase() {
     override val form = MusicWidgetForm.STANDARD
     override val layoutRes = R.layout.lx_music_widget
@@ -463,7 +452,7 @@ class LxMusicWidgetSquareProvider : MusicWidgetProviderBase() {
     override val layoutRes = R.layout.lx_music_widget_square
 }
 
-/** 4x2 大号尺寸：大封面 + 六颗按钮 + 两行歌词。 */
+/** 5x2 大号尺寸：大封面 + 五颗按钮 + 两行歌词（去掉歌词按钮）。 */
 class LxMusicWidgetLargeProvider : MusicWidgetProviderBase() {
     override val form = MusicWidgetForm.LARGE
     override val layoutRes = R.layout.lx_music_widget_large

@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
-    android:minWidth="220dp"
+    android:minWidth="280dp"
     android:minHeight="72dp"
+    android:targetCellWidth="5"
+    android:targetCellHeight="1"
     android:initialLayout="@layout/lx_music_widget"
     android:previewLayout="@layout/lx_music_widget"
     android:previewImage="@drawable/widget_preview_standard"

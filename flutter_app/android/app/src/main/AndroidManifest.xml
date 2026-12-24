@@ -135,7 +135,7 @@
             android:name=".LxMusicWidgetProvider"
             android:enabled="true"
             android:exported="true"
-            android:label="音乐（4×1）">
+        android:label="音乐（5×1）">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
@@ -174,7 +174,7 @@
             android:name=".LxMusicWidgetLargeProvider"
             android:enabled="true"
             android:exported="true"
-            android:label="音乐（4×2 大号）">
+        android:label="音乐（5×2 大号）">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
