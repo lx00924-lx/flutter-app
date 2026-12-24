@@ -2177,6 +2177,17 @@ async def execute_dsh_sse_stream(
             await on_step_callback(f"⚠️ 执行权限下发异常（忽略，继续本轮）：{perm_err}")
     # 没有会话 id 时不再回填默认权限：那只会让插件又排一条无效的 /permission 文本
 
+    # 流真断了时的补账基准：已知真实会话就先记下当前游标；新会话等插件发 started 事件再填。
+    recovery_session_id = real_session_id or ""
+    recovery_baseline_seq = None
+    if real_session_id:
+        try:
+            st_ok, st_val = await dsh_session_state_snapshot(harness_base, real_session_id, timeout=4.0)
+            if st_ok and isinstance(st_val, dict) and isinstance(st_val.get("cursor"), int):
+                recovery_baseline_seq = int(st_val["cursor"])
+        except Exception:
+            pass
+
     req_data = json.dumps(payload).encode("utf-8")
 
     for target_url in endpoints:
@@ -2213,8 +2224,10 @@ async def execute_dsh_sse_stream(
                         line = raw_line.decode("utf-8", errors="replace")
                         line_s = line.strip()
 
-                        # 心跳保持
+                        # 心跳保持：把注释行也投进队列当作活动信号（以前直接丢掉，
+                        # 首个事件等待会把“还活着但沉默”的长任务误判成超时）。
                         if line_s.startswith(":"):
+                            loop.call_soon_threadsafe(q.put_nowait, ("heartbeat", None))
                             continue
 
                         if line_s.startswith("event:"):
@@ -2239,32 +2252,38 @@ async def execute_dsh_sse_stream(
 
         accumulated_content = []
         accumulated_reasoning = []
-        received_any_event = False
+        saw_done = False
 
         while True:
             try:
-                # 首个事件最多等 600 秒（与 HTTP 超时一致）。深度思考 / 跑长命令 /
-                # 等用户拍板，都可能长时间不产生任何事件，而任务**已经在宿主上跑起来了**。
-                # 实测 2026-10-25：5 分钟任务在第 20 秒就被判失败，但任务照跑，
-                # 结果永久丢失（桥接不再读流），用户只看到一句 HTTP 404。
-                # 一旦收到过事件，就退回 20 秒的"静默间隙"判定。
-                ev_type, ev_data = await asyncio.wait_for(
-                    msg_queue.get(),
-                    timeout=600.0 if not received_any_event else 20.0,
-                )
+                # 等待事件本身不再设“首事件 600 秒 / 静默 20 秒”硬截止：
+                # 插件每 5 秒都会发 `: keep-alive`，这里把心跳当活动信号，
+                # 只要负责读流的线程还活着就继续等 —— 长任务可以跑数小时。
+                ev_type, ev_data = await asyncio.wait_for(msg_queue.get(), timeout=20.0)
             except asyncio.TimeoutError:
-                if received_any_event:
-                    # 收到过事件说明链路是活的，20 秒静默只是长命令输出间歇，继续等待
+                if stream_thread.is_alive():
                     continue
                 break
+
+            if ev_type == "heartbeat":
+                continue
+
+            if ev_type == "started":
+                try:
+                    started_json = json.loads(ev_data) if ev_data else {}
+                except Exception:
+                    started_json = {}
+                if isinstance(started_json.get("sessionId"), str) and started_json["sessionId"]:
+                    recovery_session_id = started_json["sessionId"]
+                if isinstance(started_json.get("sinceSeq"), int):
+                    recovery_baseline_seq = int(started_json["sinceSeq"])
+                continue
 
             if ev_type == "stream_error":
                 break
 
             if ev_type == "stream_end":
                 break
-
-            received_any_event = True
 
             if ev_type == "sync_json":
                 try:
@@ -2349,6 +2368,7 @@ async def execute_dsh_sse_stream(
                 outcome = parsed_json.get("outcome", "")
                 await on_step_callback(f"✓ [审批结果] 操作已被裁决: {outcome}")
             elif ev_type == "done":
+                saw_done = True
                 await on_step_callback(f"✅ [执行完成] 本地智能体已完成本轮所有操作")
                 break
             elif ev_type == "error":
@@ -2359,6 +2379,18 @@ async def execute_dsh_sse_stream(
         final_content = "".join(accumulated_content).strip()
         if final_content and not is_html_content(final_content):
             return True, final_content
+
+        # 流在 turn/end 之前断了（插件/网络/旧版 10 分钟超时都算）：不直接把整轮判失败。
+        # 只要知道是哪个 DSH 会话、从哪个 seq 起算本轮，就等 DSH 自己跑完，再从会话事件
+        # 里把本轮最终 assistant 正文补回来 —— 手机端最终仍能拿到完整回答。
+        if not saw_done and recovery_session_id and recovery_baseline_seq is not None:
+            await on_step_callback("⚠️ 流式连接中断，正在等待电脑端 DSH 完成并补回本轮结果…")
+            recovered = await recover_session_turn_text(
+                harness_base, recovery_session_id, recovery_baseline_seq
+            )
+            if recovered:
+                await on_step_callback("✅ 已从 DSH 会话事件补回本轮最终回答")
+                return True, recovered
 
         # ⚠️ 2026-12-24：**绝不能把思考过程当成正式回答回传**。
         # 长任务时 SSE 可能在思考阶段就断开（正文事件还没到），以前这里用
@@ -3716,6 +3748,45 @@ def dsh_sync_collect_records(page: dict) -> list:
     return out
 
 
+async def recover_session_turn_text(harness_url: str, session_id: str, baseline_seq: int) -> str:
+    """SSE 流断了时的补账：等 DSH 这一轮跑完，再从会话事件里读回本轮最终 assistant 正文。
+
+    只为“流断了但电脑端任务仍在跑/已跑完”的情况服务；不产生新消息、不改会话。
+    长任务可能跑数小时 —— 这里一直等到 running=false（桥接对外的任务心跳仍在续）。
+    """
+    fail_count = 0
+    while True:
+        ok, val = await dsh_session_state_snapshot(harness_url, session_id, timeout=6.0)
+        if ok and isinstance(val, dict):
+            fail_count = 0
+            if val.get("running") is not True:
+                break
+        else:
+            fail_count += 1
+            if fail_count >= 15:  # 约 30 秒连不上 DSH：放弃补账，让上层报错
+                return ""
+        await asyncio.sleep(2.0)
+
+    page = await dsh_sync_fetch_events(harness_url, session_id, 200)
+    if not isinstance(page, dict):
+        return ""
+    recovered = ""
+    for ev in dsh_sync_collect_records(page):
+        seq = ev.get("seq")
+        if not isinstance(seq, int) or seq <= int(baseline_seq):
+            continue
+        if ev.get("type") != "assistant/message":
+            continue
+        data = ev.get("data") or {}
+        msg = data.get("message") if isinstance(data, dict) else None
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        text = dsh_sync_text_of_content(msg.get("content")).strip()
+        if text:
+            recovered = text
+    return recovered
+
+
 async def dsh_sync_post_directory(server_base: str, token: str, sessions: list, full: bool = True) -> bool:
     """把 DSH 会话目录（标题/工作区/更新时间/归档）发给中继 —— 中继只存这份目录。"""
     url = f"{server_base}/api/agent/import-dsh"
@@ -4313,6 +4384,21 @@ async def run_bridge_client(args):
                         "permission": msg.get("permission") or "workspace-write",
                     }
 
+                    # 任务存活心跳：DSH 可能在某一步长时间没有新事件（长命令/长思考），
+                    # 中继的重试/看门狗只要看到这个心跳就按“仍在跑”处理，不按总耗时判死。
+                    async def ws_task_heartbeat():
+                        while True:
+                            await asyncio.sleep(15)
+                            try:
+                                await ws.send(json.dumps({
+                                    "type": "agent_heartbeat",
+                                    "taskId": task_id,
+                                    "timestamp": int(time.time() * 1000),
+                                }))
+                            except Exception:
+                                return
+
+                    heartbeat_task = asyncio.create_task(ws_task_heartbeat())
                     try:
                         # 先看是不是宿主斜杠命令：是就直接执行，不丢给模型
                         handled = await try_handle_dsh_command(prompt, session_id, harness_url)
@@ -4328,6 +4414,8 @@ async def run_bridge_client(args):
                         output = f"本地执行异常: {task_err}"
                         await ws_step_cb(f"❌ 任务发生未捕获异常: {task_err}")
                     finally:
+                        heartbeat_task.cancel()
+                        await asyncio.gather(heartbeat_task, return_exceptions=True)
                         ACTIVE_SESSION_REGISTRY.pop(task_id, None)
                         dsh_sync_note_dispatch(session_id, False)
 

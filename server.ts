@@ -107,7 +107,9 @@ generationEvents.setMaxListeners(500);
 // 监听端口：默认 3000，可用环境变量 PORT 覆盖（便于本地起隔离实例做安全回归测试）
 const PORT = Number(process.env.PORT) || 3000;
 /**
- * Agent 任务正常超时（默认 **30 分钟**，可用环境变量 `AGENT_TASK_TIMEOUT_MS` 覆盖）。
+ * Agent 任务「无进展」空闲超时（默认 **30 分钟**，可用环境变量 `AGENT_TASK_TIMEOUT_MS` 覆盖）。
+ * 不是整轮总时限：桥接每 15 秒发 agent_heartbeat，步骤/正文事件也会重置计时，
+ * 所以 DSH 的长任务可以持续数小时不被打断。
  *
  * 为什么从 5 分钟提上来：真实的长任务（跑构建、装包、多轮工具调用、等用户拍板）动辄
  * 十几分钟。实测一次 5 分钟就判死 → 中继回一条"本地 Agent 执行超时 (300秒)"的失败提示，
@@ -2497,10 +2499,20 @@ const pendingAgentTasks = new Map<string, {
   resolve: (value: { success: boolean; output: string; steps: string[] }) => void;
   reject: (reason: any) => void;
   timeoutId: NodeJS.Timeout;
+  /** 收到任务进展/心跳时重置“无进展”计时（长任务不应按总耗时判死）。 */
+  resetTimeout: () => void;
   token: string;
   userId: string;
   assistantMessageId: string;
 }>();
+
+function touchPendingAgentTask(taskId: string) {
+  const pending = pendingAgentTasks.get(taskId);
+  if (!pending) return;
+  try {
+    pending.resetTimeout();
+  } catch {}
+}
 
 async function upsertMessage(userId: string, message: any) {
   if (!userId || userId === 'guest') return;
@@ -2782,6 +2794,10 @@ async function runServerSideGeneration({
            * 「超时后主聊天模型还是回答了」（中继日志：Agent Execution Failed (300s) →
            * Server Background Gen Calling ... completions）。
            */
+          // ⚠️ 2026-12-25：这里是「多久没有进展」的空闲超时，不是整轮任务的总时限。
+          // 每来一条 agent_step / agent_content / agent_heartbeat 都会重置（见
+          // touchPendingAgentTask）。DSH 长任务可能跑几小时，只在桥接长时间完全没动静时
+          // 才判死；等用户答选择框/审批期间仍按原逻辑顺延。
           let timeoutId: NodeJS.Timeout;
           const armTimeout = (graceForPendingDecision: boolean) => {
             timeoutId = setTimeout(() => {
@@ -2795,9 +2811,9 @@ async function runServerSideGeneration({
               }
               pendingAgentTasks.delete(taskId);
               reject(new Error(
-                `本地 Agent 执行超时（已等待 ${Math.round(
+                `本地 Agent 长时间没有新进展（已等待 ${Math.round(
                   (graceForPendingDecision ? AGENT_TASK_PENDING_GRACE_MS : AGENT_TASK_TIMEOUT_MS) / 60000,
-                )} 分钟）`,
+                )} 分钟无进展）`,
               ));
             }, graceForPendingDecision ? AGENT_TASK_PENDING_GRACE_MS : AGENT_TASK_TIMEOUT_MS);
           };
@@ -2807,6 +2823,10 @@ async function runServerSideGeneration({
             resolve,
             reject,
             get timeoutId() { return timeoutId; },
+            resetTimeout: () => {
+              clearTimeout(timeoutId);
+              armTimeout(false);
+            },
             token: agentToken,
             userId,
             assistantMessageId,
@@ -8164,6 +8184,7 @@ async function startServer() {
         // generationEvents，桥接退到长轮询时 App 就完全看不到过程了。
         const pendingStep = pendingAgentTasks.get(taskId);
         if (pendingStep) {
+          touchPendingAgentTask(taskId);
           generationEvents.emit(`step_${pendingStep.assistantMessageId}`, {
             taskId,
             step,
@@ -9320,6 +9341,7 @@ if %errorlevel% neq 0 (
       const { taskId, token, approval } = req.body;
       const pending = pendingAgentTasks.get(taskId);
       if (pending) {
+        touchPendingAgentTask(taskId);
         io.to(`user_${pending.userId}`).emit("agent_waiting_approval", {
           taskId,
           messageId: pending.assistantMessageId,
@@ -10810,6 +10832,7 @@ if %errorlevel% neq 0 (
             emitAgentStatusChange(updatedToken, true, agentInfo.ownerUserId, agentInfo.clientName);
           } else if (msg.type === "agent_step") {
             console.log(`[Agent Hub] Agent step for task ${msg.taskId}: ${msg.step}`);
+            touchPendingAgentTask(msg.taskId);
             io.emit("agent_task_step", {
               taskId: msg.taskId,
               step: msg.step,
@@ -10831,11 +10854,15 @@ if %errorlevel% neq 0 (
             // 最终内容仍以 agent_result / done 的完整版本为准）
             const pending = pendingAgentTasks.get(msg.taskId);
             if (pending && msg.content) {
+              touchPendingAgentTask(msg.taskId);
               generationEvents.emit(`content_${pending.assistantMessageId}`, {
                 messageId: pending.assistantMessageId,
                 content: String(msg.content),
               });
             }
+          } else if (msg.type === "agent_heartbeat") {
+            // 桥接定时发来的任务存活心跳：只用于重置“无进展”计时，不产生界面事件。
+            touchPendingAgentTask(msg.taskId);
           } else if (msg.type === "agent_result") {
             console.log(`[Agent Hub] Agent task completed: ${msg.taskId} (success: ${msg.success})`);
             const pending = pendingAgentTasks.get(msg.taskId);
@@ -10852,6 +10879,7 @@ if %errorlevel% neq 0 (
             console.log(`[Agent Hub] Agent waiting approval for task ${msg.taskId}`);
             const pending = pendingAgentTasks.get(msg.taskId);
             if (pending) {
+              touchPendingAgentTask(msg.taskId);
               io.to(`user_${pending.userId}`).emit("agent_waiting_approval", {
                 taskId: msg.taskId,
                 messageId: pending.assistantMessageId,
