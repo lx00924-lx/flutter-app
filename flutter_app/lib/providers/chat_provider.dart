@@ -76,6 +76,8 @@ class _DshLiveSegment {
   /// 插话前无正文段并入时带来的思考文本（timeline 里已有其 thinking 条目）。
   String preReasoning = '';
   bool ended = false;
+  /// 历史重载后恢复实时气泡时使用的列表位置提示；失效后按时间顺序插回。
+  int restoreIndex = -1;
 
   _DshLiveSegment({
     required this.sessionId,
@@ -787,6 +789,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   String? _dshLiveSessionId;
   _DshLiveSegment? _dshLiveSeg;
   _DshLivePrefix? _dshLivePrefix;
+  _DshLiveSegment? _dshLivePendingPrefixSegment;
 
   Timer? _periodicSyncTimer;
 
@@ -2161,6 +2164,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     final curId = _currentSession?.id;
     if (!_isDshMirrorSession(curId)) return;
     if (_isGenerating || _dshHistoryFetching) return;
+    // 实时段已经开始后，定时历史合并不要整份重建当前气泡；本轮结束后的兜底刷新
+    // 仍由 running=false 的状态回调触发。
+    if (_dshMirrorRunning && _dshLiveSeg != null) return;
     final now = DateTime.now();
     if (!force && now.difference(_dshHistoryFetchedAt).inSeconds < 5) return;
     final token = settingsProvider.settings.harnessToken.trim();
@@ -2481,7 +2487,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   /// 插话前只有过程、没有正文：不保留独立气泡，暂存时间线等下一段助手气泡
   /// 出现时并到它顶部（用户插话气泡仍留在中间，顺序不变）。
-  void _stashDshLiveSegmentAsPrefix(_DshLiveSegment seg) {
+  void _stashDshLiveSegmentAsPrefix(_DshLiveSegment seg, {bool retainMessage = false}) {
     final timeline = seg.timeline.map((e) {
       final copy = Map<String, dynamic>.from(e);
       copy.remove('_step');
@@ -2498,10 +2504,33 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       steps: _dshTimelineStepCount(timeline),
     );
     seg.ended = true;
-    if (!_isDisposed) _messages.removeWhere((m) => m.id == seg.id);
+    _dshLivePendingPrefixSegment = retainMessage ? seg : null;
+    if (!retainMessage && !_isDisposed) {
+      _messages.removeWhere((m) => m.id == seg.id);
+    }
     unawaited(_storage.deleteMessage(seg.id));
     _dshLiveSeg = null;
     _dshLiveSessionId = null;
+  }
+
+  void _attachPendingPrefixToSegment(_DshLiveSegment seg) {
+    final old = _dshLivePendingPrefixSegment;
+    _dshLivePendingPrefixSegment = null;
+    if (old == null) return;
+    _applyDshLivePrefix(seg);
+    if (!_isDisposed) {
+      _messages.removeWhere((m) => m.id == old.id);
+    }
+  }
+
+  void _discardPendingPrefixMessage() {
+    final old = _dshLivePendingPrefixSegment;
+    _dshLivePendingPrefixSegment = null;
+    if (old == null) return;
+    _dshLivePrefix = null;
+    if (!_isDisposed) {
+      _messages.removeWhere((m) => m.id == old.id);
+    }
   }
 
   void _applyDshLivePrefix(_DshLiveSegment seg) {
@@ -2542,15 +2571,32 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (seg == null || seg.ended) return;
     if (_currentSession?.id != seg.sessionId) return;
     final id = seg.message.id;
-    final idx = _messages.indexWhere((m) => m.id == id);
-    if (idx >= 0) {
-      _messages[idx] = seg.message;
-    } else {
-      _messages.add(seg.message);
+    final existingIdx = _messages.indexWhere((m) => m.id == id);
+    if (existingIdx >= 0) {
+      _messages[existingIdx] = seg.message;
+      seg.restoreIndex = existingIdx;
+      return;
     }
+
+    var insertAt = seg.restoreIndex;
+    if (insertAt < 0 || insertAt > _messages.length) {
+      insertAt = _messages.length;
+    }
+    final timePos = _messages.indexWhere((m) =>
+        m.createdAt.isAfter(seg.message.createdAt));
+    if (timePos >= 0) insertAt = timePos;
+    // 时间相同秒时保持原有存储顺序，避免实时气泡被追加到后续排队消息后面。
+    while (insertAt > 0 &&
+        insertAt <= _messages.length &&
+        _messages[insertAt - 1].createdAt.isAfter(seg.message.createdAt)) {
+      insertAt--;
+    }
+    _messages.insert(insertAt, seg.message);
+    seg.restoreIndex = insertAt;
   }
 
   void _finalizeDshLiveSegment(String status) {
+    _discardPendingPrefixMessage();
     final seg = _dshLiveSeg;
     if (seg == null || seg.ended) {
       _dshLiveSeg = null;
@@ -2601,8 +2647,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       if (cur.turn == turn &&
           cur.message.content.trim().isEmpty &&
           _dshLiveHasProcess(cur)) {
-        // 同一 turn 的新段：旧段没有正文，暂存并入新气泡顶部。
-        _stashDshLiveSegmentAsPrefix(cur);
+        // 同一 turn 的新段：旧段没有正文，暂存并入新气泡顶部；新段对象落地前
+        // 先保留旧行，避免历史重载或段切换瞬间整行消失。
+        _stashDshLiveSegmentAsPrefix(cur, retainMessage: true);
       } else {
         // 有正文的旧段封存保留（执行过的东西不删除）；无正文的旧段丢弃。
         _finalizeDshLiveSegment('completed');
@@ -2635,6 +2682,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     _dshLiveSessionId = sessionId;
     _dshLiveSeg = seg;
     _applyDshLivePrefix(seg);
+    _attachPendingPrefixToSegment(seg);
     _notifyThrottled();
     return seg;
   }
@@ -2667,7 +2715,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
           if (sameTurn &&
               cur.message.content.trim().isEmpty &&
               _dshLiveHasProcess(cur)) {
-            _stashDshLiveSegmentAsPrefix(cur);
+            _stashDshLiveSegmentAsPrefix(cur, retainMessage: true);
           } else {
             _finalizeDshLiveSegment('completed');
           }
@@ -2915,6 +2963,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (switchingAway) {
       // 切会话时丢掉上一条会话未消费的插话前暂存段，避免串到别的会话。
       _dshLivePrefix = null;
+      _dshLivePendingPrefixSegment = null;
     }
     // 旧会话还有一轮在跑：**不取消流**（取消了这一轮永远收不到 done，消息会一直
     // 停在 streaming），但当前界面不能继续显示它的过程、引用和拍板卡片。

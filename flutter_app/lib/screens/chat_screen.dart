@@ -1032,6 +1032,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                       ],
                                     );
                                   }
+                                  row = KeyedSubtree(key: ValueKey(msg.id), child: row);
                                   // 最后一条用户消息挂锚点：发消息后滚到它顶部
                                   final isLastUser = msg.role == MessageRole.user &&
                                       index ==
