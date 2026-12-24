@@ -1833,13 +1833,16 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (!force && now.difference(_dshHistoryFetchedAt).inSeconds < 5) return;
     final token = settingsProvider.settings.harnessToken.trim();
     if (token.isEmpty) return;
+    // 先清掉历史遗留的「本机临时 UUID 消息 + DSH 历史副本」重复用户气泡，
+    // 再向电脑端取最新历史（2026-12-24：V60 上看到同一条用户消息出现两次）。
+    await _dedupeDshMirrorMessages(curId!);
     _dshHistoryFetching = true;
     _dshHistoryFetchedAt = now;
     try {
       final res = await SyncService.instance.fetchDshHistory(
         userId: settingsProvider.syncUserId,
         token: token,
-        sessionId: curId!,
+        sessionId: curId,
         clientSessionId: settingsProvider.clientSessionId,
       );
       if (res['ok'] != true) {
@@ -1867,6 +1870,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   Future<bool> _mergeDshHistoryMessages(String sessionId, List<ChatMessage> incoming) async {
     if (incoming.isEmpty) return false;
     if (!_sessions.any((s) => s.id == sessionId)) return false; // 本地没有这条目录行：等目录同步回来再取
+    await _dedupeDshMirrorMessages(sessionId);
     final local = _storage.getMessagesForSession(sessionId);
     final localIds = local.map((m) => m.id).toSet();
     final claimed = <String>{};
@@ -1874,20 +1878,25 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     for (final m in incoming) {
       if (localIds.contains(m.id)) continue;
       ChatMessage? hit;
+      var bestDiffSec = 1 << 60;
       for (final l in local) {
         if (claimed.contains(l.id)) continue;
         if (l.id.startsWith('dsh:')) continue; // 带 dsh id 的旧缓存靠 id 对齐，不参与认领
         if (l.role != m.role) continue;
         final diffSec = l.createdAt.difference(m.createdAt).inSeconds.abs();
         if (m.role == MessageRole.user) {
-          if (diffSec > 600 || l.content.trim() != m.content.trim()) continue;
-          hit = l;
-          break;
+          // ⚠️ 用户在上一轮还在生成时发消息，App 本地会先记下临时 UUID 消息，
+          // 而 DSH 要到上一轮结束才收到它，两边时间差可能超过 10 分钟
+          // （V60 实测差了 12 分钟）。以前 600 秒窗口认领失败，手机就多出一条
+          // 同内容气泡。改成 6 小时内按同内容 + 时间最近优先认领。
+          if (diffSec > 6 * 3600 || l.content.trim() != m.content.trim()) continue;
+        } else if (diffSec > 1800) {
+          continue;
         }
-        // assistant：本机那份可能经过润色、正文和 DSH 原始输出不一样，只按同角色 + 时间就近认领。
-        if (diffSec > 1800) continue;
-        hit = l;
-        break;
+        if (diffSec < bestDiffSec) {
+          bestDiffSec = diffSec;
+          hit = l;
+        }
       }
       if (hit != null) {
         claimed.add(hit.id);
@@ -1907,6 +1916,57 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       notifyListeners();
     }
     return true;
+  }
+
+  /// 清掉 DSH 镜像会话里「本机临时 UUID 用户消息」和后来 DSH 同步回来的
+  /// `dsh:<sid>:<seq>` 用户消息同时存在的重复气泡。
+  ///
+  /// 只处理 user 角色、同会话、正文完全相同的一对一配对（时间最近优先）。
+  /// 保留本机那条（时间/状态/附件最完整），删掉 DSH 副本；从电脑端发的消息
+  /// 没有本机 UUID 对应，不会被删。合法重复发送的多条同内容消息会成对处理：
+  /// N 条本机 + N 条 DSH → 删掉 N 条 DSH，仍保留 N 条。
+  Future<void> _dedupeDshMirrorMessages(String sessionId) async {
+    if (!_isDshMirrorSession(sessionId)) return;
+    final local = _storage.getMessagesForSession(sessionId);
+    if (local.length < 2) return;
+    final localUsers = local
+        .where((m) =>
+            m.role == MessageRole.user && !m.id.startsWith('dsh:'))
+        .toList();
+    final dshUsers = local
+        .where((m) => m.role == MessageRole.user && m.id.startsWith('dsh:'))
+        .toList();
+    if (localUsers.isEmpty || dshUsers.isEmpty) return;
+    final usedLocal = <String>{};
+    final toDelete = <String>{};
+    for (final d in dshUsers) {
+      ChatMessage? best;
+      var bestDiffSec = 1 << 60;
+      for (final l in localUsers) {
+        if (usedLocal.contains(l.id)) continue;
+        if (l.content.trim() != d.content.trim()) continue;
+        final diffSec = l.createdAt.difference(d.createdAt).inSeconds.abs();
+        if (diffSec > 6 * 3600) continue;
+        if (diffSec < bestDiffSec) {
+          bestDiffSec = diffSec;
+          best = l;
+        }
+      }
+      if (best != null) {
+        usedLocal.add(best.id);
+        toDelete.add(d.id);
+      }
+    }
+    if (toDelete.isEmpty) return;
+    for (final id in toDelete) {
+      await _storage.deleteMessage(id);
+    }
+    debugPrint('[ChatProvider] 清理 DSH 镜像重复用户消息 ${toDelete.length} 条 ($sessionId)');
+    if (_isDisposed) return;
+    if (_currentSession?.id == sessionId && !_isGenerating) {
+      _messages = _storage.getMessagesForSession(sessionId);
+      notifyListeners();
+    }
   }
 
   /// 推送事件 dsh_messages（电脑端新消息实时转发，中继不存）：直接落本地缓存。
