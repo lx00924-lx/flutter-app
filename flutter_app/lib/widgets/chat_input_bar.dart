@@ -536,7 +536,7 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
 
       // 生成中发送 → 先弹「插话 / 排队」让用户选，和官方宿主一致
       if (widget.isGenerating) {
-        unawaited(_showSendModeSheet(finalText, attachments.isNotEmpty ? attachments : null, dshImages));
+        unawaited(_showSendModeSheet(finalText, attachments.isNotEmpty ? attachments : null, dshImages).catchError((_) {}));
         return;
       }
 
@@ -575,11 +575,6 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
           _pendingDshImages
             ..clear()
             ..addAll(savedDshImages);
-          if (savedAudioUri != null) {
-            _pendingAttachments.add(savedAudioUri);
-            _pendingFileDisplayNames.add('语音');
-            _pendingDshImages.add(null);
-          }
           _recordedPendingAudioUri = savedAudioUri;
           _recordedPendingAudioSec = savedAudioSec;
         });
