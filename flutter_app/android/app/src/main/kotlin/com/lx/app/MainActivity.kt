@@ -442,6 +442,14 @@ class MainActivity: FlutterActivity() {
                     val bytes = call.argument<ByteArray>("bytes")
                     result.success(if (bytes == null) null else decodeGbkBytes(bytes))
                 }
+                // 新鲜定位（#78，2026-12-25）：无 GMS/室内无 GPS 的机器上 geolocator 只等
+                // GPS_PROVIDER；这里同时问全部系统 provider，拿网络定位兜底。
+                "getFreshLocation" -> {
+                    val timeoutMs = call.argument<Number>("timeoutMs")?.toLong() ?: 12000L
+                    FreshLocation.fetch(applicationContext, timeoutMs) { loc ->
+                        result.success(loc)
+                    }
+                }
                 "requestNotificationPermission" -> {
                     val granted = requestNotificationPermissionIfNeeded()
                     result.success(granted)

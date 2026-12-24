@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:geolocator/geolocator.dart';
 
 /// 定位权限状态（把 geolocator 的一堆枚举收敛成界面关心的三档）。
@@ -21,6 +22,9 @@ class LocationUnavailableException implements Exception {
 ///
 /// 只在前台取一次位置，不做后台常驻定位；Windows 端不取位置（读手机上传的同一份快照）。
 class LocationService {
+  static const MethodChannel _androidChannel =
+      MethodChannel('com.lx.app/app_launcher');
+
   bool get platformSupportsForegroundLocation {
     if (kIsWeb) return false;
     return Platform.isAndroid || Platform.isIOS;
@@ -72,6 +76,42 @@ class LocationService {
     return age <= _maxFixAge;
   }
 
+  /// Android 原生多 provider 取一次新鲜定位（2026-12-25 加）。
+  ///
+  /// geolocator 在 Android 11 没有 GMS 时走 LocationManagerClient，且只选
+  /// GPS_PROVIDER（室内永远等不到）；V30 这类移植 ROM 上微信能定位靠的是网络定位。
+  /// 原生侧同时向 gps / network / fused 要位置，谁先给新鲜的就用谁。
+  Future<Position?> _tryAndroidFreshPosition() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final map = await _androidChannel.invokeMethod<Map<Object?, Object?>>(
+        'getFreshLocation',
+        {'timeoutMs': 12000},
+      );
+      if (map == null) return null;
+      final lat = (map['latitude'] as num?)?.toDouble();
+      final lon = (map['longitude'] as num?)?.toDouble();
+      final time = (map['time'] as num?)?.toInt();
+      final acc = (map['accuracy'] as num?)?.toDouble() ?? 0;
+      if (lat == null || lon == null || time == null) return null;
+      final pos = Position(
+        latitude: lat,
+        longitude: lon,
+        timestamp: DateTime.fromMillisecondsSinceEpoch(time, isUtc: true),
+        accuracy: acc,
+        altitude: 0,
+        altitudeAccuracy: 0,
+        heading: 0,
+        headingAccuracy: 0,
+        speed: 0,
+        speedAccuracy: 0,
+      );
+      return _isFresh(pos) ? pos : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 等第一条**新鲜**的位置。只监听位置流、不直接拿缓存：
   /// 缓存位置会先被过滤掉，一直等到真正的新定位或超时。
   Future<Position> _waitFreshPosition(LocationAccuracy accuracy, Duration limit) async {
@@ -113,6 +153,9 @@ class LocationService {
     if (!await isServiceEnabled()) {
       throw const LocationUnavailableException('service_disabled');
     }
+    // 先走 Android 原生多 provider（网络定位兜底）；拿不到再走原来的 geolocator 流程。
+    final native = await _tryAndroidFreshPosition();
+    if (native != null) return native;
     try {
       return await _waitFreshPosition(
           LocationAccuracy.high, const Duration(seconds: 20));
