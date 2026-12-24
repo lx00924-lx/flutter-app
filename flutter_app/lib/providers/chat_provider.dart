@@ -801,6 +801,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         _silentSyncFromServer();
       }
       unawaited(refreshDshMirrorQueueState());
+      // 回到前台也补一次 DSH 镜像按需历史：后台期间电脑端跑完的轮次（含
+      // 思考/工具过程）及时升级成富过程气泡；不是镜像会话时函数自己会 return。
+      unawaited(refreshCurrentDshMirrorHistory(force: true));
     }
   }
 
@@ -1933,6 +1936,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     } else {
       // 列表为空，自动创建全新干净会话
       createNewSession();
+    }
+    // 启动时若恢复到了 DSH 镜像会话，主动拉一次按需历史：把升级前缓存的
+    // 纯文本消息升级成带思考/工具过程的富气泡，并清掉旧的分步副本。
+    if (!_isDisposed) {
+      unawaited(refreshCurrentDshMirrorHistory(force: true));
     }
   }
 
