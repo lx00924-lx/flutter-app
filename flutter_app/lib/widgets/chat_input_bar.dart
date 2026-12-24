@@ -540,7 +540,7 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
         return;
       }
 
-      unawaited(_submitSend(finalText, attachments.isNotEmpty ? attachments : null, widget.onSend, dshImages));
+      unawaited(_submitSend(finalText, attachments.isNotEmpty ? attachments : null, widget.onSend, dshImages).catchError((_) {}));
     }
   }
 
@@ -551,6 +551,11 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
     ChatSendCallback action,
     List<Map<String, dynamic>>? dshImages,
   ) async {
+    final savedAttachments = List<String>.from(_pendingAttachments);
+    final savedDisplayNames = List<String>.from(_pendingFileDisplayNames);
+    final savedDshImages = List<Map<String, dynamic>?>.from(_pendingDshImages);
+    final savedAudioUri = _recordedPendingAudioUri;
+    final savedAudioSec = _recordedPendingAudioSec;
     try {
       await action(
         text,
@@ -563,13 +568,20 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
         setState(() {
           _pendingAttachments
             ..clear()
-            ..addAll(attachments ?? const <String>[]);
-          _pendingFileDisplayNames.clear();
+            ..addAll(savedAttachments);
+          _pendingFileDisplayNames
+            ..clear()
+            ..addAll(savedDisplayNames);
           _pendingDshImages
             ..clear()
-            ..addAll(dshImages ?? const <Map<String, dynamic>>[]);
-          _recordedPendingAudioUri = null;
-          _recordedPendingAudioSec = 0;
+            ..addAll(savedDshImages);
+          if (savedAudioUri != null) {
+            _pendingAttachments.add(savedAudioUri);
+            _pendingFileDisplayNames.add('语音');
+            _pendingDshImages.add(null);
+          }
+          _recordedPendingAudioUri = savedAudioUri;
+          _recordedPendingAudioSec = savedAudioSec;
         });
       }
       rethrow;

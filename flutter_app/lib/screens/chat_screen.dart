@@ -1106,6 +1106,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           content: Text(msg),
                           duration: const Duration(seconds: 6),
                         ));
+                      rethrow;
                     }
                   },
                   onStop: () async {
@@ -1138,6 +1139,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           content: Text(msg),
                           duration: const Duration(seconds: 6),
                         ));
+                      rethrow;
                     }
                   },
                   onEnqueue: (text, {attachments, dshImages}) => chat.enqueueMessage(

@@ -78,6 +78,8 @@ class _DshLiveSegment {
   bool ended = false;
   /// 历史重载后恢复实时气泡时使用的列表位置提示；失效后按时间顺序插回。
   int restoreIndex = -1;
+  /// 第一条 durable `assistant_message` 已固定本段气泡的创建时间；后续步骤不再漂移。
+  bool assistantMessageTimeFixed = false;
 
   _DshLiveSegment({
     required this.sessionId,
@@ -2312,7 +2314,10 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       local.status = incoming.status;
       changed = true;
     }
-    local.isStreaming = false;
+    final terminalStatus = _dshStatusPriority(incoming.status) > 0;
+    if (changed || terminalStatus) {
+      local.isStreaming = false;
+    }
 
     if (incoming.status == 'completed' &&
         local.content.contains('已被新消息打断')) {
@@ -2917,9 +2922,14 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         _rebuildDshLiveMessage(seg);
         changed = true;
       } else if (kind == 'assistant_message') {
+        var reorderSegment = false;
         final rawCreatedAt = ev['createdAt'];
-        if (rawCreatedAt != null && rawCreatedAt.toString().isNotEmpty) {
+        if (!seg.assistantMessageTimeFixed &&
+            rawCreatedAt != null &&
+            rawCreatedAt.toString().isNotEmpty) {
           seg.message.createdAt = _parseDshTime(rawCreatedAt);
+          seg.assistantMessageTimeFixed = true;
+          reorderSegment = true;
         }
         final buf = _dshLiveStep(seg, turn, step);
         final reasoning = ev['reasoning']?.toString() ?? '';
@@ -2931,7 +2941,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         final seq = int.tryParse(ev['seq']?.toString() ?? '');
         if (seq != null && !seg.eventSeqs.contains(seq)) seg.eventSeqs.add(seq);
         _rebuildDshLiveMessage(seg);
-        _insertMessageByDshOrder(seg.message);
+        if (reorderSegment) _insertMessageByDshOrder(seg.message);
         changed = true;
       } else if (kind == 'tool_call') {
         _dshLiveStep(seg, turn, step);
@@ -4852,9 +4862,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// 返回错误文案；null 表示已成功发出 session/cancel。
   Future<String?> stopCurrentTurn() async {
     if (_isDshMirrorSession(_currentSession?.id)) {
+      final wasGenerating = _isGenerating;
+      // 先清本地流式状态，避免 DSH cancel 等待或超时时界面一直停在生成中。
+      if (wasGenerating) _cancelLocalGenerationRuntime();
       final cancelError = await _cancelDshMirrorTurn();
-      if (_isGenerating) {
-        _cancelLocalGenerationRuntime();
+      if (wasGenerating) {
         final streaming = _messages.where((m) => m.isStreaming).toList();
         for (final message in streaming) {
           message.isStreaming = false;
