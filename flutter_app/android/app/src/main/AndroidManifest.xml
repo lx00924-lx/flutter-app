@@ -183,6 +183,75 @@
                 android:resource="@xml/lx_music_widget_info_large" />
         </receiver>
 
+        <!--
+          天气小组件的五种预设尺寸（2026-12-24 加）。
+          和音乐小组件一样，每种尺寸必须是独立 receiver + 独立 info xml。
+        -->
+        <receiver
+            android:name=".LxWeatherWidgetMiniProvider"
+            android:enabled="true"
+            android:exported="true"
+            android:label="天气（2×1 迷你）">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/lx_weather_widget_info_mini" />
+        </receiver>
+
+        <receiver
+            android:name=".LxWeatherWidgetProvider"
+            android:enabled="true"
+            android:exported="true"
+            android:label="天气（3×1）">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/lx_weather_widget_info" />
+        </receiver>
+
+        <receiver
+            android:name=".LxWeatherWidgetMediumProvider"
+            android:enabled="true"
+            android:exported="true"
+            android:label="天气（3×2）">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/lx_weather_widget_info_medium" />
+        </receiver>
+
+        <receiver
+            android:name=".LxWeatherWidgetWideProvider"
+            android:enabled="true"
+            android:exported="true"
+            android:label="天气时钟（5×1）">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/lx_weather_widget_info_wide" />
+        </receiver>
+
+        <receiver
+            android:name=".LxWeatherWidgetForecastProvider"
+            android:enabled="true"
+            android:exported="true"
+            android:label="天气预报（5×2）">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/lx_weather_widget_info_forecast" />
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

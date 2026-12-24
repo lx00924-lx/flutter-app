@@ -7,6 +7,7 @@ import '../models/weather_snapshot.dart';
 import '../services/location_service.dart';
 import '../services/storage_service.dart';
 import '../services/weather_api_service.dart';
+import '../services/weather_widget_service.dart';
 import '../utils/weather_format.dart';
 import 'settings_provider.dart';
 
@@ -87,6 +88,9 @@ class WeatherProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (cached != null && cached.weather != null) {
       _status = WeatherUiStatus.ready;
       _usingCache = true;
+      unawaited(WeatherWidgetService.instance.sync(cached, usingCache: true));
+    } else {
+      unawaited(WeatherWidgetService.instance.clear());
     }
   }
 
@@ -141,6 +145,7 @@ class WeatherProvider extends ChangeNotifier with WidgetsBindingObserver {
     _snapshot = null;
     _status = WeatherUiStatus.idle;
     _usingCache = false;
+    unawaited(WeatherWidgetService.instance.clear());
   }
 
   void _onSettingsChanged() {
@@ -374,6 +379,12 @@ class WeatherProvider extends ChangeNotifier with WidgetsBindingObserver {
       if (generation == _generation) {
         _refreshing = false;
         _safeNotify();
+        final widgetSnapshot =
+            _status == WeatherUiStatus.ready && _snapshot?.weather != null
+                ? _snapshot
+                : null;
+        unawaited(WeatherWidgetService.instance
+            .sync(widgetSnapshot, usingCache: _usingCache));
       }
     }
   }

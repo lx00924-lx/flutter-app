@@ -170,7 +170,13 @@ class WidgetDeepLinkService {
   /// ⚠️ 这些 id 必须和 `module_registry.dart` 里 `appModules` 的 id 一致 ——
   /// 不一致的话 [openModule] 找不到就静默返回，症状同样是"点了没反应"。
   /// `test/widget_deep_link_test.dart` 里有一条测试把两边钉在一起。
-  static const Set<String> _moduleRoutes = {'music', 'chat', 'sessions', 'settings'};
+  static const Set<String> _moduleRoutes = {
+    'music',
+    'weather',
+    'chat',
+    'sessions',
+    'settings',
+  };
 
   /// 给测试用的白名单只读副本。
   @visibleForTesting
