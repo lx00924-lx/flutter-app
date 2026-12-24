@@ -47,7 +47,17 @@ class LocationService {
   /// 弹系统权限框。Android 上拒绝两次 / 选「不再询问」后系统自己不再弹，返回 deniedForever。
   Future<LocationAccess> requestPermission() async {
     try {
-      return _map(await Geolocator.requestPermission());
+      final started = DateTime.now();
+      final access = _map(await Geolocator.requestPermission());
+      final elapsed = DateTime.now().difference(started);
+      // 部分 ROM（实测 V30 MIUI）在勾选「拒绝且不再询问」后，geolocator 仍报 denied；
+      // 但系统已不再弹框，请求会立刻返回（正常弹框等用户点至少要几百毫秒）。
+      // 这种情况按永久拒绝处理，否则点卡片只会无限空转、进不了应用设置。
+      if (access == LocationAccess.denied &&
+          elapsed < const Duration(milliseconds: 500)) {
+        return LocationAccess.deniedForever;
+      }
+      return access;
     } catch (_) {
       return LocationAccess.denied;
     }

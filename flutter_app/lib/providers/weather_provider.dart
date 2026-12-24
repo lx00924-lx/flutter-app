@@ -294,6 +294,12 @@ class WeatherProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (_status == WeatherUiStatus.denied) {
       await _performRefresh(
           requestPermission: true, userInitiated: true, force: true);
+      // 已经拒绝过一次、再点又重新请求后仍是 denied：Android 上这就是第二次拒绝
+      // （永久拒绝）；有些 ROM 的 geolocator 不报 deniedForever，这里兜底升级。
+      if (!_disposed && _status == WeatherUiStatus.denied) {
+        _status = WeatherUiStatus.deniedForever;
+        _safeNotify();
+      }
       return;
     }
     if (_status == WeatherUiStatus.deniedForever) {
