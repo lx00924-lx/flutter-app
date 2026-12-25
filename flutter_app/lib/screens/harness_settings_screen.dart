@@ -776,42 +776,8 @@ class _HarnessSettingsScreenState extends State<HarnessSettingsScreen> {
                       // 已挪到「设置 ➔ 系统与常规维护」，用户在那儿才找得到。
                     ],
                     const SizedBox(height: 16),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('默认 Agent 模式', style: TextStyle(fontSize: 14)),
-                      subtitle: Text(
-                        s.defaultAgentMode ? '已开启（优先执行电脑本地 Agent 操作）' : '已关闭（直接与 App 模型对话）',
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                      value: s.defaultAgentMode,
-                      onChanged: (val) {
-                        s.defaultAgentMode = val;
-                        sp.updateSettings(s);
-                      },
-                    ),
-                    const SizedBox(height: 8),
-                    // 二次润色：给"我就要电脑端原样输出"的用户一个开关。
-                    // 关掉后中继不再调主模型总结，直接把宿主回传的原始输出显示出来。
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('二次润色（用主模型总结执行结果）', style: TextStyle(fontSize: 14)),
-                      subtitle: Text(
-                        s.agentPolish
-                            ? '已开启：电脑端跑完后，由 App 里配置的模型把结果整理成一段回复'
-                            : '已关闭：直接显示电脑端的原始输出（不改写、不压缩；思维链与执行步骤照常显示）',
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                      value: s.agentPolish,
-                      onChanged: (val) {
-                        s.agentPolish = val;
-                        sp.updateSettings(s);
-                        _snack(
-                          val ? '已开启二次润色' : '已关闭二次润色：下一条消息直接显示电脑端原始输出',
-                          isError: false,
-                        );
-                      },
-                    ),
-                    const SizedBox(height: 8),
+                    // 原「默认 Agent 模式 / 二次润色」开关已移除：
+                    // DSH 会话固定走 Agent，普通会话固定直连模型；Agent 输出不再做二次润色。
                     // 配对 Token（非文本选取，仅支持纯随机生成，支持长按复制完整真实 Token）
                     Row(
                       children: [

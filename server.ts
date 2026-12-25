@@ -2676,21 +2676,10 @@ async function runServerSideGeneration({
   // （保留已生成的内容与执行结果），放在 try 内会取不到作用域。
   const isAgentMode = settings?.agentMode === true;
   let agentExecutionResult: { status: 'completed' | 'failed'; steps: string[]; rawOutput?: string; timestamp?: string } | null = null;
-  /** Agent 阶段是否失败：失败时**不进入润色阶段**（绝不能拿主模型替 Agent 作答）。 */
+  /** Agent 阶段是否失败：失败时不再继续生成（绝不能拿主模型替 Agent 作答）。 */
   let agentStageFailed = false;
   let accumulatedContent = "";
   let accumulatedReasoning = "";
-
-  /**
-   * 润色阶段那条「回答气泡」的消息 id。
-   *
-   * 为什么要把过程与回答拆成两条消息：用户明确要求"DSH 的过程"和"主聊天模型润色后的
-   * 回答"是两个消息框 —— 以前润色结果直接覆盖过程消息的正文，App 上只看到一个框，
-   * 而且过程里那些思考/工具步骤会被答案挤掉。现在润色内容落在**另一条消息**上
-   * （独立 id、独立落库），过程消息的正文保留宿主自己说的话。
-   * 只有「Agent 模式 + 真的走润色」时才有值；关润色时连模型都不调，自然也没有这条。
-   */
-  let polishAnswerId: string | undefined;
 
   try {
     // 修复：客户端字段是 harnessToken，此前误读 agentToken 导致永远取空 → 全落默认 token
@@ -2700,14 +2689,12 @@ async function runServerSideGeneration({
       if (chunk) accumulatedContent += chunk;
       if (reasoningChunk) accumulatedReasoning += reasoningChunk;
       genState.content = accumulatedContent;
-      // polishAnswerId 有值 = 现在是润色阶段，这段内容属于「回答气泡」而不是过程消息
       const chunkPayload = {
         messageId: assistantMessageId,
         chunk,
         reasoningChunk: reasoningChunk || "",
         fullContent: accumulatedContent,
         fullReasoning: accumulatedReasoning,
-        ...(polishAnswerId ? { answerMessageId: polishAnswerId } : {}),
       };
       io.to(`user_${userId}`).emit("chat_chunk", chunkPayload);
       generationEvents.emit(`chunk_${assistantMessageId}`, chunkPayload);
@@ -2971,30 +2958,8 @@ async function runServerSideGeneration({
       return;
     }
 
-    /**
-     * 是否真的走「二次润色」这一步（用 App 配的主模型把电脑端执行结果总结一遍）。
-     *
-     * 两种情况下不走：
-     * 1. App 没配主模型 Key —— 实测过：卡片 apiKey 空着时兜底逻辑会把 Authorization
-     *    写成 `Bearer lm-studio`（见下面 apiKey || "lm-studio"）→ 请求 api.deepseek.com
-     *    直接 401，App 把原始报错追加进气泡（"Your api key: ****udio is invalid" 里
-     *    的 udio 就是 lm-studio 的尾巴）。Agent 那一轮其实已经跑完，不该被污染。
-     * 2. 用户显式关掉了「二次润色」（settings.agentPolish === false）—— 这类用户要的
-     *    就是电脑端的原始输出，再让主模型改写一遍只会换措辞，还可能顺带编内容。
-     */
-    const polishingEnabled = !!settings?.apiKey && settings?.agentPolish !== false;
-    const polishSkippedByUser = isAgentMode && settings?.agentPolish === false;
-
-    // 本地执行结束（成功或失败）→ 进入"润色"阶段。
-    // 客户端据此判断此刻插话是否安全：执行阶段插话会丢掉正在跑的任务，
-    // 润色阶段插话只是掐断一段便宜的文本生成。
-    // 不润色时**不要**发这个事件，否则界面会白等一段根本不存在的"整理中"。
-    if (isAgentMode && polishingEnabled) {
-      // 这条消息就是"主模型润色后的回答"，与过程消息分开落库、分开推给 App
-      polishAnswerId = randomUUID();
-      genState.phase = 'polishing';
-      generationEvents.emit(`phase_${assistantMessageId}`, { phase: 'polishing', answerMessageId: polishAnswerId });
-    }
+    // 二次润色已移除：Agent 执行完毕直接使用宿主原始输出，不再调用主模型总结/改写，
+    // 也不再拆出第二条「回答气泡」。
 
     const apiEndpoint = settings?.apiEndpoint?.trim();
     /**
@@ -3012,13 +2977,11 @@ async function runServerSideGeneration({
     let contextLength = settings?.contextLength || 30000;
     const sessionSummary = settings?.sessionSummary;
 
-    if (isAgentMode && !polishingEnabled) {
+    if (isAgentMode) {
       const raw = (agentExecutionResult?.rawOutput ?? '').toString().trim();
       const notice = raw.length > 0
         ? raw
-        : (polishSkippedByUser
-            ? '本地 Agent 已完成本轮执行（已关闭二次润色，这一轮没有文本输出）。'
-            : '本地 Agent 已完成本轮执行（未配置主模型 Key，跳过二次总结）。');
+        : '本地 Agent 已完成本轮执行（这一轮没有文本输出）。';
       const doneMessage = {
         id: assistantMessageId,
         sessionId: resolvedSessionId,
@@ -3045,11 +3008,7 @@ async function runServerSideGeneration({
       });
       genState.status = 'completed';
       genState.content = notice;
-      console.log(
-        polishSkippedByUser
-          ? '[Server Background Gen] 跳过二次润色：用户已关闭该功能（直接用电脑端输出）'
-          : '[Server Background Gen] 跳过二次总结：App 未配置主模型 Key（agent 模式直接用 Agent 输出）',
-      );
+      console.log('[Server Background Gen] Agent 模式直接返回宿主原始输出（二次润色已移除）');
       return;
     }
 
@@ -3261,8 +3220,8 @@ async function runServerSideGeneration({
     genState.status = 'completed';
     genState.content = accumulatedContent;
 
-    // 过程消息（A）的正文 = 宿主自己说的话（原始输出），不是润色结果；
-    // 润色结果落到另一条消息（B）上，两者在 App 里是两个消息框。
+    // 过程消息（A）的正文 = 宿主自己说的话（原始输出）；二次润色已移除，
+    // 不再生成额外的回答消息（B）。
     const rawAgentOutput = (agentExecutionResult?.rawOutput ?? '').toString().trim();
     const processContent = isAgentMode ? rawAgentOutput : accumulatedContent;
     const processReasoning = isAgentMode ? '' : accumulatedReasoning;
@@ -3282,35 +3241,16 @@ async function runServerSideGeneration({
     };
     await upsertMessage(userId, finalAssistantMessage);
 
-    // 回答消息（B）：只有 Agent 模式 + 真的润色过才存在
-    if (isAgentMode && polishAnswerId && accumulatedContent.trim().length > 0) {
-      await upsertMessage(userId, {
-        id: polishAnswerId,
-        sessionId: resolvedSessionId,
-        role: 'assistant',
-        content: accumulatedContent,
-        reasoningContent: accumulatedReasoning,
-        thought: accumulatedReasoning,
-        timestamp: new Date().toISOString(),
-        type: 'text',
-        status: 'completed',
-        // 不是"过程"消息：App 不在这条上挂思考/执行步骤卡片
-        isAgentMode: false,
-      });
-    }
-
     const completedPayload = {
       messageId: assistantMessageId,
       content: processContent,
       reasoningContent: processReasoning,
       isAgentMode: isAgentMode || false,
       agentExecution: agentExecutionResult,
-      ...(isAgentMode && polishAnswerId ? { answerMessageId: polishAnswerId, answerContent: accumulatedContent } : {}),
     };
     io.to(`user_${userId}`).emit("chat_completed", completedPayload);
     generationEvents.emit(`completed_${assistantMessageId}`, completedPayload);
-    console.log(`[Server Background Gen] Completed for msg ${assistantMessageId} (${accumulatedContent.length} chars)` +
-      (polishAnswerId ? ` + answer ${polishAnswerId}` : ''));
+    console.log(`[Server Background Gen] Completed for msg ${assistantMessageId} (${accumulatedContent.length} chars)`);
 
   } catch (err: any) {
     // 用户主动插话/停止：保留已经生成的部分，标成"已打断"，不当成错误

@@ -729,14 +729,6 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
     }
   }
 
-  void _toggleAgentMode() {
-    final sp = context.read<SettingsProvider>();
-    final s = sp.settings;
-    final newMode = !s.defaultAgentMode;
-    s.defaultAgentMode = newMode;
-    sp.updateSettings(s);
-  }
-
   /// 渲染选择框卡片里的一个问题：标题 + 正文 + 逐项带描述的选项。
   ///
   /// 交互按问题类型分两种：
@@ -1210,8 +1202,7 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
     final isDark = theme.brightness == Brightness.dark;
     final settingsProvider = context.watch<SettingsProvider>();
     final chatState = context.watch<ChatProvider>();
-    final isAgentMode = settingsProvider.settings.defaultAgentMode;
-    final isHarnessOnline = settingsProvider.settings.isHarnessOnline;
+    final isAgentMode = chatState.isCurrentSessionAgent;
 
     final canSend = _hasText ||
         _pendingAttachments.isNotEmpty ||
@@ -1885,68 +1876,8 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
               Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  // 1. Agent 模式切换胶囊按钮（保留在输入框左侧）
-                  InkWell(
-                    onTap: _toggleAgentMode,
-                    borderRadius: BorderRadius.circular(20),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 200),
-                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: isAgentMode
-                          ? const Color(0xFF0284C7).withOpacity(0.18)
-                          : (isDark ? const Color(0xFF1E293B) : const Color(0xFFF1F5F9)),
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(
-                          color: isAgentMode
-                            ? const Color(0xFF0284C7).withOpacity(0.5)
-                            : (isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0)),
-                          width: 1,
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            isAgentMode ? Icons.smart_toy_outlined : Icons.auto_awesome,
-                            size: 14,
-                            color: isAgentMode
-                              ? const Color(0xFF0284C7)
-                              : (isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B)),
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            isAgentMode ? 'Agent' : '普通',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: isAgentMode ? FontWeight.bold : FontWeight.normal,
-                              color: isAgentMode
-                                ? const Color(0xFF0284C7)
-                                : (isDark ? const Color(0xFFCBD5E1) : const Color(0xFF475569)),
-                            ),
-                          ),
-                          if (isAgentMode) ...[
-                            const SizedBox(width: 4),
-                            Container(
-                              width: 6,
-                              height: 6,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                // 在线 = 绿点；离线 = **灰点**。
-                                // 原来是琥珀黄（#F59E0B），用户 2026-10-24 要求改灰：
-                                // 黄色在状态语义里是"警告"，而 agent 离线是常态，
-                                // 一直亮着警示色会让人误以为出了问题。
-                                color: isHarnessOnline
-                                    ? const Color(0xFF10B981)
-                                    : (isDark ? const Color(0xFF64748B) : const Color(0xFF94A3B8)),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
+                  // 原 Agent/普通模式切换胶囊已移除：会话类型由是否属于 Agent 后端
+                  // 决定，DSH 会话隐式走 Agent，普通会话走直连模型。
 
                   // 2. 文本输入框与麦克风按钮
                   Expanded(

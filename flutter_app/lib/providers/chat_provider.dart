@@ -3596,9 +3596,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       await _storage.saveSession(_currentSession!);
     }
 
-    // #7：`dsh:` 开头的会话是电脑端 DSH 会话的镜像 —— 在里面发消息一律走 Agent 模式，
-    // 续写对应的 DSH 会话（否则普通 API 模式的回复会被塞进这个镜像会话里，两边对不上）。
-    final isAgentMode = settingsProvider.settings.defaultAgentMode || _isDshMirrorSession(_currentSession?.id);
+    // `dsh:` 镜像会话已在上面提前返回；走到这里的普通会话固定直连模型，
+    // 不再读取已移除的「默认 Agent 模式」开关。
+    const isAgentMode = false;
     // 开新一轮：清空上一轮的思考/步骤缓冲（也含被插话打断的半截）
     _resetTurnTrace();
     final assistantMsg = ChatMessage(
@@ -3635,8 +3635,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       'agentReasoningEffort': settingsProvider.settings.agentReasoningEffort,
       'agentPermission': settingsProvider.settings.agentPermission,
       'agentModel': settingsProvider.settings.agentModel,
-      // 中继据此决定是否用主模型"二次润色"：关掉就直接回传电脑端的原始输出
-      'agentPolish': settingsProvider.settings.agentPolish,
+      // 二次润色已移除：Agent 由后端直接输出最终结果。
       'sessionSummary': _currentSession?.summary,
     };
 
@@ -4090,7 +4089,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         'modelName': activeEp?.modelName ?? '',
         'systemInstruction': settingsProvider.settings.systemPrompt,
         'contextLength': activeEp?.contextLength ?? 30000,
-        'agentMode': settingsProvider.settings.defaultAgentMode,
+        'agentMode': false,
         'agentToken': settingsProvider.settings.harnessToken,
         'agentHarnessUrl': settingsProvider.settings.harnessServiceUrl,
         'agentWorkspace': _effectiveAgentWorkspace(),
@@ -4346,7 +4345,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// 规则和 [regenerateLatestAssistantMessage] 的守卫**必须完全一致** —— 菜单里
   /// 看得见的，点下去一定执行；看不见的，就算绕过界面调用也进不去。
   ///
-  /// 为什么不再看 `settings.defaultAgentMode`：那是**新消息**的默认模式，跟一条历史
+  /// 为什么不再看新消息默认设置：默认 Agent 模式开关已移除，而且它跟一条历史
   /// 消息属于哪种模式毫无关系。以前带着它，只要默认模式设成 agent，连普通对话的回答
   /// 都长按不出「重新生成」。
   bool canRegenerateMessage(ChatMessage msg) {
@@ -4438,7 +4437,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     // 🛡️ Agent 模式必须通过与长按菜单相同的裁决：只有渲染时已经向中继核对完成、
     // 并确认没有派发，才允许进入重试。直接调用也不能绕过 pending / 查询失败状态。
     if (targetMsg.isAgentMode && !canRegenerateMessage(targetMsg)) return false;
-    // ⚠️ 不看 `settings.defaultAgentMode`：那是新消息的默认值，跟历史消息的模式无关。
+    // ⚠️ 不看新消息默认设置：默认 Agent 模式开关已移除，跟历史消息的模式无关。
     // Agent 轮次的「润色回答」气泡 isAgentMode=false，但重发会把整轮任务再跑一遍。
     if (!targetMsg.isAgentMode && _isAgentPolishAnswer(idx)) return false;
 
@@ -4512,7 +4511,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       'agentPermission': settingsProvider.settings.agentPermission,
       'agentModel': settingsProvider.settings.agentModel,
       // 中继据此决定是否用主模型"二次润色"：关掉就直接回传电脑端的原始输出
-      'agentPolish': settingsProvider.settings.agentPolish,
+      // 二次润色已移除：Agent 由后端直接输出最终结果。
       'sessionSummary': _currentSession?.summary,
     };
 

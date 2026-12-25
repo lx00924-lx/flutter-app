@@ -161,7 +161,6 @@ class AppSettings {
   bool autoSpeakResponse; // 开启时 AI 回复自动朗读，关闭时不启用
 
   // --- 5. 本地 Agent 宿主 (本地电脑 Agent 桥接) ---
-  bool defaultAgentMode;
   String harnessToken;
   String harnessServiceUrl; // 默认 http://127.0.0.1:19387（DSH 桌面版固定端口；dsh web / npx 为 3080）
   // 2026-10-01 删除 localBridgeWsUrl / localAgentToken 两个字段。
@@ -175,13 +174,6 @@ class AppSettings {
   String agentReasoningEffort; // 'high' | 'medium' | 'low'
   String agentPermission; // 'workspace-write' | 'read-only' | 'full-access'
   String agentModel; // 'deepseek-v4-flash'
-
-  /// 是否用主模型对电脑端的执行结果做「二次润色」（默认开）。
-  ///
-  /// 关掉后中继直接回传电脑端的原始输出（`agentExecution.rawOutput`），不再让主模型
-  /// 总结/改写一遍 —— 给"我就要 DSH 原样输出"的用户用：润色会换措辞、压缩细节，
-  /// 有时还会把执行过程里的关键信息丢掉。属于用户设置，跟随云端漫游。
-  bool agentPolish;
 
   /// 启动应用时自动拉起电脑端桥接（默认关：由用户自己决定，见设置页开关）。
   ///
@@ -355,7 +347,6 @@ class AppSettings {
     this.ttsAutoPlayInCall = true,
     this.autoSpeakResponse = false,
     // Harness（配对 Token 不再硬编码：留空后由 fromMap 自动为每台设备随机生成）
-    this.defaultAgentMode = false,
     this.harnessToken = '',
     this.harnessServiceUrl = 'http://127.0.0.1:19387',
     // 不再预设 'deepseek-agent' 这类并不存在的假工作区：默认留空，
@@ -367,7 +358,6 @@ class AppSettings {
     this.agentReasoningEffort = 'high',
     this.agentPermission = 'workspace-write',
     this.agentModel = 'deepseek-v4-flash',
-    this.agentPolish = true,
     // 辅助
     String? githubOwner,
     String? githubRepo,
@@ -449,7 +439,6 @@ class AppSettings {
       'ttsPitch': ttsPitch,
       'ttsAutoPlayInCall': ttsAutoPlayInCall,
       'autoSpeakResponse': autoSpeakResponse,
-      'defaultAgentMode': defaultAgentMode,
       'harnessToken': harnessToken,
       'harnessServiceUrl': harnessServiceUrl,
       'targetWorkspace': targetWorkspace,
@@ -459,7 +448,6 @@ class AppSettings {
       'agentReasoningEffort': agentReasoningEffort,
       'agentPermission': agentPermission,
       'agentModel': agentModel,
-      'agentPolish': agentPolish,
       'githubOwner': githubOwner,
       'githubRepo': githubRepo,
       'customDataPath': customDataPath,
@@ -603,7 +591,6 @@ class AppSettings {
       ttsPitch: (map['ttsPitch'] as num?)?.toDouble() ?? 1.0,
       ttsAutoPlayInCall: map['ttsAutoPlayInCall'] as bool? ?? true,
       autoSpeakResponse: map['autoSpeakResponse'] as bool? ?? false,
-      defaultAgentMode: map['defaultAgentMode'] as bool? ?? false,
       // 配对 Token：不再回退到全局硬编码默认值。
       // 旧数据若是历史默认值（所有设备共用）或为空，则本地重新随机生成，
       // 生成结果由 SettingsProvider 落盘并同步到云端设置。
@@ -619,7 +606,6 @@ class AppSettings {
       agentReasoningEffort: map['agentReasoningEffort']?.toString() ?? 'high',
       agentPermission: map['agentPermission']?.toString() ?? 'workspace-write',
       agentModel: map['agentModel']?.toString() ?? 'deepseek-v4-flash',
-      agentPolish: map['agentPolish'] as bool? ?? true,
       // 仓库归属不接受云端/缓存里的值：setter 是空的，这里传什么都会被忽略，
       // 一律以随包固化的 officialGithub* 为准（防"设置被同步成别人的仓库"）。
       githubOwner: officialGithubOwner,
