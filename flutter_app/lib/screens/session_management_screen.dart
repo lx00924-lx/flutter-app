@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import '../models/agent_backend.dart';
 import '../models/chat_session.dart';
 import '../providers/chat_provider.dart';
 import '../services/storage_service.dart';
@@ -638,8 +639,8 @@ class _SessionManagementScreenState extends State<SessionManagementScreen> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final allSessions = chat.sessions;
     final currentSession = chat.currentSession;
-    final ordinaryAll = allSessions.where((s) => !s.id.startsWith('dsh:')).toList();
-    final dshAll = allSessions.where((s) => s.id.startsWith('dsh:')).toList();
+    final ordinaryAll = allSessions.where((s) => !AgentBackends.isAgentSession(s.id)).toList();
+    final dshAll = allSessions.where((s) => AgentBackends.isAgentSession(s.id)).toList();
 
     bool matchesSearch(ChatSession s) {
       if (_searchKeyword.isEmpty) return true;

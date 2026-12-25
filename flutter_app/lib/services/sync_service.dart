@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:web_socket_channel/io.dart';
 import '../models/app_settings.dart';
+import '../models/agent_backend.dart';
 import '../config/app_config.dart';
 import '../models/chat_message.dart';
 import '../models/chat_session.dart';
@@ -1122,7 +1123,7 @@ class SyncService {
     // 2026-12-23：DSH 会话（dsh: 开头）的消息不落中继 —— 它们是电脑端 DSH 对话的本地缓存，
     // 中继只存会话目录；消息由桥接实时转发 / 点开会话时按需取。这里直接跳过，不入待推队列。
     final nonDshMessages = messages
-        .where((m) => !m.sessionId.trim().startsWith('dsh:'))
+        .where((m) => !AgentBackends.isAgentSession(m.sessionId.trim()))
         .toList();
     if (nonDshMessages.isEmpty) return true;
 
@@ -1341,7 +1342,7 @@ class SyncService {
           // 旧架构留下的 dsh: 删除信号（例如归档/清理时误产生的）一律忽略，
           // 否则每次同步都会把手机本地这份删掉，取消归档也回不来。
           // 电脑端真删了 DSH 会话时，中继目录对账会直接发 session_deleted，不走这里。
-          if (id.startsWith('dsh:')) continue;
+          if (AgentBackends.isAgentSession(id)) continue;
           // 无论本地有没有，都记进"本轮跳过的 id"：云端那份可能还在，
           // 不跳过就会被重建。
           deletedSessionIds.add(id);
@@ -1596,7 +1597,7 @@ class SyncService {
         touchedOut?.add(l.id);
         continue;
       }
-      if (l.id.startsWith('dsh:')) {
+      if (AgentBackends.isAgentSession(l.id)) {
         // DSH 目录是 dsh: 会话的唯一真相：标题（含 DSH 自动生成的标题）、工作区、归档状态
         // 一律跟云端目录对齐，不按 updatedAt 比大小 —— 手机乐观改名/新建时本地时间可能更新，
         // 但最终仍要以电脑端 DSH 的目录为准。归档状态改了不会动会话的 updatedAt，所以也不能只按「谁更新」。
@@ -2421,12 +2422,13 @@ class SyncService {
     required String sessionId,
     required String clientSessionId,
     int limit = 120,
+    String backend = AgentBackends.dsh,
   }) async {
     final cleanToken = token.trim();
     if (cleanToken.isEmpty) return {'ok': false, 'messages': const [], 'error': '没有桥接 Token'};
     try {
       final resp = await _dio.post(
-        '$serverBaseUrl/api/agent/dsh-history',
+        '$serverBaseUrl/api/agent/$backend/history',
         data: {
           'userId': userId.trim(),
           'token': cleanToken,
@@ -2488,6 +2490,7 @@ class SyncService {
     required String token,
     required String sessionId,
     required String clientSessionId,
+    String backend = AgentBackends.dsh,
   }) async {
     final cleanToken = token.trim();
     if (cleanToken.isEmpty) {
@@ -2495,7 +2498,7 @@ class SyncService {
     }
     try {
       final resp = await _dio.post(
-        '$serverBaseUrl/api/agent/dsh-queue-state',
+        '$serverBaseUrl/api/agent/$backend/queue-state',
         data: {
           'userId': userId.trim(),
           'token': cleanToken,
@@ -2535,6 +2538,7 @@ class SyncService {
     List<String>? attachments,
     String mode = 'queue',
     required String clientSessionId,
+    String backend = AgentBackends.dsh,
   }) async {
     final cleanToken = token.trim();
     if (cleanToken.isEmpty) {
@@ -2542,7 +2546,7 @@ class SyncService {
     }
     try {
       final resp = await _dio.post(
-        '$serverBaseUrl/api/agent/dsh-prompt',
+        '$serverBaseUrl/api/agent/$backend/prompt',
         data: {
           'userId': userId.trim(),
           'token': cleanToken,
@@ -2585,6 +2589,7 @@ class SyncService {
     required String itemId,
     required Map<String, dynamic> action,
     required String clientSessionId,
+    String backend = AgentBackends.dsh,
   }) async {
     final cleanToken = token.trim();
     if (cleanToken.isEmpty) {
@@ -2592,7 +2597,7 @@ class SyncService {
     }
     try {
       final resp = await _dio.post(
-        '$serverBaseUrl/api/agent/dsh-queue-action',
+        '$serverBaseUrl/api/agent/$backend/queue-action',
         data: {
           'userId': userId.trim(),
           'token': cleanToken,
@@ -2632,6 +2637,7 @@ class SyncService {
     required String token,
     required String sessionId,
     required String clientSessionId,
+    String backend = AgentBackends.dsh,
   }) async {
     final cleanToken = token.trim();
     if (cleanToken.isEmpty) {
@@ -2639,7 +2645,7 @@ class SyncService {
     }
     try {
       final resp = await _dio.post(
-        '$serverBaseUrl/api/agent/dsh-cancel',
+        '$serverBaseUrl/api/agent/$backend/cancel',
         data: {
           'userId': userId.trim(),
           'token': cleanToken,
@@ -2677,12 +2683,13 @@ class SyncService {
     required String sessionId,
     required bool archived,
     required String clientSessionId,
+    String backend = AgentBackends.dsh,
   }) async {
     final cleanToken = token.trim();
     if (cleanToken.isEmpty) return {'ok': false, 'error': '没有桥接 Token'};
     try {
       final resp = await _dio.post(
-        '$serverBaseUrl/api/agent/dsh-archive-session',
+        '$serverBaseUrl/api/agent/$backend/archive-session',
         data: {
           'userId': userId.trim(),
           'token': cleanToken,
@@ -2716,6 +2723,7 @@ class SyncService {
     required String sessionId,
     required String title,
     required String clientSessionId,
+    String backend = AgentBackends.dsh,
   }) async {
     final cleanToken = token.trim();
     final cleanTitle = title.trim();
@@ -2723,7 +2731,7 @@ class SyncService {
     if (cleanTitle.isEmpty) return {'ok': false, 'error': '标题不能为空'};
     try {
       final resp = await _dio.post(
-        '$serverBaseUrl/api/agent/dsh-rename-session',
+        '$serverBaseUrl/api/agent/$backend/rename-session',
         data: {
           'userId': userId.trim(),
           'token': cleanToken,

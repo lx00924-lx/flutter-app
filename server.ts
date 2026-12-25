@@ -8906,8 +8906,10 @@ if %errorlevel% neq 0 (
 
   // App 点开某个 DSH 会话时按需取消息：中继把请求转给电脑端桥接，拿到结果原样回给 App，自己不存。
   // 返回的消息 id 仍是 `dsh:<dshSessionId>:<seq>`，App 按 id + 内容去重后只落本地缓存。
-  app.post("/api/agent/dsh-live", async (req, res) => {
+  app.post(["/api/agent/dsh-live", "/api/agent/:backend/live"], async (req: any, res) => {
     try {
+      const backend = String(req.params?.backend || req.body?.backend || "dsh").trim().toLowerCase();
+      if (!/^[a-z0-9_-]{1,24}$/.test(backend)) return res.status(400).json({ error: "无效的 Agent 后端" });
       const cleanToken = (req.body?.token || "").toString().trim();
       if (!isPlausibleAgentToken(cleanToken)) {
         return res.status(401).json({ error: "无效或缺失的 Agent Token" });
@@ -8915,10 +8917,11 @@ if %errorlevel% neq 0 (
       const owner = await resolveTokenOwnerUserId(cleanToken);
       if (!owner) return res.status(403).json({ error: "Token 未绑定任何账号" });
       let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith(`${backend}:`)) rawSid = rawSid.slice(backend.length + 1);
       if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
       if (!rawSid) return res.status(400).json({ error: "缺少 sessionId" });
       const rawMsgs = Array.isArray(req.body?.messages) ? req.body.messages : [];
-      const appSessionId = `dsh:${rawSid}`;
+      const appSessionId = `${backend}:${rawSid}`;
       const messages = rawMsgs
         .filter((m: any) =>
           m && m.id && m.role &&
@@ -8957,8 +8960,10 @@ if %errorlevel% neq 0 (
 
   // DSH 镜像会话实时过程帧：电脑端 DSH 自己发起的轮次（以及被 DSH 接管的排队/
   // 插话轮次）由桥接的 session/follow 旁观流转发到这里，只广播给在线设备、不落库。
-  app.post("/api/agent/dsh-stream", async (req, res) => {
+  app.post(["/api/agent/dsh-stream", "/api/agent/:backend/stream"], async (req: any, res) => {
     try {
+      const backend = String(req.params?.backend || req.body?.backend || "dsh").trim().toLowerCase();
+      if (!/^[a-z0-9_-]{1,24}$/.test(backend)) return res.status(400).json({ error: "无效的 Agent 后端" });
       const cleanToken = (req.body?.token || "").toString().trim();
       if (!isPlausibleAgentToken(cleanToken)) {
         return res.status(401).json({ error: "无效或缺失的 Agent Token" });
@@ -8966,12 +8971,13 @@ if %errorlevel% neq 0 (
       const owner = await resolveTokenOwnerUserId(cleanToken);
       if (!owner) return res.status(403).json({ error: "Token 未绑定任何账号" });
       let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith(`${backend}:`)) rawSid = rawSid.slice(backend.length + 1);
       if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
       const events = Array.isArray(req.body?.events) ? req.body.events.slice(0, 160) : [];
       if (!rawSid || events.length === 0) {
         return res.status(400).json({ error: "缺少 sessionId 或 events" });
       }
-      const appSessionId = `dsh:${rawSid}`;
+      const appSessionId = `${backend}:${rawSid}`;
       io.to(`user_${owner}`).emit("dsh_stream", {
         userId: owner,
         sessionId: appSessionId,
@@ -8984,11 +8990,14 @@ if %errorlevel% neq 0 (
     }
   });
 
-  app.post("/api/agent/dsh-history", async (req, res) => {
+  app.post(["/api/agent/dsh-history", "/api/agent/:backend/history"], async (req: any, res) => {
     try {
+      const backend = String(req.params?.backend || req.body?.backend || "dsh").trim().toLowerCase();
+      if (!/^[a-z0-9_-]{1,24}$/.test(backend)) return res.status(400).json({ error: "无效的 Agent 后端" });
       const userId = String(req.body?.userId || "").trim();
       const token = String(req.body?.token || "").trim();
       let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith(`${backend}:`)) rawSid = rawSid.slice(backend.length + 1);
       if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
       const limit = Math.max(1, Math.min(200, Number(req.body?.limit) || 60));
       if (!userId || !rawSid) return res.status(400).json({ error: "缺少 userId 或 sessionId" });
@@ -9001,8 +9010,11 @@ if %errorlevel% neq 0 (
       if (!agent || !ws || ws.readyState !== WSWebSocket.OPEN) {
         return res.status(503).json({ error: "电脑端桥接未在线，暂时取不到这条 DSH 会话的消息" });
       }
-      const taskId = `dsh_history_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      ws.send(JSON.stringify({ type: "dsh_fetch_history", taskId, sessionId: rawSid, limit }));
+      const isDsh = backend === "dsh";
+      const msgType = isDsh ? "dsh_fetch_history" : "agent_history";
+      const resultType = isDsh ? "dsh_history_result" : "agent_history_result";
+      const taskId = `${backend}_history_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      ws.send(JSON.stringify({ type: msgType, taskId, backend, sessionId: rawSid, limit }));
       console.log(`[DSH History] 已下发按需取历史 user=${userId} sid=${rawSid.slice(0, 20)}… task=${taskId}`);
       const result = await new Promise<any>((resolve) => {
         const timer = setTimeout(() => {
@@ -9012,7 +9024,7 @@ if %errorlevel% neq 0 (
         const listener = (raw: any) => {
           try {
             const msg = JSON.parse(raw.toString());
-            if (msg.type === "dsh_history_result" && msg.taskId === taskId) {
+            if ((msg.type === resultType || msg.type === "dsh_history_result" || msg.type === "agent_history_result") && msg.taskId === taskId) {
               clearTimeout(timer);
               ws.off("message", listener);
               resolve(msg);
@@ -9025,7 +9037,7 @@ if %errorlevel% neq 0 (
         console.warn(`[DSH History] 桥接未返回有效结果 task=${taskId}: ${String(JSON.stringify(result)).slice(0, 160)}`);
         return res.status(502).json({ error: result?.error || "电脑端未能读取这条会话" });
       }
-      const appSessionId = `dsh:${rawSid}`;
+      const appSessionId = `${backend}:${rawSid}`;
       const messages = result.messages
         .filter((m: any) => m && m.id && m.role && typeof m.content === "string" && m.content.trim() !== "")
         .map((m: any) => ({
@@ -9044,11 +9056,14 @@ if %errorlevel% neq 0 (
 
   // DSH 镜像会话的实时 Inbox（排队 / 插话）状态：直接问电脑端 DSH 的 session/state。
   // 中继只转发，不落库；App 用来显示和 DSH 网页一致的「排队消息」列表。
-  app.post("/api/agent/dsh-queue-state", async (req, res) => {
+  app.post(["/api/agent/dsh-queue-state", "/api/agent/:backend/queue-state"], async (req: any, res) => {
     try {
+      const backend = String(req.params?.backend || req.body?.backend || "dsh").trim().toLowerCase();
+      if (!/^[a-z0-9_-]{1,24}$/.test(backend)) return res.status(400).json({ error: "无效的 Agent 后端" });
       const userId = String(req.body?.userId || "").trim();
       const token = String(req.body?.token || "").trim();
       let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith(`${backend}:`)) rawSid = rawSid.slice(backend.length + 1);
       if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
       if (!userId || !rawSid) return res.status(400).json({ error: "缺少 userId 或 sessionId" });
       if (!(await verifyUserIdentity(req, res, userId, "读取 DSH 队列状态"))) return;
@@ -9060,8 +9075,11 @@ if %errorlevel% neq 0 (
       if (!agent || !ws || ws.readyState !== WSWebSocket.OPEN) {
         return res.status(503).json({ error: "电脑端桥接未在线，暂时读不到 DSH 队列" });
       }
-      const taskId = `dsh_queue_state_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      ws.send(JSON.stringify({ type: "dsh_queue_state", taskId, sessionId: rawSid }));
+      const isDsh = backend === "dsh";
+      const msgType = isDsh ? "dsh_queue_state" : "agent_queue_state";
+      const resultType = isDsh ? "dsh_queue_state_result" : "agent_queue_state_result";
+      const taskId = `${backend}_queue_state_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      ws.send(JSON.stringify({ type: msgType, taskId, backend, sessionId: rawSid }));
       const result = await new Promise<any>((resolve) => {
         const timer = setTimeout(() => {
           ws.off("message", listener);
@@ -9070,7 +9088,7 @@ if %errorlevel% neq 0 (
         const listener = (raw: any) => {
           try {
             const msg = JSON.parse(raw.toString());
-            if (msg.type === "dsh_queue_state_result" && msg.taskId === taskId) {
+            if ((msg.type === resultType || msg.type === "dsh_queue_state_result" || msg.type === "agent_queue_state_result") && msg.taskId === taskId) {
               clearTimeout(timer);
               ws.off("message", listener);
               resolve(msg);
@@ -9092,11 +9110,14 @@ if %errorlevel% neq 0 (
   // DSH 镜像会话发消息：直接调电脑端 DSH 的 session/prompt（mode=queue|steer）。
   // 不经过 App 本地 Agent 流式任务，这样 DSH 自己的排队/插话/原助手消息继续都由
   // DSH 会话状态机负责，电脑网页和 App 看到的是同一份队列。
-  app.post("/api/agent/dsh-prompt", async (req, res) => {
+  app.post(["/api/agent/dsh-prompt", "/api/agent/:backend/prompt"], async (req: any, res) => {
     try {
+      const backend = String(req.params?.backend || req.body?.backend || "dsh").trim().toLowerCase();
+      if (!/^[a-z0-9_-]{1,24}$/.test(backend)) return res.status(400).json({ error: "无效的 Agent 后端" });
       const userId = String(req.body?.userId || "").trim();
       const token = String(req.body?.token || "").trim();
       let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith(`${backend}:`)) rawSid = rawSid.slice(backend.length + 1);
       if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
       const prompt = String(req.body?.prompt || "");
       const images = Array.isArray(req.body?.images) ? req.body.images : [];
@@ -9115,10 +9136,14 @@ if %errorlevel% neq 0 (
       if (!agent || !ws || ws.readyState !== WSWebSocket.OPEN) {
         return res.status(503).json({ error: "电脑端桥接未在线，暂时不能发送" });
       }
-      const taskId = `dsh_prompt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const isDsh = backend === "dsh";
+      const msgType = isDsh ? "dsh_prompt" : "agent_prompt";
+      const resultType = isDsh ? "dsh_prompt_result" : "agent_prompt_result";
+      const taskId = `${backend}_prompt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       ws.send(JSON.stringify({
-        type: "dsh_prompt",
+        type: msgType,
         taskId,
+        backend,
         sessionId: rawSid,
         prompt,
         images: images.slice(0, 12),
@@ -9133,7 +9158,7 @@ if %errorlevel% neq 0 (
         const listener = (raw: any) => {
           try {
             const msg = JSON.parse(raw.toString());
-            if (msg.type === "dsh_prompt_result" && msg.taskId === taskId) {
+            if ((msg.type === resultType || msg.type === "dsh_prompt_result" || msg.type === "agent_prompt_result") && msg.taskId === taskId) {
               clearTimeout(timer);
               ws.off("message", listener);
               resolve(msg);
@@ -9158,11 +9183,14 @@ if %errorlevel% neq 0 (
   });
 
   // DSH 当前轮终止：走 session/cancel（只终止这一轮，保留 Inbox 里待处理消息）。
-  app.post("/api/agent/dsh-cancel", async (req, res) => {
+  app.post(["/api/agent/dsh-cancel", "/api/agent/:backend/cancel"], async (req: any, res) => {
     try {
+      const backend = String(req.params?.backend || req.body?.backend || "dsh").trim().toLowerCase();
+      if (!/^[a-z0-9_-]{1,24}$/.test(backend)) return res.status(400).json({ error: "无效的 Agent 后端" });
       const userId = String(req.body?.userId || "").trim();
       const token = String(req.body?.token || "").trim();
       let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith(`${backend}:`)) rawSid = rawSid.slice(backend.length + 1);
       if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
       if (!userId || !rawSid) return res.status(400).json({ error: "缺少 userId 或 sessionId" });
       if (!(await verifyUserIdentity(req, res, userId, "终止 DSH 当前轮次"))) return;
@@ -9174,10 +9202,14 @@ if %errorlevel% neq 0 (
       if (!agent || !ws || ws.readyState !== WSWebSocket.OPEN) {
         return res.status(503).json({ error: "电脑端桥接未在线，暂时不能终止" });
       }
-      const taskId = `dsh_cancel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const isDsh = backend === "dsh";
+      const msgType = isDsh ? "dsh_cancel" : "agent_cancel";
+      const resultType = isDsh ? "dsh_cancel_result" : "agent_cancel_result";
+      const taskId = `${backend}_cancel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       ws.send(JSON.stringify({
-        type: "dsh_cancel",
+        type: msgType,
         taskId,
+        backend,
         sessionId: rawSid,
       }));
       const result = await new Promise<any>((resolve) => {
@@ -9188,7 +9220,7 @@ if %errorlevel% neq 0 (
         const listener = (raw: any) => {
           try {
             const msg = JSON.parse(raw.toString());
-            if (msg.type === "dsh_cancel_result" && msg.taskId === taskId) {
+            if ((msg.type === resultType || msg.type === "dsh_cancel_result" || msg.type === "agent_cancel_result") && msg.taskId === taskId) {
               clearTimeout(timer);
               ws.off("message", listener);
               resolve(msg);
@@ -9212,11 +9244,14 @@ if %errorlevel% neq 0 (
   });
 
   // DSH 排队消息操作：steer（插话发送）/ remove / edit，走 session/updateQueue。
-  app.post("/api/agent/dsh-queue-action", async (req, res) => {
+  app.post(["/api/agent/dsh-queue-action", "/api/agent/:backend/queue-action"], async (req: any, res) => {
     try {
+      const backend = String(req.params?.backend || req.body?.backend || "dsh").trim().toLowerCase();
+      if (!/^[a-z0-9_-]{1,24}$/.test(backend)) return res.status(400).json({ error: "无效的 Agent 后端" });
       const userId = String(req.body?.userId || "").trim();
       const token = String(req.body?.token || "").trim();
       let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith(`${backend}:`)) rawSid = rawSid.slice(backend.length + 1);
       if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
       const itemId = String(req.body?.itemId || "").trim();
       const rawAction = req.body?.action;
@@ -9244,10 +9279,14 @@ if %errorlevel% neq 0 (
       if (!agent || !ws || ws.readyState !== WSWebSocket.OPEN) {
         return res.status(503).json({ error: "电脑端桥接未在线，暂时不能操作排队消息" });
       }
-      const taskId = `dsh_queue_action_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const isDsh = backend === "dsh";
+      const msgType = isDsh ? "dsh_queue_action" : "agent_queue_action";
+      const resultType = isDsh ? "dsh_queue_action_result" : "agent_queue_action_result";
+      const taskId = `${backend}_queue_action_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       ws.send(JSON.stringify({
-        type: "dsh_queue_action",
+        type: msgType,
         taskId,
+        backend,
         sessionId: rawSid,
         itemId,
         action,
@@ -9260,7 +9299,7 @@ if %errorlevel% neq 0 (
         const listener = (raw: any) => {
           try {
             const msg = JSON.parse(raw.toString());
-            if (msg.type === "dsh_queue_action_result" && msg.taskId === taskId) {
+            if ((msg.type === resultType || msg.type === "dsh_queue_action_result" || msg.type === "agent_queue_action_result") && msg.taskId === taskId) {
               clearTimeout(timer);
               ws.off("message", listener);
               resolve(msg);
@@ -9286,11 +9325,14 @@ if %errorlevel% neq 0 (
 
   // App 上点「归档 / 取消归档」：转发给电脑端 DSH 执行（workspace/archiveSession / unarchiveSession），
   // 成功后同步更新中继里该会话目录行的 archived，再通知各设备对账。
-  app.post("/api/agent/dsh-archive-session", async (req, res) => {
+  app.post(["/api/agent/dsh-archive-session", "/api/agent/:backend/archive-session"], async (req: any, res) => {
     try {
+      const backend = String(req.params?.backend || req.body?.backend || "dsh").trim().toLowerCase();
+      if (!/^[a-z0-9_-]{1,24}$/.test(backend)) return res.status(400).json({ error: "无效的 Agent 后端" });
       const userId = String(req.body?.userId || "").trim();
       const token = String(req.body?.token || "").trim();
       let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith(`${backend}:`)) rawSid = rawSid.slice(backend.length + 1);
       if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
       const archived = req.body?.archived === true;
       if (!userId || !rawSid) return res.status(400).json({ error: "缺少 userId 或 sessionId" });
@@ -9303,10 +9345,15 @@ if %errorlevel% neq 0 (
       if (!agent || !ws || ws.readyState !== WSWebSocket.OPEN) {
         return res.status(503).json({ error: "电脑端桥接未在线，暂时不能归档 / 取消归档" });
       }
-      const taskId = `dsh_archive_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const resultType = archived ? "dsh_archive_session_result" : "dsh_unarchive_session_result";
-      const commandType = archived ? "dsh_archive_session" : "dsh_unarchive_session";
-      ws.send(JSON.stringify({ type: commandType, taskId, sessionId: rawSid }));
+      const isDsh = backend === "dsh";
+      const taskId = `${backend}_archive_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const resultType = isDsh
+        ? (archived ? "dsh_archive_session_result" : "dsh_unarchive_session_result")
+        : (archived ? "agent_archive_session_result" : "agent_unarchive_session_result");
+      const commandType = isDsh
+        ? (archived ? "dsh_archive_session" : "dsh_unarchive_session")
+        : (archived ? "agent_archive_session" : "agent_unarchive_session");
+      ws.send(JSON.stringify({ type: commandType, taskId, backend, sessionId: rawSid }));
       const result = await new Promise<any>((resolve) => {
         const timer = setTimeout(() => {
           ws.off("message", listener);
@@ -9315,7 +9362,7 @@ if %errorlevel% neq 0 (
         const listener = (raw: any) => {
           try {
             const msg = JSON.parse(raw.toString());
-            if (msg.type === resultType && msg.taskId === taskId) {
+            if ((msg.type === resultType || msg.type === "dsh_archive_session_result" || msg.type === "dsh_unarchive_session_result" || msg.type === "agent_archive_session_result" || msg.type === "agent_unarchive_session_result") && msg.taskId === taskId) {
               clearTimeout(timer);
               ws.off("message", listener);
               resolve(msg);
@@ -9327,7 +9374,7 @@ if %errorlevel% neq 0 (
       if (result?.success !== true) {
         return res.status(502).json({ error: result?.error || (archived ? "电脑端归档失败" : "电脑端取消归档失败") });
       }
-      const appId = `dsh:${rawSid}`;
+      const appId = `${backend}:${rawSid}`;
       await withFileLock(SESSIONS_FILE, async () => {
         const allSessions = await loadSessions();
         const list = allSessions[userId] || [];
@@ -9348,11 +9395,14 @@ if %errorlevel% neq 0 (
 
   // 手机改 DSH 会话标题：转发给电脑端桥接调 DSH 0.3 的 session/rename，成功后再改中继目录。
   // DSH 自动生成的标题则走反方向 —— 桥接每轮把目录（含标题）全量同步上来。
-  app.post("/api/agent/dsh-rename-session", async (req, res) => {
+  app.post(["/api/agent/dsh-rename-session", "/api/agent/:backend/rename-session"], async (req: any, res) => {
     try {
+      const backend = String(req.params?.backend || req.body?.backend || "dsh").trim().toLowerCase();
+      if (!/^[a-z0-9_-]{1,24}$/.test(backend)) return res.status(400).json({ error: "无效的 Agent 后端" });
       const userId = String(req.body?.userId || "").trim();
       const token = String(req.body?.token || "").trim();
       let rawSid = String(req.body?.sessionId || "").trim();
+      if (rawSid.startsWith(`${backend}:`)) rawSid = rawSid.slice(backend.length + 1);
       if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
       const title = String(req.body?.title || "").trim().slice(0, 200);
       if (!userId || !rawSid || !title) return res.status(400).json({ error: "缺少 userId、sessionId 或标题" });
@@ -9365,8 +9415,11 @@ if %errorlevel% neq 0 (
       if (!agent || !ws || ws.readyState !== WSWebSocket.OPEN) {
         return res.status(503).json({ error: "电脑端桥接未在线，暂时不能重命名" });
       }
-      const taskId = `dsh_rename_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      ws.send(JSON.stringify({ type: "dsh_rename_session", taskId, sessionId: rawSid, title }));
+      const isDsh = backend === "dsh";
+      const msgType = isDsh ? "dsh_rename_session" : "agent_rename_session";
+      const resultType = isDsh ? "dsh_rename_session_result" : "agent_rename_session_result";
+      const taskId = `${backend}_rename_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      ws.send(JSON.stringify({ type: msgType, taskId, backend, sessionId: rawSid, title }));
       const result = await new Promise<any>((resolve) => {
         const timer = setTimeout(() => {
           ws.off("message", listener);
@@ -9375,7 +9428,7 @@ if %errorlevel% neq 0 (
         const listener = (raw: any) => {
           try {
             const msg = JSON.parse(raw.toString());
-            if (msg.type === "dsh_rename_session_result" && msg.taskId === taskId) {
+            if ((msg.type === resultType || msg.type === "dsh_rename_session_result" || msg.type === "agent_rename_session_result") && msg.taskId === taskId) {
               clearTimeout(timer);
               ws.off("message", listener);
               resolve(msg);
@@ -9387,7 +9440,7 @@ if %errorlevel% neq 0 (
       if (result?.success !== true) {
         return res.status(502).json({ error: result?.error || "电脑端重命名失败" });
       }
-      const appId = `dsh:${rawSid}`;
+      const appId = `${backend}:${rawSid}`;
       let updated = false;
       await withFileLock(SESSIONS_FILE, async () => {
         const allSessions = await loadSessions();

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:dio/dio.dart';
 import 'package:uuid/uuid.dart';
 import '../config/app_config.dart';
+import '../models/agent_backend.dart';
 import '../models/chat_message.dart';
 import '../models/chat_session.dart';
 import '../services/api_service.dart';
@@ -932,7 +933,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         // 目录变化走 sessions_updated；这个事件专带消息，收到就落本地缓存。
         final rawList = data['messages'];
         final sid = data['sessionId']?.toString() ?? '';
-        if (sid.startsWith('dsh:') && rawList is List) {
+        if (AgentBackends.isAgentSession(sid) && rawList is List) {
           final incoming = <ChatMessage>[];
           for (final item in rawList) {
             if (item is Map) {
@@ -955,7 +956,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         // 接管的轮次）的实时过程帧：占位 / 思考 / 工具步骤 / 正文增量。
         final sid = data['sessionId']?.toString() ?? '';
         final rawEvents = data['events'];
-        if (sid.startsWith('dsh:') && rawEvents is List) {
+        if (AgentBackends.isAgentSession(sid) && rawEvents is List) {
           final events = <Map<String, dynamic>>[];
           for (final e in rawEvents) {
             if (e is Map) events.add(Map<String, dynamic>.from(e));
@@ -1170,11 +1171,12 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (t.isEmpty && atts.isEmpty && imgs.isEmpty) return;
     if (_currentIsDshMirror && !_isGenerating) {
       // DSH 镜像会话的排队走 DSH 自己的 Inbox（mode=queue），不再留在本地队列。
-      final sid = _currentSession!.id.substring(4);
+      final sid = AgentBackends.rawSessionId(_currentSession!.id);
       unawaited(_enqueueDshMirrorMessage(
         sessionId: sid,
         prompt: t,
         dshImages: imgs,
+        backend: AgentBackends.backendOf(_currentSession!.id) ?? AgentBackends.dsh,
       ).catchError((e) => debugPrint('[ChatProvider] DSH 排队失败: $e')));
       return;
     }
@@ -1218,10 +1220,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     final res = await SyncService.instance.dshQueueAction(
       userId: settingsProvider.syncUserId,
       token: token,
-      sessionId: curId!.substring(4),
+      sessionId: AgentBackends.rawSessionId(curId!),
       itemId: id,
       action: {'kind': 'steer'},
       clientSessionId: settingsProvider.clientSessionId,
+      backend: AgentBackends.backendOf(curId) ?? AgentBackends.dsh,
     );
     if (res['state'] is Map && (res['state'] as Map).isNotEmpty) {
       _applyDshQueueState(Map<String, dynamic>.from(res['state'] as Map));
@@ -1243,10 +1246,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     final res = await SyncService.instance.dshQueueAction(
       userId: settingsProvider.syncUserId,
       token: token,
-      sessionId: curId!.substring(4),
+      sessionId: AgentBackends.rawSessionId(curId!),
       itemId: id,
       action: {'kind': 'remove'},
       clientSessionId: settingsProvider.clientSessionId,
+      backend: AgentBackends.backendOf(curId) ?? AgentBackends.dsh,
     );
     if (res['state'] is Map && (res['state'] as Map).isNotEmpty) {
       _applyDshQueueState(Map<String, dynamic>.from(res['state'] as Map));
@@ -1266,7 +1270,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     final curId = _currentSession?.id;
     if (!_isDshMirrorSession(curId)) return;
     final stateSid = (state['sessionId'] ?? '').toString();
-    if (stateSid.isNotEmpty && stateSid != curId!.substring(4)) return;
+    if (stateSid.isNotEmpty && stateSid != AgentBackends.rawSessionId(curId!)) return;
     final rawQueue = state['queue'];
     final next = <QueuedMessage>[];
     if (rawQueue is List) {
@@ -1339,8 +1343,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       final res = await SyncService.instance.fetchDshQueueState(
         userId: settingsProvider.syncUserId,
         token: token,
-        sessionId: curId!.substring(4),
+        sessionId: AgentBackends.rawSessionId(curId!),
         clientSessionId: settingsProvider.clientSessionId,
+        backend: AgentBackends.backendOf(curId) ?? AgentBackends.dsh,
       );
       if (_isDisposed || _currentSession?.id != curId) return;
       if (res['ok'] == true &&
@@ -1363,6 +1368,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     List<Map<String, dynamic>> dshImages = const [],
     List<String>? attachments,
     String mode = 'queue',
+    String backend = AgentBackends.dsh,
   }) async {
     final token = settingsProvider.settings.harnessToken.trim();
     if (token.isEmpty) {
@@ -1377,6 +1383,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       attachments: attachments,
       mode: mode,
       clientSessionId: settingsProvider.clientSessionId,
+      backend: backend,
     );
     if (res['state'] is Map && (res['state'] as Map).isNotEmpty) {
       _applyDshQueueState(Map<String, dynamic>.from(res['state'] as Map));
@@ -1462,10 +1469,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       notifyListeners();
 
       await _enqueueDshMirrorMessage(
-        sessionId: mirrorSession.id.substring(4),
+        sessionId: AgentBackends.rawSessionId(mirrorSession.id),
         prompt: cleanText,
         dshImages: dshImages ?? const [],
         attachments: attachments,
+        backend: AgentBackends.backendOf(mirrorSession.id) ?? AgentBackends.dsh,
       );
 
       if (attachments != null && attachments.isNotEmpty) {
@@ -2213,9 +2221,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     }));
   }
 
-  /// #7：电脑端 DSH 会话同步过来后在 App 里叫 `dsh:<dshSessionId>`。
+  /// 通用 Agent 会话（DSH 目前是 `dsh:<sid>`；其他后端按 `AgentBackends.registry`）。
   bool _isDshMirrorSession(String? sessionId) =>
-      sessionId != null && sessionId.startsWith('dsh:') && sessionId.length > 4;
+      sessionId != null &&
+      AgentBackends.isAgentSession(sessionId) &&
+      sessionId.length > 4;
 
   // ==================== DSH 镜像会话：按需历史 / 归档（2026-12-23） ====================
   // 中继只存 DSH 的会话目录（标题/工作区/更新时间/归档），不存消息。
@@ -2245,6 +2255,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         token: token,
         sessionId: curId,
         clientSessionId: settingsProvider.clientSessionId,
+        backend: AgentBackends.backendOf(curId) ?? AgentBackends.dsh,
       );
       if (res['ok'] != true) {
         debugPrint('[ChatProvider] 按需取 DSH 历史未成功: ${res['error']}');
@@ -2418,7 +2429,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       var bestDiffSec = 1 << 60;
       for (final l in local) {
         if (claimed.contains(l.id)) continue;
-        if (l.id.startsWith('dsh:')) continue; // 带 dsh id 的旧缓存靠 id 对齐，不参与认领
+        if (AgentBackends.isAgentSession(l.id)) continue; // 带后端 id 的旧缓存靠 id 对齐，不参与认领
         if (l.role != m.role) continue;
         final diffSec = l.createdAt.difference(m.createdAt).inSeconds.abs();
         if (m.role == MessageRole.user) {
@@ -2485,10 +2496,10 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (local.length < 2) return;
     final localUsers = local
         .where((m) =>
-            m.role == MessageRole.user && !m.id.startsWith('dsh:'))
+            m.role == MessageRole.user && !AgentBackends.isAgentSession(m.id))
         .toList();
     final dshUsers = local
-        .where((m) => m.role == MessageRole.user && m.id.startsWith('dsh:'))
+        .where((m) => m.role == MessageRole.user && AgentBackends.isAgentSession(m.id))
         .toList();
     if (localUsers.isEmpty || dshUsers.isEmpty) return;
     final usedLocal = <String>{};
@@ -3031,7 +3042,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// 其它会话仍用设置里选的目标会话。
   String _effectiveAgentSessionId() {
     final cur = _currentSession?.id ?? '';
-    if (_isDshMirrorSession(cur)) return cur.substring(4);
+    if (_isDshMirrorSession(cur)) return AgentBackends.rawSessionId(cur);
     return settingsProvider.settings.targetSessionId;
   }
 
@@ -3058,7 +3069,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     final title = '新会话';
     final rawSid = await settingsProvider.createAgentSessionOnPc(workspace: ws, title: title);
     if (rawSid == null || rawSid.isEmpty) return null;
-    final appId = 'dsh:$rawSid';
+    final appId = AgentBackends.sessionIdFor(AgentBackends.dsh, rawSid);
     final existing = _sessions.where((s) => s.id == appId).firstOrNull;
     if (existing != null) {
       selectSession(existing);
@@ -3092,6 +3103,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       sessionId: sessionId,
       archived: archived,
       clientSessionId: settingsProvider.clientSessionId,
+      backend: AgentBackends.backendOf(sessionId) ?? AgentBackends.dsh,
     );
     if (res['ok'] != true) {
       return (res['error']?.toString().isNotEmpty ?? false) ? res['error'].toString() : '操作失败';
@@ -3224,6 +3236,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         sessionId: sessionId,
         title: cleanTitle,
         clientSessionId: settingsProvider.clientSessionId,
+        backend: AgentBackends.backendOf(sessionId) ?? AgentBackends.dsh,
       );
       if (res['ok'] != true) {
         final rollbackIdx = _sessions.indexWhere((s) => s.id == sessionId);
@@ -3449,10 +3462,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       if (optimistic.isNotEmpty) notifyListeners();
       try {
         await _enqueueDshMirrorMessage(
-          sessionId: mirrorSessionId!.substring(4),
+          sessionId: AgentBackends.rawSessionId(mirrorSessionId!),
           prompt: resolvedText,
           dshImages: imgs,
           attachments: attachments,
+          backend: AgentBackends.backendOf(mirrorSessionId) ?? AgentBackends.dsh,
         );
       } catch (_) {
         // 发送失败：把乐观气泡撤掉，输入框由 chat_input_bar 恢复。
@@ -4887,8 +4901,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     final res = await SyncService.instance.cancelDshTurn(
       userId: settingsProvider.syncUserId,
       token: token,
-      sessionId: curId!.substring(4),
+      sessionId: AgentBackends.rawSessionId(curId!),
       clientSessionId: settingsProvider.clientSessionId,
+      backend: AgentBackends.backendOf(curId) ?? AgentBackends.dsh,
     );
     if (res['state'] is Map && (res['state'] as Map).isNotEmpty) {
       _applyDshQueueState(Map<String, dynamic>.from(res['state'] as Map));

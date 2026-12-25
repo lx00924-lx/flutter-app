@@ -4475,6 +4475,84 @@ async def dsh_cancel_direct(harness_url: str, session_id: str, timeout: float = 
     return True, val if isinstance(val, dict) else {"cancelled": True}
 
 
+# ==================== 通用 Agent 后端适配层 ====================
+# App / 中继只认通用协议（agent_* 消息 + `<backend>:<sid>` 会话 id），
+# 新增框架时实现一个 AgentBackendAdapter 并注册到 AGENT_BACKENDS 即可。
+class AgentBackendAdapter:
+    id = ""
+    capabilities = {}
+
+    async def history(self, harness_url: str, session_id: str, limit: int):
+        raise NotImplementedError
+
+    async def prompt(self, harness_url: str, session_id: str, prompt: str,
+                     images, attachments, mode: str):
+        raise NotImplementedError
+
+    async def cancel(self, harness_url: str, session_id: str):
+        raise NotImplementedError
+
+    async def state(self, harness_url: str, session_id: str):
+        raise NotImplementedError
+
+    async def queue_action(self, harness_url: str, session_id: str,
+                           item_id: str, action):
+        raise NotImplementedError
+
+    async def rename(self, harness_url: str, session_id: str, title: str):
+        raise NotImplementedError
+
+    async def archive(self, harness_url: str, session_id: str, archived: bool):
+        raise NotImplementedError
+
+
+class DshBackendAdapter(AgentBackendAdapter):
+    id = "dsh"
+    capabilities = {
+        "steer": True, "queue": True, "cancel": True, "history": True,
+        "rename": True, "archive": True, "images": True,
+    }
+
+    async def history(self, harness_url: str, session_id: str, limit: int):
+        fetch_limit = max(200, min(1000, int(limit) * 2))
+        page = await dsh_sync_fetch_events(harness_url, session_id, fetch_limit)
+        if page is None:
+            return False, "电脑端读取这条 DSH 会话失败"
+        msgs = dsh_sync_messages_from_events(session_id, dsh_sync_collect_records(page))
+        return True, msgs[-int(limit):]
+
+    async def prompt(self, harness_url: str, session_id: str, prompt: str,
+                     images, attachments, mode: str):
+        return await dsh_prompt_direct(
+            harness_url, session_id, prompt, images,
+            attachments=attachments, mode=mode,
+        )
+
+    async def cancel(self, harness_url: str, session_id: str):
+        return await dsh_cancel_direct(harness_url, session_id)
+
+    async def state(self, harness_url: str, session_id: str):
+        return await dsh_session_state_snapshot(harness_url, session_id)
+
+    async def queue_action(self, harness_url: str, session_id: str,
+                           item_id: str, action):
+        return await dsh_update_queue_direct(harness_url, session_id, item_id, action)
+
+    async def rename(self, harness_url: str, session_id: str, title: str):
+        return await rename_dsh_session(harness_url, session_id, title)
+
+    async def archive(self, harness_url: str, session_id: str, archived: bool):
+        return await dsh_set_session_archived(harness_url, session_id, archived)
+
+
+AGENT_BACKENDS = {"dsh": DshBackendAdapter()}
+
+
+def get_agent_backend(name):
+    key = str(name or "dsh").strip().lower()
+    return AGENT_BACKENDS.get(key)
+
+
 def dsh_sync_collect_records(page: dict) -> list:
     """把一页里的 records 摊平成事件列表（保持原顺序）。"""
     out = []
@@ -5403,6 +5481,148 @@ async def run_bridge_client(args):
                                 "success": bool(st_ok),
                                 "state": st_val if st_ok else None,
                                 "error": "" if st_ok else str(st_val),
+                            }))
+                            continue
+
+                        if isinstance(mtype, str) and mtype.startswith("agent_"):
+                            # 通用 Agent 后端协议：按 backend 字段分发给适配器。
+                            # DSH 仍走下面的 dsh_* 快路径；其他框架走这里。
+                            a_task_id = msg.get("taskId")
+                            a_backend_name = str(msg.get("backend") or "dsh").strip().lower()
+                            a_backend = get_agent_backend(a_backend_name)
+                            a_sid = str(msg.get("sessionId") or "").strip()
+                            a_url = msg.get("harnessUrl", args.harness_url)
+                            if a_backend is None:
+                                await ws.send(json.dumps({
+                                    "type": f"{mtype}_result",
+                                    "taskId": a_task_id,
+                                    "sessionId": a_sid,
+                                    "success": False,
+                                    "error": f"未注册的 Agent 后端: {a_backend_name}",
+                                }))
+                                continue
+                            if mtype == "agent_history":
+                                try:
+                                    a_limit = max(1, min(200, int(msg.get("limit") or 60)))
+                                except Exception:
+                                    a_limit = 60
+                                a_ok, a_val = await a_backend.history(a_url, a_sid, a_limit)
+                                await ws.send(json.dumps({
+                                    "type": "agent_history_result",
+                                    "taskId": a_task_id,
+                                    "sessionId": a_sid,
+                                    "success": bool(a_ok),
+                                    "messages": a_val if a_ok else [],
+                                    "error": "" if a_ok else str(a_val),
+                                }))
+                                continue
+                            if mtype == "agent_queue_state":
+                                a_ok, a_val = await a_backend.state(a_url, a_sid) if a_sid else (False, "缺少 sessionId")
+                                await ws.send(json.dumps({
+                                    "type": "agent_queue_state_result",
+                                    "taskId": a_task_id,
+                                    "sessionId": a_sid,
+                                    "success": bool(a_ok),
+                                    "state": a_val if a_ok else None,
+                                    "error": "" if a_ok else str(a_val),
+                                }))
+                                continue
+                            if mtype == "agent_prompt":
+                                a_ok, a_val = await a_backend.prompt(
+                                    a_url, a_sid,
+                                    str(msg.get("prompt") or ""),
+                                    msg.get("images") or [],
+                                    msg.get("attachments") or [],
+                                    str(msg.get("mode") or "queue"),
+                                ) if a_sid else (False, "缺少 sessionId")
+                                a_state = None
+                                a_state_err = ""
+                                if a_ok:
+                                    dsh_sync_request_wake()
+                                    a_s_ok, a_s_val = await a_backend.state(a_url, a_sid)
+                                    if a_s_ok:
+                                        a_state = a_s_val
+                                    else:
+                                        a_state_err = str(a_s_val)
+                                await ws.send(json.dumps({
+                                    "type": "agent_prompt_result",
+                                    "taskId": a_task_id,
+                                    "sessionId": a_sid,
+                                    "success": bool(a_ok),
+                                    "state": a_state,
+                                    "error": "" if a_ok else str(a_val),
+                                    "stateError": a_state_err,
+                                }))
+                                continue
+                            if mtype == "agent_cancel":
+                                a_ok, a_val = await a_backend.cancel(a_url, a_sid) if a_sid else (False, "缺少 sessionId")
+                                a_state = None
+                                if a_ok:
+                                    a_s_ok, a_s_val = await a_backend.state(a_url, a_sid)
+                                    if a_s_ok:
+                                        a_state = a_s_val
+                                await ws.send(json.dumps({
+                                    "type": "agent_cancel_result",
+                                    "taskId": a_task_id,
+                                    "sessionId": a_sid,
+                                    "success": bool(a_ok),
+                                    "state": a_state,
+                                    "error": "" if a_ok else str(a_val),
+                                }))
+                                continue
+                            if mtype == "agent_queue_action":
+                                a_item = str(msg.get("itemId") or "").strip()
+                                a_action = msg.get("action")
+                                if a_sid and a_item:
+                                    a_ok, a_val, a_code = await a_backend.queue_action(a_url, a_sid, a_item, a_action)
+                                else:
+                                    a_ok, a_val, a_code = False, "缺少 sessionId 或 itemId", "gateway/bad-request"
+                                a_state = None
+                                if a_sid:
+                                    a_s_ok, a_s_val = await a_backend.state(a_url, a_sid)
+                                    if a_s_ok:
+                                        a_state = a_s_val
+                                await ws.send(json.dumps({
+                                    "type": "agent_queue_action_result",
+                                    "taskId": a_task_id,
+                                    "sessionId": a_sid,
+                                    "success": bool(a_ok),
+                                    "state": a_state,
+                                    "error": "" if a_ok else str(a_val),
+                                    "code": a_code,
+                                }))
+                                continue
+                            if mtype == "agent_rename_session":
+                                a_title = str(msg.get("title") or "").strip()[:200]
+                                a_ok, a_val = await a_backend.rename(a_url, a_sid, a_title)
+                                a_err = "" if a_ok else (a_val if isinstance(a_val, str) else json.dumps(a_val, ensure_ascii=False))
+                                await ws.send(json.dumps({
+                                    "type": "agent_rename_session_result",
+                                    "taskId": a_task_id,
+                                    "sessionId": a_sid,
+                                    "title": a_title,
+                                    "success": bool(a_ok),
+                                    "error": a_err,
+                                }))
+                                continue
+                            if mtype in ("agent_archive_session", "agent_unarchive_session"):
+                                a_want = mtype == "agent_archive_session"
+                                a_ok, a_val = await a_backend.archive(a_url, a_sid, a_want)
+                                a_err = "" if a_ok else (a_val if isinstance(a_val, str) else json.dumps(a_val, ensure_ascii=False))
+                                await ws.send(json.dumps({
+                                    "type": f"{mtype}_result",
+                                    "taskId": a_task_id,
+                                    "sessionId": a_sid,
+                                    "success": bool(a_ok),
+                                    "error": a_err,
+                                }))
+                                continue
+                            await ws.send(json.dumps({
+                                "type": f"{mtype}_result",
+                                "taskId": a_task_id,
+                                "sessionId": a_sid,
+                                "success": False,
+                                "error": f"不支持的 Agent 操作: {mtype}",
                             }))
                             continue
 

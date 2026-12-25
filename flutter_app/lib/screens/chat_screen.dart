@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:provider/provider.dart';
+import '../models/agent_backend.dart';
 import '../models/chat_message.dart';
 import '../models/chat_session.dart';
 import '../providers/chat_provider.dart';
@@ -455,9 +456,9 @@ class _ChatScreenState extends State<ChatScreen> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final muted = isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
 
-    final ordinary = chat.sessions.where((s) => !s.id.startsWith('dsh:')).toList()
+    final ordinary = chat.sessions.where((s) => !AgentBackends.isAgentSession(s.id)).toList()
       ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-    final dshAll = chat.sessions.where((s) => s.id.startsWith('dsh:')).toList();
+    final dshAll = chat.sessions.where((s) => AgentBackends.isAgentSession(s.id)).toList();
     final dshShown = dshAll.where(_dshVisibleByArchive).toList();
     final groups = <String, List<ChatSession>>{};
     for (final s in dshShown) {
