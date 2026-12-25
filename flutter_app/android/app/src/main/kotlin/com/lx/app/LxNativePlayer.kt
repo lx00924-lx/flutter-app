@@ -477,6 +477,15 @@ class LxNativePlayer(
 
     private val app = context.applicationContext
 
+    /**
+     * 正在建立音源（setQueue → prepare 之间）。
+     *
+     * 这段时间 ExoPlayer 处于 STATE_IDLE，[displayPlaying] 会判成「没在播」；
+     * 而我们已经把 playWhenReady 设成 true，界面就会出现「开始播放后按钮闪一下暂停」。
+     * 起始窗口内按「用户意图」算在播，等真的进 READY / BUFFERING 或出错再落回真实状态。
+     */
+    private var startingPlayback = false
+
     // 原生出声时每秒写一次位置：强停不走任何回调，续播只能靠最后一次写入。
     private val handler = Handler(Looper.getMainLooper())
     private val saveTick = object : Runnable {
@@ -508,6 +517,8 @@ class LxNativePlayer(
                 publish()
             }
             override fun onPlaybackStateChanged(state: Int) {
+                // 一旦离开 IDLE（BUFFERING / READY / ENDED）或出错，就按真实状态走，不再用「起播意图」顶着。
+                if (state != Player.STATE_IDLE) startingPlayback = false
                 if (state == Player.STATE_ENDED) {
                     NativePlaybackStore.savePosition(app, 0L)
                 }
@@ -589,6 +600,7 @@ class LxNativePlayer(
                 publish()
             }
             override fun onPlayerError(error: PlaybackException) {
+                startingPlayback = false
                 Log.w(TAG, "原生播放出错: ${error.errorCodeName} ${error.message}")
                 publish()
                 // 2026-12-18（B 切片）：票过期 / 被拒时，原生去重新换票再试一次。
@@ -652,7 +664,9 @@ class LxNativePlayer(
      */
     private fun displayPlaying(): Boolean =
         player.playWhenReady &&
-            (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING)
+            (player.playbackState == Player.STATE_READY ||
+                player.playbackState == Player.STATE_BUFFERING ||
+                (startingPlayback && player.playbackState == Player.STATE_IDLE))
 
     val positionMs: Long get() = player.currentPosition.coerceAtLeast(0L)
 
@@ -772,6 +786,7 @@ class LxNativePlayer(
             // 2026-12-11（第 8 条，闪一下三角）：playWhenReady 必须在 setMediaItems 之前设。
             // setMediaItems/prepare 会同步触发 BUFFERING 帧 → publish()，那一刻若 playWhenReady 还是 false，
             // displayPlaying() 就按「没在播」写一帧 music_is_playing=false，小组件会「竖线→三角→竖线」闪一下。
+            startingPlayback = autoplay
             player.playWhenReady = autoplay
             // 2026-12-18 B 队列：混排本地/云歌，必须逐个建 MediaSource（云歌走 CacheDataSource）。
             val sources = items.map { mediaSourceFor(it) }
@@ -919,6 +934,7 @@ class LxNativePlayer(
     fun play() = player.play()
 
     fun pause() {
+        startingPlayback = false
         player.pause()
         NativePlaybackStore.savePosition(app, positionMs)
     }
@@ -946,6 +962,7 @@ class LxNativePlayer(
 
     /** 停声音并把位置写盘（交棒 / × / next-prev 兜底前都走这里）。 */
     fun stop(): Long {
+        startingPlayback = false
         val pos = positionMs
         NativePlaybackStore.savePosition(app, pos)
         player.stop()
