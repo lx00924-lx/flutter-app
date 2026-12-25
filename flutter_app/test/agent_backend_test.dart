@@ -14,5 +14,10 @@ void main() {
     );
     expect(AgentBackends.capabilitiesOf('dsh:session-abc').steer, isTrue);
     expect(AgentBackends.capabilitiesOf('normal-uuid').steer, isFalse);
+    expect(AgentBackends.capabilitiesOf('dsh:session-abc').attachments, isTrue);
+    expect(AgentBackends.supports('dsh:session-abc', (c) => c.attachments), isTrue);
+    // 普通会话不归后端注册表管，沿用原有 UI 能力。
+    expect(AgentBackends.supports('normal-uuid', (c) => c.attachments), isTrue);
+    expect(AgentBackends.supports('normal-uuid', (c) => c.steer), isTrue);
   });
 }

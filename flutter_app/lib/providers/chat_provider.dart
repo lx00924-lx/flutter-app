@@ -1148,11 +1148,29 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// 当前打开的会话是不是 DSH 镜像会话（给输入栏决定是否跳过本地插话弹窗用）。
   bool get isCurrentSessionDshMirror => _currentIsDshMirror;
 
+  /// 通用 Agent 会话标识（DSH 是当前唯一后端；以后其他后端也走这里）。
+  bool get isCurrentSessionAgent => _currentIsDshMirror;
+
   /// 电脑端 DSH 当前会话是否正在跑一轮（App 本地没在等 SSE 时也能知道）。
-  bool get isDshMirrorRunning => _currentIsDshMirror && _dshMirrorRunning;
+  bool get isAgentRunning =>
+      _currentIsDshMirror &&
+      _dshMirrorRunning &&
+      AgentBackends.supports(_currentSession?.id, (c) => c.cancel);
+  bool get isDshMirrorRunning => isAgentRunning;
 
   /// 当前展示的排队列表是不是 DSH 自己的 Inbox（而不是 App 本地队列）。
-  bool get queuedIsDsh => _currentIsDshMirror && !_isGenerating;
+  bool get queuedIsAgent =>
+      _currentIsDshMirror &&
+      !_isGenerating &&
+      AgentBackends.supports(_currentSession?.id, (c) => c.queue);
+  bool get queuedIsDsh => queuedIsAgent;
+
+  bool get currentSupportsSteer =>
+      AgentBackends.supports(_currentSession?.id, (c) => c.steer);
+  bool get currentSupportsImages =>
+      AgentBackends.supports(_currentSession?.id, (c) => c.images);
+  bool get currentSupportsAttachments =>
+      AgentBackends.supports(_currentSession?.id, (c) => c.attachments);
 
   /// 排队中的消息：DSH 镜像会话直接显示 DSH Inbox，其它情况用本地队列。
   List<QueuedMessage> get queuedMessages =>
@@ -1215,6 +1233,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   Future<bool> steerQueued(String id) async {
     final curId = _currentSession?.id;
     if (!_isDshMirrorSession(curId)) return false;
+    if (!AgentBackends.supports(curId, (c) => c.steer)) return false;
     final token = settingsProvider.settings.harnessToken.trim();
     if (token.isEmpty) return false;
     final res = await SyncService.instance.dshQueueAction(
@@ -2239,6 +2258,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> refreshCurrentDshMirrorHistory({bool force = false}) async {
     final curId = _currentSession?.id;
     if (!_isDshMirrorSession(curId)) return;
+    if (!AgentBackends.supports(curId, (c) => c.history)) return;
     if (_isGenerating || _dshHistoryFetching) return;
     final now = DateTime.now();
     if (!force && now.difference(_dshHistoryFetchedAt).inSeconds < 5) return;
@@ -3095,6 +3115,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   Future<String?> setDshSessionArchived(String sessionId, bool archived) async {
     final idx = _sessions.indexWhere((s) => s.id == sessionId);
     if (idx == -1) return '会话不存在';
+    if (!AgentBackends.supports(sessionId, (c) => c.archive)) {
+      return '当前后端不支持归档';
+    }
     final token = settingsProvider.settings.harnessToken.trim();
     if (token.isEmpty) return '还没有配置电脑端桥接 Token';
     final res = await SyncService.instance.setDshSessionArchived(
@@ -3216,6 +3239,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
 
     final idx = _sessions.indexWhere((s) => s.id == sessionId);
     if (idx == -1) return '会话不存在';
+    if (!AgentBackends.supports(sessionId, (c) => c.rename)) {
+      return '当前后端不支持重命名';
+    }
     if (_isDshMirrorSession(sessionId)) {
       final token = settingsProvider.settings.harnessToken.trim();
       if (token.isEmpty) return '还没有配置电脑端桥接 Token';
@@ -3423,14 +3449,24 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       if (!online) {
         throw StateError('DSH 会话需要电脑端桥接在线才能发送');
       }
+      final caps = AgentBackends.capabilitiesOf(mirrorSessionId);
+      final imgs = dshImages ?? const <Map<String, dynamic>>[];
+      final hasAtts = attachments != null && attachments.isNotEmpty;
+      if (imgs.isNotEmpty && !caps.images) {
+        throw StateError('当前后端不支持发送图片');
+      }
+      if (hasAtts && !caps.attachments) {
+        throw StateError('当前后端不支持发送文件附件');
+      }
       if (_isGenerating) {
         // 兼容升级前残留的本地派发状态：先把本地流停掉，后续统一交给 DSH。
         _cancelLocalGenerationRuntime();
       }
-      final imgs = dshImages ?? const <Map<String, dynamic>>[];
-      final hasAtts = attachments != null && attachments.isNotEmpty;
       await refreshDshMirrorQueueState();
       final running = _dshMirrorRunning;
+      if (running && !caps.queue) {
+        throw StateError('当前后端正在运行且不支持排队发送');
+      }
       // 本地乐观气泡：
       // · 附件/图片缩略图不会随 DSH 的 user/message 文本事件回来，始终先落一条；
       // · DSH 空闲时文字消息也先落一条（DSH 回显 dsh:<sid>:<seq> 时按内容认领，
@@ -4896,6 +4932,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   Future<String?> _cancelDshMirrorTurn() async {
     final curId = _currentSession?.id;
     if (!_isDshMirrorSession(curId)) return '当前会话不是 DSH 镜像会话';
+    if (!AgentBackends.supports(curId, (c) => c.cancel)) {
+      return '当前后端不支持终止当前轮次';
+    }
     final token = settingsProvider.settings.harnessToken.trim();
     if (token.isEmpty) return '还没有配置电脑端桥接 Token';
     final res = await SyncService.instance.cancelDshTurn(

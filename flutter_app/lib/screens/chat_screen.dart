@@ -436,8 +436,10 @@ class _ChatScreenState extends State<ChatScreen> {
         style: TextStyle(fontSize: 11, color: muted),
       ),
       onTap: () => _selectSessionFromDrawer(context, session),
-      // 侧边栏消息仅支持长按重命名，严禁删除（DSH 会话的归档 / 取消归档在会话管理页里）
-      onLongPress: () => _showRenameSessionDialog(context, session),
+            // 侧边栏消息仅支持长按重命名，严禁删除（DSH 会话的归档 / 取消归档在会话管理页里）
+            onLongPress: AgentBackends.supports(session.id, (c) => c.rename)
+                ? () => _showRenameSessionDialog(context, session)
+                : null,
     );
   }
 
@@ -1122,7 +1124,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     }
                   },
                   isGenerating: chat.isGenerating,
-                  isMirrorRunning: chat.isDshMirrorRunning,
+                  isMirrorRunning: chat.isAgentRunning,
                   // 生成中发送：输入栏弹出「插话 / 排队」选择后回调到这里
                   onInterject: (text, {attachments, dshImages}) async {
                     try {

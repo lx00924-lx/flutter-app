@@ -1209,6 +1209,7 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final settingsProvider = context.watch<SettingsProvider>();
+    final chatState = context.watch<ChatProvider>();
     final isAgentMode = settingsProvider.settings.defaultAgentMode;
     final isHarnessOnline = settingsProvider.settings.isHarnessOnline;
 
@@ -1264,7 +1265,9 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
                             const SizedBox(width: 6),
                             Text(
                               chat.queuedIsDsh
-                                  ? '排队消息 ${chat.queuedCount} 条 · 点「发送」即插话'
+                                  ? (chat.currentSupportsSteer
+                                      ? '排队消息 ${chat.queuedCount} 条 · 点「发送」即插话'
+                                      : '排队消息 ${chat.queuedCount} 条')
                                   : '排队中 ${chat.queuedCount} 条 · 本轮结束后自动发送',
                               style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                             ),
@@ -1299,7 +1302,9 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
                                   ),
                                 ),
                               ),
-                              if (q.isDshQueue && q.placement != 'steering')
+                              if (q.isDshQueue &&
+                                  q.placement != 'steering' &&
+                                  chat.currentSupportsSteer)
                                 InkWell(
                                   onTap: () async {
                                     final ok = await chat.steerQueued(q.id);
@@ -1769,21 +1774,24 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceAround,
                     children: [
-                      _buildToolItem(
+                      if (chatState.currentSupportsImages)
+                        _buildToolItem(
                         icon: Icons.photo_library_outlined,
                         label: '发图片',
                         color: const Color(0xFF0284C7),
                         isDark: isDark,
                         onTap: _handlePickImage,
                       ),
-                      _buildToolItem(
+                      if (chatState.currentSupportsImages)
+                        _buildToolItem(
                         icon: Icons.camera_alt_outlined,
                         label: '拍照',
                         color: const Color(0xFF10B981),
                         isDark: isDark,
                         onTap: _handleTakePhoto,
                       ),
-                      _buildToolItem(
+                      if (chatState.currentSupportsAttachments)
+                        _buildToolItem(
                         icon: Icons.folder_open_outlined,
                         label: '发文件',
                         color: const Color(0xFFF59E0B),

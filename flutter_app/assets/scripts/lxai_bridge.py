@@ -4497,6 +4497,7 @@ class AgentBackendAdapter:
 
     async def queue_action(self, harness_url: str, session_id: str,
                            item_id: str, action):
+        """返回 (ok, value_or_error, error_code) 三元组。"""
         raise NotImplementedError
 
     async def rename(self, harness_url: str, session_id: str, title: str):
@@ -4510,7 +4511,7 @@ class DshBackendAdapter(AgentBackendAdapter):
     id = "dsh"
     capabilities = {
         "steer": True, "queue": True, "cancel": True, "history": True,
-        "rename": True, "archive": True, "images": True,
+        "rename": True, "archive": True, "images": True, "attachments": True,
     }
 
     async def history(self, harness_url: str, session_id: str, limit: int):
@@ -4536,6 +4537,7 @@ class DshBackendAdapter(AgentBackendAdapter):
 
     async def queue_action(self, harness_url: str, session_id: str,
                            item_id: str, action):
+        """返回 (ok, value_or_error, error_code) 三元组。"""
         return await dsh_update_queue_direct(harness_url, session_id, item_id, action)
 
     async def rename(self, harness_url: str, session_id: str, title: str):

@@ -505,6 +505,7 @@ class _SessionManagementScreenState extends State<SessionManagementScreen> {
     final muted = isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
     final busy = _archivingIds.contains(s.id);
     final archived = s.archived;
+    final canArchive = AgentBackends.supports(s.id, (c) => c.archive);
 
     return Card(
       elevation: isActive ? 2 : 1,
@@ -604,6 +605,7 @@ class _SessionManagementScreenState extends State<SessionManagementScreen> {
                   ],
                 ),
               ),
+              if (canArchive) ...[
               const SizedBox(width: 6),
               OutlinedButton(
                 style: OutlinedButton.styleFrom(
@@ -626,6 +628,7 @@ class _SessionManagementScreenState extends State<SessionManagementScreen> {
                       },
                 child: Text(archived ? '取消归档' : '归档', style: const TextStyle(fontSize: 12)),
               ),
+              ],
             ],
           ),
         ),

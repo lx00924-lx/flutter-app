@@ -11,6 +11,7 @@ class AgentBackendCapabilities {
   final bool rename;
   final bool archive;
   final bool images;
+  final bool attachments;
 
   const AgentBackendCapabilities({
     this.steer = false,
@@ -20,6 +21,7 @@ class AgentBackendCapabilities {
     this.rename = false,
     this.archive = false,
     this.images = false,
+    this.attachments = false,
   });
 }
 
@@ -35,6 +37,7 @@ class AgentBackends {
       rename: true,
       archive: true,
       images: true,
+      attachments: true,
     ),
   };
 
@@ -60,4 +63,15 @@ class AgentBackends {
 
   static AgentBackendCapabilities capabilitiesOf(String? id) =>
       registry[backendOf(id)] ?? const AgentBackendCapabilities();
+
+  /// 按能力位判断某个会话是否支持某项 UI 功能。
+  /// 普通会话不归 AgentBackends 管，沿用原有行为（返回 true）。
+  static bool supports(
+    String? id,
+    bool Function(AgentBackendCapabilities caps) pick,
+  ) {
+    final caps = registry[backendOf(id)];
+    if (caps == null) return true;
+    return pick(caps);
+  }
 }
