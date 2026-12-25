@@ -2256,6 +2256,21 @@ class MusicPlayerProvider extends ChangeNotifier {
   Future<void> cancelDownload(String serverId) =>
       MusicDownloadService.instance.cancel(serverId);
 
+  /// 云端曲目若已下载到本地，返回可直接播放的本地路径；否则 null。
+  ///
+  /// 原生队列里云端条目默认走 stream URL（SimpleCache），但「已下载」的永久文件
+  /// 不在原生 SimpleCache 里；不先取本地路径的话，原生会重新走网络起播。
+  String? _downloadedLocalPathOf(MusicTrack track) {
+    if (!track.isServer || track.sizeBytes <= 0) return null;
+    final index = LocalTrackIndexService.instance;
+    final localPath = index.pathOf(track.sizeBytes);
+    if (localPath == null) return null;
+    if (File(localPath).existsSync()) return localPath;
+    index.forget(track.sizeBytes);
+    unawaited(_rebuildLocalIndex());
+    return null;
+  }
+
   /// 刷票：重新拉一次曲库列表，从新列表里取这首的新地址；取不到返回 null。
   ///
   /// 刷新票据的唯一途径就是重新拉 list（服务端每次都会重签），这里只读结果，
@@ -2573,6 +2588,21 @@ class MusicPlayerProvider extends ChangeNotifier {
     final out = <Map<String, Object?>>[];
     for (final x in _tracks) {
       if (x.isServer) {
+        // 已下载的云端曲目优先给本地 path：原生对 http 条目才走 SimpleCache，
+        // 本地路径直接由 ExoPlayer 读盘，才不会「已下载却还在缓冲」。
+        final localPath = _downloadedLocalPathOf(x);
+        if (localPath != null) {
+          out.add(<String, Object?>{
+            'id': x.id,
+            'path': localPath,
+            // 保留云端身份：原生歌词 / 封面仍按 serverId 取，不因改走本地文件而丢。
+            'serverId': x.serverId,
+            'sha256': x.sha256,
+            'title': x.title,
+            'artist': x.artist,
+          });
+          continue;
+        }
         if (x.serverId.isEmpty) continue;
         final url = MusicApiService.instance.absoluteStreamUrl(x);
         if (url.isEmpty) continue;
@@ -2604,7 +2634,10 @@ class MusicPlayerProvider extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    if (t.isServer && MusicApiService.instance.absoluteStreamUrl(t).isEmpty) {
+    final localDownloadPath = _downloadedLocalPathOf(t);
+    if (t.isServer &&
+        localDownloadPath == null &&
+        MusicApiService.instance.absoluteStreamUrl(t).isEmpty) {
       _error = '这首歌没有可播放的云端地址';
       notifyListeners();
       return;
@@ -2618,10 +2651,12 @@ class MusicPlayerProvider extends ChangeNotifier {
     notifyListeners();
     unawaited(_rememberTrack(t));
     // 命中原生队列就只 seek，不重发；成败仍以快照为准（_onEngineSnapshot 按 trackKey 抄）。
-    if (await MusicNotificationService.instance.engineSkipTo(t.id)) return;
+    // 但已下载的云端曲目强制重发队列：旧队列里它可能还是云端 URL，必须重建成本地 path。
+    if (localDownloadPath == null &&
+        await MusicNotificationService.instance.engineSkipTo(t.id)) return;
     final ok = await MusicNotificationService.instance.engineStart(
       trackId: t.id,
-      path: t.path,
+      path: localDownloadPath ?? t.path,
       title: t.title,
       artist: t.artist,
       positionMs: 0,
@@ -2765,7 +2800,10 @@ class MusicPlayerProvider extends ChangeNotifier {
       if (!t.isServer && !t.exists) {
         return '当前歌曲的本地文件不存在，无法切到原生引擎';
       }
-      if (t.isServer && MusicApiService.instance.absoluteStreamUrl(t).isEmpty) {
+      final localDownloadPath = _downloadedLocalPathOf(t);
+      if (t.isServer &&
+          localDownloadPath == null &&
+          MusicApiService.instance.absoluteStreamUrl(t).isEmpty) {
         return '这首歌没有可播放的云端地址';
       }
       final from = (trackId: t.id, position: _position, wasPlaying: _playing);
@@ -2794,7 +2832,7 @@ class MusicPlayerProvider extends ChangeNotifier {
       final queue = _nativeQueueTracks();
       final ok = await svc.engineStart(
         trackId: t.id,
-        path: t.path,
+        path: localDownloadPath ?? t.path,
         title: t.title,
         artist: t.artist,
         positionMs: from.position.inMilliseconds,

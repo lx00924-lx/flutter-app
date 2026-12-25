@@ -373,7 +373,8 @@ class LxNativePlayer(
 
         /**
          * tracksJson = `[{"id","path","title","artist"}, ...]`（本地）
-         * 或 `[{"id","serverId","sha256","url","title","artist"}, ...]`（云端，2026-12-18 B 队列）。
+         * `[{"id","path","serverId","sha256","title","artist"}, ...]`（已下载的云端：本地读盘但保留云端身份）
+         * 或 `[{"id","serverId","sha256","url","title","artist"}, ...]`（未下载的云端流）。
          * 本地文件不存在的条目直接丢掉：ExoPlayer 碰到坏条目会报错停播，不如开头就剔除；
          * 云歌没有 path，只要 serverId/url 在就留下（票过期靠 onTicketExpired 重换）。
          * 所以 startIndex 必须按过滤**后**的列表找 currentId，不能用 Dart 传来的原下标。
@@ -387,17 +388,25 @@ class LxNativePlayer(
                 val o = arr.optJSONObject(i) ?: continue
                 val id = o.optString("id")
                 val serverId = o.optString("serverId")
-                val item = if (serverId.isNotBlank()) {
-                    val url = o.optString("url")
-                    if (url.isBlank()) continue
-                    buildCloudItem(
-                        id, serverId, o.optString("sha256"), url,
-                        o.optString("title"), o.optString("artist"),
-                    )
-                } else {
-                    val path = o.optString("path")
-                    if (path.isBlank() || !File(path).exists()) continue
-                    buildItem(id, path, o.optString("title"), o.optString("artist"))
+                val path = o.optString("path")
+                val item = when {
+                    serverId.isNotBlank() && path.isNotBlank() && File(path).exists() ->
+                        buildLocalCloudItem(
+                            id, path, serverId, o.optString("sha256"),
+                            o.optString("title"), o.optString("artist"),
+                        )
+                    serverId.isNotBlank() -> {
+                        val url = o.optString("url")
+                        if (url.isBlank()) continue
+                        buildCloudItem(
+                            id, serverId, o.optString("sha256"), url,
+                            o.optString("title"), o.optString("artist"),
+                        )
+                    }
+                    else -> {
+                        if (path.isBlank() || !File(path).exists()) continue
+                        buildItem(id, path, o.optString("title"), o.optString("artist"))
+                    }
                 }
                 if (id == currentId) start = items.size
                 items.add(item)
@@ -417,6 +426,29 @@ class LxNativePlayer(
                     MediaMetadata.Builder().setTitle(title).setArtist(artist).build()
                 )
                 .build()
+
+        /** 已下载的云端曲目：本地文件直读，但保留 serverId/sha256 供云端歌词 / 封面使用。 */
+        fun buildLocalCloudItem(
+            id: String,
+            path: String,
+            serverId: String,
+            sha256: String,
+            title: String,
+            artist: String,
+        ): MediaItem = MediaItem.Builder()
+            .setMediaId(id)
+            .setUri(Uri.fromFile(File(path)))
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setArtist(artist)
+                    .setExtras(Bundle().apply {
+                        putString(EXTRA_SERVER_ID, serverId)
+                        putString(EXTRA_SHA256, sha256)
+                    })
+                    .build()
+            )
+            .build()
 
         /** 云端队列条目：uri 是带票的 streamUrl；serverId/sha256 塞进 metadata.extras，供换票与重建队列读回。 */
         fun buildCloudItem(
@@ -501,7 +533,8 @@ class LxNativePlayer(
                         (mediaUri.scheme == "http" || mediaUri.scheme == "https")
                     // 2026-12-18（B 队列）：云歌进同一个原生队列后，当前这首是不是云歌要在每次换歌时更新；
                     // 否则换到本地歌后 lastServerId 还是上一首云歌，401/403 重试会拿错 serverId 去换票。
-                    val cloudServerId = if (isRemote) md.extras?.getString(EXTRA_SERVER_ID) ?: "" else ""
+                    // 已下载的云歌虽是本地 file URI，也带 serverId：歌词仍要能走云端取词。
+                    val cloudServerId = md.extras?.getString(EXTRA_SERVER_ID) ?: ""
                     if (cloudServerId.isNotBlank()) {
                         NativePlaybackStore.saveCloudMeta(app, cloudServerId, md.extras?.getString(EXTRA_SHA256) ?: "")
                     } else {
@@ -853,7 +886,12 @@ class LxNativePlayer(
                 // 2026-12-18（B 队列）：云歌条目没有 path，存 serverId/sha256/url 供强停重建与换票。
                 o.put("serverId", serverId)
                     .put("sha256", extras?.getString(EXTRA_SHA256) ?: "")
-                    .put("url", uri.toString())
+                if (uri.scheme == "http" || uri.scheme == "https") {
+                    o.put("url", uri.toString())
+                } else {
+                    // 已下载的云歌：file URI，存本地 path，重启后继续直读本地文件。
+                    o.put("path", uri.path ?: "")
+                }
             } else {
                 val path = uri.path ?: continue
                 o.put("path", path)
