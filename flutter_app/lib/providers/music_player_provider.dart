@@ -168,7 +168,15 @@ class MusicPlayerProvider extends ChangeNotifier {
 
   /// 原生交棒回来时 Dart 正在加载（冷启动的典型情况）：先记下，等这次加载结束再 seek + play。
   /// 直接调 `_playIndex` 会被当成 `_pendingIndex` 排队，从 0 重新加载一遍。
-  ({int index, Duration position})? _pendingHandoff;
+  ({int index, Duration position, bool autoplay})? _pendingHandoff;
+
+  /// 下一次原生交棒回来时要不要**自动接着播**。
+  ///
+  /// ⚠️ 2026-12-26：用户报「本来是暂停，拨开关切到 Dart 后自己又播起来了」。
+  /// 原因是切换流程只会「按原位置重新加载」，而 `_playIndex` / `_applyHandoffIndex`
+  /// 结尾无条件 `play()` —— 暂停的意图在交接时丢了。
+  /// null = 没有待定的切换意图，按默认 true（冷启动续播等老行为不变）。
+  bool? _handoffAutoplay;
   bool _refreshingLibrary = false;
   bool _handlingCompletion = false;
   String? _error;
@@ -2404,13 +2412,14 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 并立刻 `notifyListeners()`，界面先把进度条画到 0，等 `setAudioSource`
   /// 完成后才 seek 回去 —— **声音是对的，画面先错了一下**。
   /// 传了 resumeAt 就直接把位置设成它，少这一跳。
-  Future<void> _playIndex(int index, {Duration? resumeAt}) async {
+  Future<void> _playIndex(int index,
+      {Duration? resumeAt, bool autoplay = true}) async {
     if (index < 0 || index >= _tracks.length) return;
     // engine=native（2026-12-10）：切歌必须交给原生，Dart 绝不自己 setAudioSource。
     // 以前这里没分流：滑动 / 列表点歌让 just_audio 放 X、ExoPlayer 还停在 Y，
     // 之后 Y 的快照把界面拽回去 —— 就是「点进度条切回上一首但音乐没变、点播放又切歌且是旧进度」。
     if (_isNativeEngine) {
-      await _playIndexOnEngine(index);
+      await _playIndexOnEngine(index, autoplay: autoplay);
       return;
     }
     // 2026-12-15：`_busy` 若是「上一首还在加载」占着的，不再排队等它超时 ——
@@ -2519,9 +2528,13 @@ class MusicPlayerProvider extends ChangeNotifier {
       // 2026-12-15：设音量/seek 期间被接管也一样作废，别替新歌按 play。
       if (gen != _loadGen) return;
       step = '开始播放';
-      unawaited(_player.play().catchError((Object e) {
-        _setPlaybackError(e, step: step);
-      }));
+      // autoplay=false：只把音源和位置准备好、停在暂停态（切换引擎时原来就是暂停）。
+      // 不 play 就不会自作主张出声，用户按播放时才继续。
+      if (autoplay) {
+        unawaited(_player.play().catchError((Object e) {
+          _setPlaybackError(e, step: step);
+        }));
+      }
 
       // 封面：换歌后异步抠内嵌图，抠好了再刷一次通知。
       //
@@ -2569,7 +2582,8 @@ class MusicPlayerProvider extends ChangeNotifier {
         if (pending != null) {
           unawaited(_playIndex(pending));
         } else if (handoff != null) {
-          unawaited(_applyHandoffIndex(handoff.index, handoff.position));
+          unawaited(_applyHandoffIndex(handoff.index, handoff.position,
+              autoplay: handoff.autoplay));
         }
       }
     }
@@ -2626,7 +2640,9 @@ class MusicPlayerProvider extends ChangeNotifier {
     return out;
   }
 
-  Future<void> _playIndexOnEngine(int index) async {
+  /// [autoplay]（2026-12-26）：切引擎时原状态可能本来就是暂停，
+  /// false = 只把音源准备好、停在暂停态，不要自己出声。
+  Future<void> _playIndexOnEngine(int index, {bool autoplay = true}) async {
     final t = _tracks[index];
     if (!t.isServer && !t.exists) {
       // 别静默：点了没反应是最难查的形状。
@@ -2652,15 +2668,19 @@ class MusicPlayerProvider extends ChangeNotifier {
     unawaited(_rememberTrack(t));
     // 命中原生队列就只 seek，不重发；成败仍以快照为准（_onEngineSnapshot 按 trackKey 抄）。
     // 但已下载的云端曲目强制重发队列：旧队列里它可能还是云端 URL，必须重建成本地 path。
-    if (localDownloadPath == null &&
-        await MusicNotificationService.instance.engineSkipTo(t.id)) return;
+    // autoplay=false（切引擎时原来是暂停）：队内切歌会无条件 play()，不能用；必须整份重发。
+    if (autoplay &&
+        localDownloadPath == null &&
+        await MusicNotificationService.instance.engineSkipTo(t.id)) {
+      return;
+    }
     final ok = await MusicNotificationService.instance.engineStart(
       trackId: t.id,
       path: localDownloadPath ?? t.path,
       title: t.title,
       artist: t.artist,
       positionMs: 0,
-      autoplay: true,
+      autoplay: autoplay,
       tracks: _nativeQueueTracks(),
     );
     if (!ok) {
@@ -2765,20 +2785,24 @@ class MusicPlayerProvider extends ChangeNotifier {
       return;
     }
     debugPrint('[Music] 原生交棒：index=$idx pos=${position.inMilliseconds}ms busy=$_busy');
+    final autoplay = _handoffAutoplay ?? true;
+    _handoffAutoplay = null;
     if (_busy) {
-      _pendingHandoff = (index: idx, position: position);
+      _pendingHandoff = (index: idx, position: position, autoplay: autoplay);
       return;
     }
-    await _applyHandoffIndex(idx, position);
+    await _applyHandoffIndex(idx, position, autoplay: autoplay);
   }
 
-  Future<void> _applyHandoffIndex(int idx, Duration position) async {
+  Future<void> _applyHandoffIndex(int idx, Duration position,
+      {bool autoplay = true}) async {
     if (idx < 0 || idx >= _tracks.length) return;
     if (_currentIndex == idx && _player.audioSource != null) {
       await seek(position);
-      await play();
+      // 暂停状态切回来就别自己出声（2026-12-26）。
+      if (autoplay) await play();
     } else {
-      await _playIndex(idx, resumeAt: position);
+      await _playIndex(idx, resumeAt: position, autoplay: autoplay);
     }
   }
 
@@ -2845,20 +2869,30 @@ class MusicPlayerProvider extends ChangeNotifier {
     final beforeTrack = currentTrack;
     final beforeIndex = _currentIndex;
     final beforePos = _position;
+    // 切引擎前是不是在播 —— 决定切回 Dart 后要不要接着出声（2026-12-26）。
+    final beforePlaying = _playing;
     _engineSwitching = true;
     notifyListeners();
     await svc.setEngineMode('dart');
     _engineMode = 'dart';
+    // 原生交棒回来时按这个意图走：暂停就停在暂停，不要自己播。
+    _handoffAutoplay = beforePlaying;
     // 这一次 updateState 在原生侧走 handoffToDart（owner=NATIVE → 停原生、回位置），
     // 交棒结果经 onNativeHandoff 回到 handleNativeHandoff。
     _syncNotification(force: true);
+    // 兜底：交棒帧没来（例如原生原本就不是 owner=NATIVE）时别把这个意图留到下一次不相干的交棒上。
+    Timer(const Duration(seconds: 3), () {
+      if (!_disposed && !_engineSwitching) _handoffAutoplay = null;
+    });
     _engineSwitching = false;
     notifyListeners();
     if (beforeTrack?.isServer == true && beforeIndex >= 0) {
       // 2026-12-18（B 切片）：云歌没有本地 path，原生交棒带回来的 handoffPath 是空串，
       // handleNativeHandoff 按路径找不到它。这里改由 Dart 自己从记录的位置重新加载这首
       // （Dart 引擎走它原来的云端缓存源），否则切回 Dart 后歌就停了。
-      await _playIndex(beforeIndex, resumeAt: beforePos);
+      // 2026-12-26：这条分支自己加载完就直接播，同样要遵守「原来是不是在放」。
+      _handoffAutoplay = null;
+      await _playIndex(beforeIndex, resumeAt: beforePos, autoplay: beforePlaying);
     }
     return null;
   }
