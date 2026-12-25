@@ -503,6 +503,10 @@ class _MusicScreenState extends State<MusicScreen>
     Rect at(int i) => Rect.lerp(r[i * 2], r[i * 2 + 1], t)!;
     final scaler = MediaQuery.textScalerOf(context);
     final dir = Directionality.of(context);
+    // 飞行层是根 Stack 里 Scaffold 的兄弟，没有 Material 提供的 DefaultTextStyle；
+    // 不显式给颜色/去掉装饰时 Text 会落到 Flutter 的 fallback 样式（红字黄下划线）。
+    final baseTextColor = Theme.of(context).textTheme.bodyMedium?.color ??
+        (isDark ? Colors.white : const Color(0xFF0F172A));
     // 文字：排一次版 + 等比缩放（2026-12-11）。
     //
     // 以前是 `overflow: ellipsis` + 字号 14→20 插值：宽度每帧在变，
@@ -540,6 +544,8 @@ class _MusicScreenState extends State<MusicScreen>
       final p = wideTo ? t : 1 - t; // 1 = 在宽端
       var k = kNarrow + (1 - kNarrow) * p;
       if (box.height * k > cur.height) k = cur.height / box.height;
+      final fromColor = from.color ?? baseTextColor;
+      final toColor = to.color ?? baseTextColor;
       return Positioned.fromRect(
         rect: cur,
         child: ClipRect(
@@ -565,7 +571,8 @@ class _MusicScreenState extends State<MusicScreen>
                       softWrap: false,
                       overflow: TextOverflow.ellipsis,
                       style: wideStyle.copyWith(
-                          color: Color.lerp(from.color, to.color, t))),
+                          color: Color.lerp(fromColor, toColor, t),
+                          decoration: TextDecoration.none)),
                 ),
               ),
             ),
