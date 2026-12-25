@@ -5421,6 +5421,9 @@ async def run_bridge_client(args):
                             p_state = None
                             p_state_err = ""
                             if p_ok:
+                                # App 发起的 prompt 也可能从空闲态开新 turn：立刻唤醒同步 tick，
+                                # 让 session/follow 旁观流尽快接上（否则要等 10 秒兜底轮询）。
+                                dsh_sync_request_wake()
                                 s_ok, s_val = await dsh_session_state_snapshot(p_url, p_sid)
                                 if s_ok:
                                     p_state = s_val

@@ -617,11 +617,19 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       final local = _storage.getMessageById(messageId);
       if (local == null) return; // 消息已被删除
       if (!ChatMessage.isRetrievalPlaceholder(local.content)) return; // 已经补上了
-      await SyncService.instance.pullAndMergeMessages(
-        userId: settingsProvider.syncUserId,
-        clientSessionId: settingsProvider.clientSessionId,
-        onNewMessagesImported: _reloadCurrentSession,
-      );
+      if (_isDshMirrorSession(local.sessionId)) {
+        // DSH 镜像会话的消息不落中继，取回只能重新拉 DSH 历史，由历史合并
+        // 把 dsh:<sid>:seg:tN 认领到本地占位气泡上。
+        if (_currentSession?.id == local.sessionId) {
+          await refreshCurrentDshMirrorHistory(force: true);
+        }
+      } else {
+        await SyncService.instance.pullAndMergeMessages(
+          userId: settingsProvider.syncUserId,
+          clientSessionId: settingsProvider.clientSessionId,
+          onNewMessagesImported: _reloadCurrentSession,
+        );
+      }
       final after = _storage.getMessageById(messageId);
       if (after == null) return;
       if (!ChatMessage.isRetrievalPlaceholder(after.content)) {
@@ -2287,11 +2295,21 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// @returns 本地气泡是否被实际更新。
   bool _mergeDshAssistantMessage(ChatMessage local, ChatMessage incoming) {
     var changed = false;
-    final localContent = local.content.replaceAll(_interruptedMarkerPattern, '').trim();
+    final wasPlaceholder = ChatMessage.isRetrievalPlaceholder(local.content);
+    final localContent = wasPlaceholder
+        ? ''
+        : local.content.replaceAll(_interruptedMarkerPattern, '').trim();
     final incomingContent = incoming.content.trim();
     if (incomingContent.isNotEmpty &&
         (localContent.isEmpty || incomingContent.length >= localContent.length)) {
       local.content = incoming.content;
+      changed = true;
+    }
+    // 断线取回占位（「连接中断，正在向电脑端取回结果…」/超时说明）不是正文：
+    // DSH 历史答案回来时直接替换掉，不能因为占位文案比短回答长而拒收。
+    if (wasPlaceholder &&
+        (incomingContent.isNotEmpty || incoming.status == 'completed')) {
+      if (incomingContent.isEmpty) local.content = '';
       changed = true;
     }
 
@@ -2419,7 +2437,15 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       }
       if (hit != null) {
         claimed.add(hit.id);
-        if (m.role == MessageRole.assistant && m.isAgentMode) {
+        if (m.role == MessageRole.user) {
+          // 本地乐观气泡的时间是手机时钟；DSH 回显后对齐到 DSH 事件时间，
+          // 避免两台设备时钟差把助手气泡排到用户消息前面。
+          if (hit.createdAt != m.createdAt) {
+            hit.createdAt = m.createdAt;
+            await _storage.saveMessage(hit);
+            changed = true;
+          }
+        } else if (m.role == MessageRole.assistant && m.isAgentMode) {
           final merged = _mergeDshAssistantMessage(hit, m);
           if (merged) {
             await _storage.saveMessage(hit);
@@ -3374,41 +3400,70 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       if (asrError != null) throw StateError(asrError);
     }
 
-    // DSH 镜像会话：电脑端 DSH 正在跑一轮时，App 发消息直接进 DSH 自己的 Inbox
-    // （mode=queue，排队消息），等当前轮结束由 DSH 自己开下一轮；不在 App 本地
-    // 新起助手气泡。纯图片消息（正文为空、有图）也走这条直通，避免宿主插件
-    // startTurn 的“缺少 prompt”校验把有图无文字的消息拒掉。
+    // DSH 镜像会话：App 发消息始终走桥接 → DSH `session/prompt`（mode=queue）。
+    // DSH 空闲时由它自己开新 turn，正在跑时进 DSH 自己的 Inbox 等当前轮结束；
+    // 不再落回 App 本地 Agent 派发，避免出现「本地 UUID 助手气泡 vs DSH 历史
+    // seg:tN」两套消息、断线后还要去中继消息表取回。实时过程/结果统一来自
+    // DSH 的 `dsh_stream` 与 `dsh-history`。
     final mirrorSessionId = _currentSession?.id;
-    if (_isDshMirrorSession(mirrorSessionId) && !_isGenerating) {
+    if (_isDshMirrorSession(mirrorSessionId)) {
+      if (!online) {
+        throw StateError('DSH 会话需要电脑端桥接在线才能发送');
+      }
+      if (_isGenerating) {
+        // 兼容升级前残留的本地派发状态：先把本地流停掉，后续统一交给 DSH。
+        _cancelLocalGenerationRuntime();
+      }
       final imgs = dshImages ?? const <Map<String, dynamic>>[];
-      final imageOnly = resolvedText.isEmpty && imgs.isNotEmpty;
+      final hasAtts = attachments != null && attachments.isNotEmpty;
       await refreshDshMirrorQueueState();
-      if (_dshMirrorRunning || imageOnly) {
-        // 排队发送的图片+文字：图片本身不随 DSH 的 user/message 文本事件回来，
-        // 先把本机缩略图气泡落下来（与普通发图的「图片气泡 + 文字气泡」形状一致）。
-        if (_dshMirrorRunning &&
-            attachments != null &&
-            attachments.isNotEmpty) {
-          final mediaMsg = ChatMessage(
-            id: const Uuid().v4(),
-            sessionId: mirrorSessionId!,
-            role: MessageRole.user,
-            content: '',
-            attachments: List<String>.from(attachments),
-            status: 'completed',
-          );
-          _insertMessageByDshOrder(mediaMsg);
-          await _storage.saveMessage(mediaMsg);
-          notifyListeners();
-        }
+      final running = _dshMirrorRunning;
+      // 本地乐观气泡：
+      // · 附件/图片缩略图不会随 DSH 的 user/message 文本事件回来，始终先落一条；
+      // · DSH 空闲时文字消息也先落一条（DSH 回显 dsh:<sid>:<seq> 时按内容认领，
+      //   保留这条本地气泡）；DSH 正在跑时文字进 Inbox，等 DSH 真正接收时再出现。
+      final optimistic = <ChatMessage>[];
+      if (hasAtts) {
+        optimistic.add(ChatMessage(
+          id: const Uuid().v4(),
+          sessionId: mirrorSessionId!,
+          role: MessageRole.user,
+          content: '',
+          attachments: List<String>.from(attachments),
+          status: 'completed',
+        ));
+      }
+      if (!running && resolvedText.isNotEmpty) {
+        optimistic.add(ChatMessage(
+          id: const Uuid().v4(),
+          sessionId: mirrorSessionId!,
+          role: MessageRole.user,
+          content: resolvedText,
+          status: 'completed',
+        ));
+      }
+      for (final m in optimistic) {
+        _insertMessageByDshOrder(m);
+        await _storage.saveMessage(m);
+      }
+      if (optimistic.isNotEmpty) notifyListeners();
+      try {
         await _enqueueDshMirrorMessage(
           sessionId: mirrorSessionId!.substring(4),
           prompt: resolvedText,
           dshImages: imgs,
           attachments: attachments,
         );
-        return;
+      } catch (_) {
+        // 发送失败：把乐观气泡撤掉，输入框由 chat_input_bar 恢复。
+        for (final m in optimistic) {
+          if (!_isDisposed) _messages.removeWhere((x) => x.id == m.id);
+          await _storage.deleteMessage(m.id);
+        }
+        if (!_isDisposed) notifyListeners();
+        rethrow;
       }
+      return;
     }
 
     // 分离图片附件与其他类型，支持图片+文字消息分两个消息框发送（先发图片，再发文字）
