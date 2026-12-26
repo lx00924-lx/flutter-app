@@ -1575,6 +1575,13 @@ class SyncService {
       if (pendingDeleteIds.contains(l.id)) continue;
       final r = remoteById[l.id];
       if (r == null) {
+        // 2026-12-27：DSH 镜像会话（dsh:<sid>）的目录以电脑端 DSH 为唯一真相，**不反向补传**。
+        // 本地有、云端目录没有，只可能是：DSH 那边还是空白草稿（不进目录）或已被删（中继发过
+        // session_deleted，本机可能没收到）；把本地这条推回云端目录只会让空草稿/已删会话复活。
+        // 真正有内容的 DSH 会话在桥接目录同步里必然出现，下一轮就会走到下面的对齐分支。
+        if (AgentBackends.isAgentSession(l.id)) {
+          continue;
+        }
         // ⚠️「云端会话表里没有」**绝不能**当作"已被删除"。
         //
         // 会话是用户资产，删错的代价远大于留一个空壳：

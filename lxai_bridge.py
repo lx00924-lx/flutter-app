@@ -2453,9 +2453,8 @@ async def create_dsh_session_explicit(harness_url: str, workspace: str = "", tit
         # DSH 的标题规则是：显式用户改名会把标题钉死（user-sourced），之后首条消息
         # 不再触发生成自动标题。新建时保持无标题，让 DSH 自己显示「新会话」并在
         # 第一条消息后自动生成标题；桥接目录同步再把 DSH 的标题带回 App。
-        # 刚建的空会话也是 App 侧边栏要立刻看到的一条：登记进目录同步的保留名单，
-        # 直到它发了第一条消息变成非空（见 dsh_sync_tick 的目录段）。
-        DSH_SYNC_KEEP_BLANK.add(sid)
+        # 2026-12-27：不再把空会话登记进目录同步的保留名单 —— 空会话不进目录
+        # （见 dsh_sync_tick 的目录段）；App 本地自己插草稿，发第一条消息后 DSH 才把它变非空。
         session_info = {
             "id": sid,
             "sessionId": sid,
@@ -3491,8 +3490,11 @@ DSH_SYNC_EVENT_MIN_INTERVAL = 0.25
 DSH_SYNC_MAX_PAGES_PER_TICK = 6
 DSH_SYNC_EVENT_PAGE_MESSAGES = 60
 DSH_SYNC_HISTORY_DEFAULT_LIMIT = 60
-# 空会话（blank）默认不进目录（DSH 里没发过消息的草稿）；但刚落成 / 桥接代建的会话要进，
-# 否则 App 刚点「新建会话」插进来的那条会被下一轮 full 目录同步当「电脑端已删」清掉。
+# 空会话（blank）一律不进目录（2026-12-27 用户报「手机新建会话后什么都不做、返回其他会话，
+# 空会话还留着」）：DSH 自己的侧边栏就过滤 blank 草稿（发第一条消息后才算会话），
+# App 同步的是 DSH 列表，也该一样。App 点「新建会话」时本地自己先插一条草稿会话，
+# 发第一条消息后 DSH 把 blank 翻成 false，下一轮目录同步自然会把它带上来。
+# 下面两个常量保留但不再用于「保留空会话」。
 DSH_SYNC_BLANK_GRACE_MS = 24 * 60 * 60 * 1000
 DSH_SYNC_KEEP_BLANK = set()
 
@@ -4694,10 +4696,11 @@ async def dsh_sync_tick(harness_url: str, server_base: str, token: str):
             continue
         updated = it.get("updatedAt") or 0
         if it.get("blank"):
-            # 新建的空会话（24 小时内）或桥接替 App 建的会话保留在目录里；老的空白草稿不导。
-            is_recent_blank = (now * 1000 - updated) <= DSH_SYNC_BLANK_GRACE_MS
-            if sid not in DSH_SYNC_KEEP_BLANK and not is_recent_blank:
-                continue
+            # 2026-12-27：空会话（DSH 里还没发过消息的草稿）一律不进目录。
+            # DSH 自己的侧边栏就过滤 blank（发第一条消息后 blank 才翻成 false）；
+            # App 同步的是 DSH 列表，原先这里把 24h 内的 blank / 桥接代建的 blank
+            # 也发上去，App 就多出一条永远不消失的「新会话」。
+            continue
         proj = ((it.get("projections") or {}).get("values") or {})
         # 与 DSH 侧边栏的显示规则一致：空白会话叫「新会话」，还没有标题的非空会话叫「未命名」。
         title = str(proj.get("title") or ("新会话" if it.get("blank") else "未命名"))

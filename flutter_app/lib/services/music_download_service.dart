@@ -175,6 +175,16 @@ class MusicDownloadService extends ChangeNotifier {
 
   DownloadTask? taskOf(String serverId) => _tasks[serverId];
 
+  /// 已完成的下载任务，文件是否还在磁盘上（2026-12-27）。
+  ///
+  /// `done` 只是本次会话内存里的任务状态：用户之后在文件管理器里删了歌，
+  /// 任务还是 done。调用方（「已下载」标签 / 下载去重）拿它再确认一次，
+  /// 不能拿一个已经不存在的文件继续报「本地已有」。
+  bool doneFileExists(String serverId) {
+    final p = _jobs[serverId]?.destPath;
+    return p != null && File(p).existsSync();
+  }
+
   int get activeCount =>
       _tasks.values.where((t) => t.state == DownloadState.downloading).length;
 

@@ -2246,6 +2246,14 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       AgentBackends.isAgentSession(sessionId) &&
       sessionId.length > 4;
 
+  /// 刚从 App「新建会话」出来、还没发过任何消息的 DSH 镜像会话（2026-12-27）。
+  ///
+  /// DSH 自己把没发过消息的空会话当草稿（blank）：侧边栏不显示、发第一条消息才算会话。
+  /// App 这边点「新建会话」后本地先插一条草稿让用户能立刻输入（不落盘、不推云端目录）；
+  /// 用户什么都没发就切走时，[selectSession] 把这条草稿直接丢掉 —— 空会话就消失了。
+  /// 一旦发出第一条消息就从集合里移除（之后它由 DSH 目录同步接管）。
+  final Set<String> _freshBlankDshIds = <String>{};
+
   // ==================== DSH 镜像会话：按需历史 / 归档（2026-12-23） ====================
   // 中继只存 DSH 的会话目录（标题/工作区/更新时间/归档），不存消息。
   // · 打开 / 回到前台 / 定时对账时 → refreshCurrentDshMirrorHistory() 向电脑端要最近若干条，合并进本地缓存；
@@ -3102,11 +3110,12 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       workspace: ws,
       isSynced: false,
     );
-    await _storage.saveSession(session);
+    // 2026-12-27：空会话只是本地草稿 —— 不落盘、不推云端目录（也不让桥接把 blank 会话
+    // 放进目录同步）。DSH 在发第一条消息后把它变成正式会话，目录同步会把那一行带回来；
+    // 没发消息就切走的话 [selectSession] 直接丢掉草稿，空会话自然消失。
+    _freshBlankDshIds.add(session.id);
     _sessions.insert(0, session);
     selectSession(session);
-    // 把目录行也推给云端，另一台设备不用等电脑端目录同步就能看到这条新会话。
-    unawaited(_pushNewSession(session));
     return session;
   }
 
@@ -3204,6 +3213,16 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         !_isDshMirrorSession(leaving.id) &&
         _storage.getMessagesForSession(leaving.id).isEmpty) {
       unawaited(_discardEmptySession(leaving.id));
+    }
+    // 2026-12-27：DSH 的空白草稿（刚点「新建会话」、一条消息都没发）切走就丢掉 ——
+    // 它本来就没落盘、没上云（见 createDshSessionInWorkspace），从内存列表移除即可，
+    // 不会像以前那样一直挂在侧边栏里（用户报「什么都不做返回其他会话，空会话还留着」）。
+    if (leaving != null &&
+        leaving.id != session.id &&
+        _freshBlankDshIds.remove(leaving.id) &&
+        _storage.getMessagesForSession(leaving.id).isEmpty) {
+      _sessions.removeWhere((s) => s.id == leaving.id);
+      unawaited(_storage.deleteSession(leaving.id));
     }
     _currentSession = session;
     _messages = _storage.getMessagesForSession(session.id);
@@ -3504,6 +3523,8 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
           attachments: attachments,
           backend: AgentBackends.backendOf(mirrorSessionId) ?? AgentBackends.dsh,
         );
+        // 2026-12-27：发出第一条消息后这条就不再是空草稿 —— 交给 DSH 目录同步接管。
+        _freshBlankDshIds.remove(mirrorSessionId);
       } catch (_) {
         // 发送失败：把乐观气泡撤掉，输入框由 chat_input_bar 恢复。
         for (final m in optimistic) {

@@ -177,6 +177,16 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 结尾无条件 `play()` —— 暂停的意图在交接时丢了。
   /// null = 没有待定的切换意图，按默认 true（冷启动续播等老行为不变）。
   bool? _handoffAutoplay;
+  /// 切回 Dart 时云端曲目由 Dart 自己按索引重载，这段时间里把原生交棒整个挡掉。
+  ///
+  /// ⚠️ 2026-12-27：用户报「暂停着把原生引擎开关拨到关闭，还是会自动播放」。
+  /// 原因是 `switchEngine('dart')` 里 `_syncNotification(force: true)` 是异步的，
+  /// 交棒回调（`onNativeHandoff`）要等 updateState 的响应回来才触发；而云歌分支
+  /// 在调用后立刻把 `_handoffAutoplay` 置回 null，回调到达时读到 null → 按默认 true
+  /// 把「暂停意图」丢了；且交棒带回的是本地文件路径，会认到下载目录导入的那条本地副本上，
+  /// 于是 Dart 自己重载完之后又被交棒拉去自动播了一遍。云歌分支自己会重载，
+  /// 这一次交棒直接忽略；3 秒兜底定时器里复位（防交棒没来时一直挡着）。
+  bool _suppressNativeHandoff = false;
   bool _refreshingLibrary = false;
   bool _handlingCompletion = false;
   String? _error;
@@ -1192,6 +1202,17 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 当前**实际生效**的播放顺序。
   List<MusicTrack> get _effectiveOrder => _queue.isEmpty ? _tracks : _queue;
 
+  /// 上一次发给原生的整份队列（按顺序的 track.id）；null = 本进程还没发过。
+  ///
+  /// ⚠️ 2026-12-27：用户报「点『我喜欢的音乐』歌单播着播着跳去别的播放队列了」。
+  /// 原生引擎下「下一首 / 播完自动切 / 上一首」走的是**原生持有的队列**，而
+  /// [_nativeQueueTracks] 之前一直按整个 `_tracks` 曲库生成，完全没看当前播放顺序
+  /// （点歌单、点云端列表、点本地文件夹设的 `_queue`）。于是原生在曲库顺序里一路播下去，
+  /// Dart 这边的 `_queue` 只是摆设。现在队列按 [_effectiveOrder] 生成；
+  /// 这份记录同时用来判断原生手里的队列是否还等于当前顺序 —— 不一致（换了队列）
+  /// 就不能走 engineSkipTo（那会在旧队列里接着播），必须整份重发。
+  List<String>? _nativeQueueIds;
+
   /// 当前播放顺序的**公开**版本（沉浸页的 PageView 要用它建页）。
   ///
   /// 和 [playQueue] 的区别：`playQueue` 是"用户显式设过的队列"，
@@ -1648,9 +1669,28 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 本地曲目本身就在磁盘上，不打这个标签（它和「已缓存」都只属于云端行）。
   bool isDownloaded(MusicTrack track) {
     if (!track.isServer || track.sizeBytes <= 0) return false;
-    if (LocalTrackIndexService.instance.has(track.sizeBytes)) return true;
+    // 2026-12-27：索引 / 本次会话的 done 任务都可能比磁盘旧（用户在文件管理器里删了歌）——
+    // 命中时都再确认文件真的还在，否则「已下载」标签会一直挂在已删掉的文件上。
+    if (_aliveLocalPath(track.sizeBytes) != null) return true;
     final task = MusicDownloadService.instance.taskOf(_downloadIdOf(track));
-    return task != null && task.state == DownloadState.done;
+    return task != null &&
+        task.state == DownloadState.done &&
+        MusicDownloadService.instance.doneFileExists(_downloadIdOf(track));
+  }
+
+  /// 本地索引里同字节数的文件路径，并确认文件还在。
+  ///
+  /// 文件在 App 外被删了（索引比磁盘旧）：延后到微任务里把这条从索引清掉
+  /// （`forget` 会 notifyListeners，不能在这里直接调 —— 这个方法会在 build 里被调用），
+  /// 索引通知回来时「已下载」标签自然消失。
+  String? _aliveLocalPath(int sizeBytes) {
+    if (sizeBytes <= 0) return null;
+    final index = LocalTrackIndexService.instance;
+    final localPath = index.pathOf(sizeBytes);
+    if (localPath == null) return null;
+    if (File(localPath).existsSync()) return localPath;
+    scheduleMicrotask(() => index.forget(sizeBytes));
+    return null;
   }
 
   /// 重扫缓存目录，更新 [cachedKeys]。Windows 上恒为空（那边不缓存）。
@@ -2018,8 +2058,10 @@ class MusicPlayerProvider extends ChangeNotifier {
     if (!track.isServer) return skip(_PrepareSkipReason.missingRemote);
     // 本地已有同 size 的文件（用户自己放的 / 以前下过、可能改了名）→ 不再下第二份。
     // ⚠️ 不入队、也不标成 done：列表上没有任务才是对的。
-    if (track.sizeBytes > 0 &&
-        LocalTrackIndexService.instance.has(track.sizeBytes)) {
+    // 2026-12-27：不能只看索引在不在 —— 文件被删掉后索引还停在旧结果上，
+    // 点下载会误报「本地已有」。走 _downloadedLocalPathOf 会顺带校验文件还在，
+    // 不在了就清掉索引并重建，这次正常入队重新下载。
+    if (track.sizeBytes > 0 && _downloadedLocalPathOf(track) != null) {
       if (!bulk) {
         // 中性提示，不是错误：目标状态（本地有这份文件）已经达成，只是没发生下载。
         // UI 在下载动作结束后取一次（[takeNotice]）用 SnackBar 显示。
@@ -2268,15 +2310,25 @@ class MusicPlayerProvider extends ChangeNotifier {
   ///
   /// 原生队列里云端条目默认走 stream URL（SimpleCache），但「已下载」的永久文件
   /// 不在原生 SimpleCache 里；不先取本地路径的话，原生会重新走网络起播。
-  String? _downloadedLocalPathOf(MusicTrack track) {
-    if (!track.isServer || track.sizeBytes <= 0) return null;
+  String? _downloadedLocalPathOf(MusicTrack track) =>
+      _resolveDownloadedPath(track).path;
+
+  /// 同 [_downloadedLocalPathOf]，另外告诉调用方「索引里本来有、但文件已经不在了」。
+  ///
+  /// 2026-12-27：`stale = true` 表示刚发现本地文件丢失（索引已清掉）。
+  /// 这时原生**旧队列**里这首很可能还挂着本地 file URI，走 engineSkipTo 会再报一次
+  /// 「文件不存在」；调用方要跳过队内切歌，直接整份重发队列（这首会变成网络 URL）。
+  ({String? path, bool stale}) _resolveDownloadedPath(MusicTrack track) {
+    if (!track.isServer || track.sizeBytes <= 0) {
+      return (path: null, stale: false);
+    }
     final index = LocalTrackIndexService.instance;
     final localPath = index.pathOf(track.sizeBytes);
-    if (localPath == null) return null;
-    if (File(localPath).existsSync()) return localPath;
+    if (localPath == null) return (path: null, stale: false);
+    if (File(localPath).existsSync()) return (path: localPath, stale: false);
     index.forget(track.sizeBytes);
     unawaited(_rebuildLocalIndex());
-    return null;
+    return (path: null, stale: true);
   }
 
   /// 刷票：重新拉一次曲库列表，从新列表里取这首的新地址；取不到返回 null。
@@ -2600,7 +2652,9 @@ class MusicPlayerProvider extends ChangeNotifier {
   /// 2026-12-18（B 队列）：云歌也走同一条 `engineStart` + 整份队列；不再用 engineStartCloud 单曲入口。
   List<Map<String, Object?>> _nativeQueueTracks() {
     final out = <Map<String, Object?>>[];
-    for (final x in _tracks) {
+    // 2026-12-27：按当前播放顺序（歌单 / 云端列表 / 本地文件夹；没设队列时才是整个曲库），
+    // 不再固定用 _tracks —— 否则原生队列永远是「本地 + 云端」整库，歌单播到一半就跳走。
+    for (final x in _effectiveOrder) {
       if (x.isServer) {
         // 已下载的云端曲目优先给本地 path：原生对 http 条目才走 SimpleCache，
         // 本地路径直接由 ExoPlayer 读盘，才不会「已下载却还在缓冲」。
@@ -2650,7 +2704,8 @@ class MusicPlayerProvider extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    final localDownloadPath = _downloadedLocalPathOf(t);
+    final dl = _resolveDownloadedPath(t);
+    final localDownloadPath = dl.path;
     if (t.isServer &&
         localDownloadPath == null &&
         MusicApiService.instance.absoluteStreamUrl(t).isEmpty) {
@@ -2669,8 +2724,20 @@ class MusicPlayerProvider extends ChangeNotifier {
     // 命中原生队列就只 seek，不重发；成败仍以快照为准（_onEngineSnapshot 按 trackKey 抄）。
     // 但已下载的云端曲目强制重发队列：旧队列里它可能还是云端 URL，必须重建成本地 path。
     // autoplay=false（切引擎时原来是暂停）：队内切歌会无条件 play()，不能用；必须整份重发。
+    // 2026-12-27：`dl.stale`（本地文件刚发现丢失）时也不能走 engineSkipTo ——
+    // 原生旧队列里这首还是本地 file URI，切过去只会再报一次「文件不存在」；
+    // 直接整份重发队列，让这首按网络 URL 起播（第一次点击就自动回退网络）。
+    // 2026-12-27：原生手里的队列必须和当前播放顺序（_effectiveOrder）一致才允许队内切歌。
+    // 换了来源（云端列表 → 歌单、歌单 → 本地文件夹）时旧队列是另一条顺序，
+    // 点同一首若走 engineSkipTo 会继续在旧队列里播，队列没换过来。
+    final queue = _nativeQueueTracks();
+    final queueIds = [for (final e in queue) e['id'] as String];
+    final queueMatches =
+        _nativeQueueIds != null && listEquals(_nativeQueueIds, queueIds);
     if (autoplay &&
         localDownloadPath == null &&
+        !dl.stale &&
+        queueMatches &&
         await MusicNotificationService.instance.engineSkipTo(t.id)) {
       return;
     }
@@ -2681,8 +2748,9 @@ class MusicPlayerProvider extends ChangeNotifier {
       artist: t.artist,
       positionMs: 0,
       autoplay: autoplay,
-      tracks: _nativeQueueTracks(),
+      tracks: queue,
     );
+    if (ok) _nativeQueueIds = queueIds;
     if (!ok) {
       _error = '切歌失败：原生播放引擎没有响应';
       notifyListeners();
@@ -2779,6 +2847,13 @@ class MusicPlayerProvider extends ChangeNotifier {
       debugPrint('[Music][WARN] engine=native 时收到交棒，不接着放：$path');
       return;
     }
+    // 2026-12-27：切回 Dart 的云端曲目由 Dart 自己重载（见 [_suppressNativeHandoff]）。
+    // 这次交棒是异步迟到的，带着的又是本地文件路径，照它走会认到本地副本并自动播。
+    if (_suppressNativeHandoff) {
+      _suppressNativeHandoff = false;
+      debugPrint('[Music] 切回 Dart 时云歌由 Dart 自己重载，忽略这次原生交棒：$path');
+      return;
+    }
     final idx = _tracks.indexWhere((t) => t.path == path);
     if (idx < 0) {
       debugPrint('[Music][WARN] 交棒的曲目在曲库里找不到，不接着放：$path');
@@ -2850,10 +2925,13 @@ class MusicPlayerProvider extends ChangeNotifier {
       _updatePositionSaveTimer();
       _engineSwitchTimer = Timer(const Duration(seconds: 3),
           () => unawaited(_rollbackEngine('3 秒内没等到 owner=NATIVE')));
-      // ③-B：队列 = 整个曲库（按 _tracks 全局顺序，与 Dart「下一首」语义一致）。
+      // ③-B：队列 = 当前播放顺序（`_effectiveOrder`：点歌单就是歌单、点云端列表就是云端、
+      // 点本地文件夹就是那个文件夹；没设过队列才回落到整个曲库），与 Dart「下一首」语义一致。
       // 2026-12-18（B 队列）：云端歌也进队列（带 serverId/sha256/url）；本地文件已不在的仍跳过。
-      // ⚠️ 别顺手改成「当前文件夹内」—— 那是改播放语义，单独一笔。
+      // 2026-12-27：原先是「整个曲库（_tracks 全局顺序）」，歌单播到一半会自动跳到曲库下一首
+      // （用户报「点我喜欢的歌单播着播着跳其他队列」）；改成按 _effectiveOrder 后不再跳。
       final queue = _nativeQueueTracks();
+      final queueIds = [for (final e in queue) e['id'] as String];
       final ok = await svc.engineStart(
         trackId: t.id,
         path: localDownloadPath ?? t.path,
@@ -2863,6 +2941,7 @@ class MusicPlayerProvider extends ChangeNotifier {
         autoplay: from.wasPlaying,
         tracks: queue,
       );
+      if (ok) _nativeQueueIds = queueIds;
       if (!ok) unawaited(_rollbackEngine('engineStart 调用失败'));
       return done.future;
     }
@@ -2871,27 +2950,39 @@ class MusicPlayerProvider extends ChangeNotifier {
     final beforePos = _position;
     // 切引擎前是不是在播 —— 决定切回 Dart 后要不要接着出声（2026-12-26）。
     final beforePlaying = _playing;
+    // 云端曲目由下面 Dart 自己按索引重载，这一次的原生交棒要整个挡掉（2026-12-27，见 [_suppressNativeHandoff]）。
+    final reloadCloudByDart = beforeTrack?.isServer == true && beforeIndex >= 0;
     _engineSwitching = true;
     notifyListeners();
     await svc.setEngineMode('dart');
     _engineMode = 'dart';
     // 原生交棒回来时按这个意图走：暂停就停在暂停，不要自己播。
     _handoffAutoplay = beforePlaying;
+    if (reloadCloudByDart) {
+      // ⚠️ 2026-12-27：原先在下面云歌分支里把 `_handoffAutoplay` 立刻置 null，但
+      // `_syncNotification(force: true)` 的响应（交棒回调）是异步回来的 —— 回调到达时
+      // 读到 null 就按默认 true 自动播了（用户报「暂停着拨开关切回 Dart 又自己出声」）。
+      // 云歌由 Dart 自己重载，这段窗口里的交棒直接忽略。
+      _suppressNativeHandoff = true;
+      _handoffAutoplay = null;
+    }
     // 这一次 updateState 在原生侧走 handoffToDart（owner=NATIVE → 停原生、回位置），
     // 交棒结果经 onNativeHandoff 回到 handleNativeHandoff。
     _syncNotification(force: true);
     // 兜底：交棒帧没来（例如原生原本就不是 owner=NATIVE）时别把这个意图留到下一次不相干的交棒上。
     Timer(const Duration(seconds: 3), () {
-      if (!_disposed && !_engineSwitching) _handoffAutoplay = null;
+      if (!_disposed && !_engineSwitching) {
+        _handoffAutoplay = null;
+        _suppressNativeHandoff = false;
+      }
     });
     _engineSwitching = false;
     notifyListeners();
-    if (beforeTrack?.isServer == true && beforeIndex >= 0) {
+    if (reloadCloudByDart) {
       // 2026-12-18（B 切片）：云歌没有本地 path，原生交棒带回来的 handoffPath 是空串，
       // handleNativeHandoff 按路径找不到它。这里改由 Dart 自己从记录的位置重新加载这首
       // （Dart 引擎走它原来的云端缓存源），否则切回 Dart 后歌就停了。
       // 2026-12-26：这条分支自己加载完就直接播，同样要遵守「原来是不是在放」。
-      _handoffAutoplay = null;
       await _playIndex(beforeIndex, resumeAt: beforePos, autoplay: beforePlaying);
     }
     return null;
