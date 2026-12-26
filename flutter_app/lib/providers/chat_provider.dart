@@ -3525,6 +3525,17 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         );
         // 2026-12-27：发出第一条消息后这条就不再是空草稿 —— 交给 DSH 目录同步接管。
         _freshBlankDshIds.remove(mirrorSessionId);
+        // 2026-12-27（审阅意见 #1）：会话行也得立刻落盘 —— 否则在 DSH 目录同步把这一行
+        // 带回来之前 App 被杀 / 重启，本地只剩乐观消息，要靠孤儿消息恢复逻辑拼回会话
+        // （标题会先变成消息开头，还会被当普通会话反向补传一次）。isSynced 仍留 false，
+        // 等目录同步把远端那一行对齐时再置 true。
+        final sessionRow = _sessions
+                .where((s) => s.id == mirrorSessionId)
+                .firstOrNull ??
+            (_currentSession?.id == mirrorSessionId ? _currentSession : null);
+        if (sessionRow != null && !_storage.hasSession(sessionRow.id)) {
+          await _storage.saveSession(sessionRow);
+        }
       } catch (_) {
         // 发送失败：把乐观气泡撤掉，输入框由 chat_input_bar 恢复。
         for (final m in optimistic) {

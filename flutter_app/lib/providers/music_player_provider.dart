@@ -1682,14 +1682,18 @@ class MusicPlayerProvider extends ChangeNotifier {
   ///
   /// 文件在 App 外被删了（索引比磁盘旧）：延后到微任务里把这条从索引清掉
   /// （`forget` 会 notifyListeners，不能在这里直接调 —— 这个方法会在 build 里被调用），
-  /// 索引通知回来时「已下载」标签自然消失。
+  /// 索引通知回来时「已下载」标签自然消失；顺手重建一次索引，把其他同类过期条目一起清掉
+  /// （2026-12-27 审阅意见 #3：只 forget 这一条的话，其余过期条目要等下次整库扫描才清）。
   String? _aliveLocalPath(int sizeBytes) {
     if (sizeBytes <= 0) return null;
     final index = LocalTrackIndexService.instance;
     final localPath = index.pathOf(sizeBytes);
     if (localPath == null) return null;
     if (File(localPath).existsSync()) return localPath;
-    scheduleMicrotask(() => index.forget(sizeBytes));
+    scheduleMicrotask(() {
+      index.forget(sizeBytes);
+      unawaited(_rebuildLocalIndex());
+    });
     return null;
   }
 
@@ -2890,6 +2894,10 @@ class MusicPlayerProvider extends ChangeNotifier {
   ///   原生在 updateState 里走现有 handoffToDart 交棒，不另加交接。
   Future<String?> switchEngine(String mode) async {
     if (isEngineSwitching || mode == _engineMode) return null;
+    // 2026-12-27（审阅意见 #4）：上一次云歌切回留下的抑制标记可能还没被交棒回调消费
+    // （stream 云歌 lastPath 为空时 onNativeHandoff 根本不会来，要等 3 秒兜底才清）。
+    // 新一次切引擎前先复位，免得把这一次合法的本地曲目交棒误挡。
+    _suppressNativeHandoff = false;
     final svc = MusicNotificationService.instance;
     if (mode == 'native') {
       final t = currentTrack;
