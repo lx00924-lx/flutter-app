@@ -487,7 +487,8 @@ const getDb = (): DatabaseSync => {
       attachments       TEXT,
       status            TEXT,
       is_agent_mode     INTEGER,
-      agent_execution   TEXT
+      agent_execution   TEXT,
+      file_transfer     TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_messages_user_session ON messages(user_id, session_id, seq);
     CREATE INDEX IF NOT EXISTS idx_messages_session_created ON messages(session_id, created_at);
@@ -606,6 +607,13 @@ const getDb = (): DatabaseSync => {
     db.exec("ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
     console.log("[Sessions] sessions 已补 archived 列");
   }
+  // 老库补 file_transfer 列（2026-12-29，文件互传会话的文件卡片元数据）。
+  // 守卫理由同上；NULL = 普通消息（不是文件卡片）。
+  const msgCols = db.prepare("PRAGMA table_info(messages)").all() as Array<{ name: string }>;
+  if (!msgCols.some((c) => c.name === "file_transfer")) {
+    db.exec("ALTER TABLE messages ADD COLUMN file_transfer TEXT");
+    console.log("[Messages] messages 已补 file_transfer 列");
+  }
   // 2026-12-23 起中继不再保存 DSH 会话的消息（只存会话目录，消息由桥接实时转发 / 按需取）。
   // 老库里以前由 import-dsh 写进来的 dsh: 消息按新口径清掉，避免服务器继续留一份。
   const purgedDshMsgs = db.prepare("DELETE FROM messages WHERE session_id LIKE 'dsh:%'").run() as any;
@@ -666,8 +674,8 @@ const migrateMessagesJsonToDb = async (): Promise<{ sessions: number; messages: 
     VALUES (?,?,?,?,?,?,?,?,?,?)`);
   const insMsg = db.prepare(`INSERT OR REPLACE INTO messages
     (id, session_id, user_id, seq, role, sender, content, text, reasoning_content, thought,
-     created_at, timestamp, elapsed_seconds, attachments, status, is_agent_mode, agent_execution)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+     created_at, timestamp, elapsed_seconds, attachments, status, is_agent_mode, agent_execution, file_transfer)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
 
   let nSess = 0;
   let nMsg = 0;
@@ -701,6 +709,7 @@ const migrateMessagesJsonToDb = async (): Promise<{ sessions: number; messages: 
           m.attachments == null ? null : JSON.stringify(m.attachments),
           m.status ?? null, m.isAgentMode ? 1 : 0,
           m.agentExecution == null ? null : JSON.stringify(m.agentExecution),
+          m.fileTransfer == null ? null : JSON.stringify(m.fileTransfer),
         );
         nMsg++;
       });
@@ -974,6 +983,7 @@ const rowToMessage = (r: any): any => ({
   status: r.status,
   isAgentMode: !!r.is_agent_mode,
   agentExecution: r.agent_execution == null ? null : JSON.parse(r.agent_execution),
+  ...(r.file_transfer == null ? {} : { fileTransfer: JSON.parse(r.file_transfer) }),
 });
 
 /** 行 → 会话对象。同上，不要用 `?? undefined`。 */
@@ -1005,8 +1015,8 @@ const saveMessages = async (all: Record<string, any[]>): Promise<void> => {
   const db = getDb();
   const stmt = db.prepare(`INSERT OR REPLACE INTO messages
     (id, session_id, user_id, seq, role, sender, content, text, reasoning_content, thought,
-     created_at, timestamp, elapsed_seconds, attachments, status, is_agent_mode, agent_execution)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+     created_at, timestamp, elapsed_seconds, attachments, status, is_agent_mode, agent_execution, file_transfer)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   db.exec("BEGIN");
   try {
     db.exec("DELETE FROM messages");            // 整份覆盖，与原 JSON 版等价
@@ -1025,6 +1035,7 @@ const saveMessages = async (all: Record<string, any[]>): Promise<void> => {
           m.attachments == null ? null : JSON.stringify(m.attachments),
           m.status ?? null, m.isAgentMode ? 1 : 0,
           m.agentExecution == null ? null : JSON.stringify(m.agentExecution),
+          m.fileTransfer == null ? null : JSON.stringify(m.fileTransfer),
         );
       });
     }
