@@ -15,6 +15,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 
 import '../models/chat_message.dart';
@@ -28,6 +29,126 @@ import '../utils/app_colors.dart';
 import '../utils/image_picker_helper.dart';
 import '../widgets/image_viewer_dialog.dart';
 import 'storage_settings_screen.dart';
+
+/// 内置文件选择器的一个目录项。
+class PickerEntry {
+  const PickerEntry({
+    required this.path,
+    required this.name,
+    required this.isDirectory,
+    required this.size,
+  });
+
+  final String path;
+  final String name;
+  final bool isDirectory;
+  final int size;
+}
+
+/// 内置文件选择器顶部快捷入口。
+class PickerShortcut {
+  const PickerShortcut(this.label, this.path);
+  final String label;
+  final String path;
+}
+
+/// Android 内置文件选择器的快捷入口（不存在的会在运行时跳过）。
+const List<PickerShortcut> kAndroidPickerShortcuts = <PickerShortcut>[
+  PickerShortcut('Download', '/storage/emulated/0/Download'),
+  PickerShortcut('Documents', '/storage/emulated/0/Documents'),
+  PickerShortcut('Pictures', '/storage/emulated/0/Pictures'),
+  PickerShortcut('DCIM', '/storage/emulated/0/DCIM'),
+];
+
+/// 取路径最后一段（同时兼容 `/` 与 `\`）。
+String pickerBaseName(String path) {
+  var p = path.trim();
+  while (p.length > 1 && (p.endsWith('/') || p.endsWith(r'\'))) {
+    p = p.substring(0, p.length - 1);
+  }
+  final i = p.lastIndexOf(RegExp(r'[\\/]'));
+  return i >= 0 ? p.substring(i + 1) : p;
+}
+
+/// 拼接目录与文件名（Android 用 `/`，默认取 [Platform.pathSeparator]）。
+String pickerJoinPath(String dir, String name, {String? separator}) {
+  final sep = separator ?? Platform.pathSeparator;
+  if (dir.isEmpty) return name;
+  final trimmed = dir.endsWith(sep) ? dir.substring(0, dir.length - sep.length) : dir;
+  return trimmed.isEmpty ? '$sep$name' : '$trimmed$sep$name';
+}
+
+/// 上级目录（已到根目录时返回根目录）。
+String pickerParentPath(String path, {String? separator}) {
+  final sep = separator ?? Platform.pathSeparator;
+  var p = path.trim();
+  while (p.length > 1 && p.endsWith(sep)) {
+    p = p.substring(0, p.length - sep.length);
+  }
+  if (p.isEmpty || p == sep) return sep;
+  final idx = p.lastIndexOf(sep);
+  if (idx <= 0) return sep;
+  return p.substring(0, idx);
+}
+
+/// 目录在前、文件在后；同类按名称忽略大小写排序。
+List<PickerEntry> sortPickerEntries(List<PickerEntry> entries) {
+  final sorted = List<PickerEntry>.from(entries);
+  sorted.sort((a, b) {
+    if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
+    final byName = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    if (byName != 0) return byName;
+    return a.name.compareTo(b.name);
+  });
+  return sorted;
+}
+
+IconData pickerFileIcon(String fileName) {
+  final lower = fileName.toLowerCase();
+  if (RegExp(r'\.(jpg|jpeg|png|gif|webp|bmp|heic|svg)$').hasMatch(lower)) {
+    return Icons.image_outlined;
+  }
+  if (RegExp(r'\.(mp4|mkv|mov|avi|webm|flv|wmv)$').hasMatch(lower)) {
+    return Icons.video_file_outlined;
+  }
+  if (RegExp(r'\.(mp3|m4a|aac|wav|flac|ogg|opus)$').hasMatch(lower)) {
+    return Icons.audio_file_outlined;
+  }
+  if (lower.endsWith('.pdf')) return Icons.picture_as_pdf_outlined;
+  if (RegExp(r'\.(zip|rar|7z|tar|gz)$').hasMatch(lower)) {
+    return Icons.folder_zip_outlined;
+  }
+  if (lower.endsWith('.apk')) return Icons.android;
+  return Icons.insert_drive_file_outlined;
+}
+
+/// 内置文件选择器默认目录：Download → /storage/emulated/0 → App 外部目录。
+Future<String> resolveAndroidPickerInitialDir() async {
+  final primary = pickerJoinPath('/storage/emulated/0', 'Download', separator: '/');
+  try {
+    if (await Directory(primary).exists()) return primary;
+  } catch (_) {}
+  const fallback = '/storage/emulated/0';
+  try {
+    if (await Directory(fallback).exists()) return fallback;
+  } catch (_) {}
+  try {
+    final ext = await getExternalStorageDirectory();
+    if (ext != null && ext.path.trim().isNotEmpty) return ext.path;
+  } catch (_) {}
+  return fallback;
+}
+
+/// 只返回真实存在的快捷目录（不存在的跳过）。
+Future<List<PickerShortcut>> resolveExistingPickerShortcuts() async {
+  final out = <PickerShortcut>[];
+  for (final shortcut in kAndroidPickerShortcuts) {
+    try {
+      if (await Directory(shortcut.path).exists()) out.add(shortcut);
+    } catch (_) {}
+  }
+  return out;
+}
 
 class FileTransferScreen extends StatefulWidget {
   const FileTransferScreen({super.key});
@@ -312,44 +433,97 @@ class _FileTransferScreenState extends State<FileTransferScreen>
     if (_pickingFiles) return;
     final sp = _settings ?? context.read<SettingsProvider>();
     final userId = sp.settings.loginAccount.trim();
-    final sessionId = sp.settings.clientSessionId.trim();
     if (userId.isEmpty) {
       _snack('请先登录账号', error: true);
       return;
     }
     setState(() => _pickingFiles = true);
     try {
-      final result = await FilePicker.platform.pickFiles(
-        allowMultiple: true,
-        withData: false,
-        dialogTitle: '选择要发送的文件',
-      );
-      if (!mounted) return;
-      final files = result?.files ?? const <PlatformFile>[];
-      final paths = files
-          .map((f) => f.path)
-          .whereType<String>()
-          .where((p) => p.trim().isNotEmpty)
-          .toList();
-      if (paths.isEmpty) {
-        if (files.isNotEmpty) {
-          _snack('所选文件没有可读取的本地路径', error: true);
+      try {
+        final result = await FilePicker.platform.pickFiles(
+          allowMultiple: true,
+          withData: false,
+          dialogTitle: '选择要发送的文件',
+        );
+        if (!mounted) return;
+        // 用户主动取消（返回 null）：不要打开兜底选择器。
+        if (result == null) return;
+        final files = result.files;
+        final paths = <String>[];
+        final names = <String>[];
+        for (final f in files) {
+          final p = f.path?.trim() ?? '';
+          if (p.isEmpty) continue;
+          paths.add(p);
+          names.add(f.name.trim().isEmpty ? pickerBaseName(p) : f.name.trim());
         }
+        if (paths.isEmpty) {
+          if (files.isNotEmpty) {
+            _snack('所选文件没有可读取的本地路径', error: true);
+          }
+          return;
+        }
+        _sendFilePaths(paths, names);
         return;
+      } catch (e) {
+        if (!mounted) return;
+        if (!kIsWeb && Platform.isAndroid) {
+          // 部分 ROM（如 MIUI 移植版）没有可响应 GET_CONTENT/OPEN_DOCUMENT 的文件管理器，
+          // file_picker 会抛 PlatformException(invalid_format_type)：改用内置文件选择器兜底。
+          debugPrint('[FileTransfer] 系统文件选择器不可用，改用内置选择器: $e');
+          try {
+            await _pickFilesWithBuiltInBrowser();
+          } catch (fallbackError) {
+            if (mounted) {
+              _snack('打开内置文件选择器失败：${_errText(fallbackError)}', error: true);
+            }
+          }
+          return;
+        }
+        _snack('选择文件失败：${_errText(e)}', error: true);
       }
-      final n = _service.enqueueUploads(
-        paths: paths,
-        fileNames: files.map((f) => f.name).toList(),
-        userId: userId,
-        clientSessionId: sessionId,
-      );
-      _snack('已加入上传队列：$n 个文件');
-      _scrollToBottomSoon(force: true);
-    } catch (e) {
-      if (mounted) _snack('选择文件失败：${_errText(e)}', error: true);
     } finally {
       if (mounted) setState(() => _pickingFiles = false);
     }
+  }
+
+  /// 把选中的本地路径交给现有上传队列（系统选择器与内置选择器共用）。
+  void _sendFilePaths(List<String> paths, List<String> names) {
+    if (paths.isEmpty) return;
+    final sp = _settings ?? context.read<SettingsProvider>();
+    final userId = sp.settings.loginAccount.trim();
+    final sessionId = sp.settings.clientSessionId.trim();
+    if (userId.isEmpty) {
+      _snack('请先登录账号', error: true);
+      return;
+    }
+    final fixedNames = List<String>.generate(paths.length, (i) {
+      final n = i < names.length ? names[i].trim() : '';
+      return n.isEmpty ? pickerBaseName(paths[i]) : n;
+    });
+    final n = _service.enqueueUploads(
+      paths: paths,
+      fileNames: fixedNames,
+      userId: userId,
+      clientSessionId: sessionId,
+    );
+    _snack('已加入上传队列：$n 个文件');
+    _scrollToBottomSoon(force: true);
+  }
+
+  /// Android 内置文件选择器（底部面板）：系统没有文件选择器时的兜底。
+  Future<void> _pickFilesWithBuiltInBrowser() async {
+    final selected = await showModalBottomSheet<List<String>>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheetCtx) => SizedBox(
+        height: MediaQuery.of(sheetCtx).size.height * 0.85,
+        child: const _BuiltInFilePickerSheet(),
+      ),
+    );
+    if (!mounted || selected == null || selected.isEmpty) return;
+    _sendFilePaths(selected, selected.map(pickerBaseName).toList());
   }
 
   // ------------------------------------------------------------------ 下载
@@ -1237,6 +1411,342 @@ class _FileTransferScreenState extends State<FileTransferScreen>
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Android 内置文件选择器（底部面板）：系统没有可响应 GET_CONTENT/OPEN_DOCUMENT 的
+/// 文件管理器时兜底。只列普通文件/目录，跳过隐藏项与读不到的条目。
+class _BuiltInFilePickerSheet extends StatefulWidget {
+  const _BuiltInFilePickerSheet();
+
+  @override
+  State<_BuiltInFilePickerSheet> createState() => _BuiltInFilePickerSheetState();
+}
+
+class _BuiltInFilePickerSheetState extends State<_BuiltInFilePickerSheet> {
+  String _currentDir = '';
+  List<PickerEntry> _entries = const <PickerEntry>[];
+  List<PickerShortcut> _shortcuts = const <PickerShortcut>[];
+  final Set<String> _selectedPaths = <String>{};
+  bool _loading = true;
+  String? _error;
+  int _loadSeq = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_init());
+  }
+
+  Future<void> _init() async {
+    final shortcuts = await resolveExistingPickerShortcuts();
+    final initial = await resolveAndroidPickerInitialDir();
+    if (!mounted) return;
+    setState(() => _shortcuts = shortcuts);
+    await _loadDir(initial);
+  }
+
+  Future<void> _loadDir(String path) async {
+    final seq = ++_loadSeq;
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
+    try {
+      final dir = Directory(path);
+      final exists = await dir.exists();
+      if (!mounted || seq != _loadSeq) return;
+      if (!exists) {
+        setState(() {
+          _currentDir = path;
+          _entries = const <PickerEntry>[];
+          _loading = false;
+          _error = '无法打开目录（不存在或没有权限）：$path';
+        });
+        return;
+      }
+      final found = <PickerEntry>[];
+      await for (final entity in dir.list(followLinks: false)) {
+        final name = pickerBaseName(entity.path);
+        // 跳过隐藏文件/目录。
+        if (name.isEmpty || name.startsWith('.')) continue;
+        try {
+          if (entity is Directory) {
+            found.add(PickerEntry(
+              path: entity.path,
+              name: name,
+              isDirectory: true,
+              size: 0,
+            ));
+          } else if (entity is File) {
+            // 只列普通文件；符号链接 / 设备 / 套接字等一律跳过。
+            final stat = await entity.stat();
+            if (stat.type != FileSystemEntityType.file) continue;
+            found.add(PickerEntry(
+              path: entity.path,
+              name: name,
+              isDirectory: false,
+              size: stat.size,
+            ));
+          }
+        } catch (_) {
+          // 单个条目读不到就跳过，不影响整个目录。
+        }
+      }
+      if (!mounted || seq != _loadSeq) return;
+      setState(() {
+        _currentDir = path;
+        _entries = sortPickerEntries(found);
+        _loading = false;
+        _error = null;
+      });
+    } on FileSystemException catch (e) {
+      if (!mounted || seq != _loadSeq) return;
+      final osMsg = (e.osError?.message ?? '').trim();
+      final detail = osMsg.isNotEmpty ? osMsg : e.message;
+      setState(() {
+        _currentDir = path;
+        _entries = const <PickerEntry>[];
+        _loading = false;
+        _error = '无法读取目录：$path\n'
+            '${detail.isEmpty ? e.toString() : detail}（可能没有存储权限）';
+      });
+    } catch (e) {
+      if (!mounted || seq != _loadSeq) return;
+      setState(() {
+        _currentDir = path;
+        _entries = const <PickerEntry>[];
+        _loading = false;
+        _error = '无法读取目录：$path\n$e';
+      });
+    }
+  }
+
+  void _toggleSelected(String path) {
+    setState(() {
+      if (!_selectedPaths.add(path)) {
+        _selectedPaths.remove(path);
+      }
+    });
+  }
+
+  void _confirm() {
+    if (_selectedPaths.isEmpty) return;
+    Navigator.of(context).pop<List<String>>(_selectedPaths.toList());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final canGoUp =
+        _currentDir.isNotEmpty && _currentDir != Platform.pathSeparator;
+    return SafeArea(
+      top: false,
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 8, 4),
+            child: Row(
+              children: [
+                const Icon(Icons.folder_open_outlined,
+                    size: 20, color: Color(0xFF0284C7)),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    '选择要发送的文件',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: const Text('取消'),
+                ),
+              ],
+            ),
+          ),
+          if (_shortcuts.isNotEmpty)
+            SizedBox(
+              height: 40,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                itemCount: _shortcuts.length,
+                separatorBuilder: (_, __) => const SizedBox(width: 6),
+                itemBuilder: (context, index) {
+                  final s = _shortcuts[index];
+                  final active = _currentDir == s.path;
+                  return ChoiceChip(
+                    label: Text(s.label, style: const TextStyle(fontSize: 12)),
+                    selected: active,
+                    onSelected: (_) => unawaited(_loadDir(s.path)),
+                  );
+                },
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
+            child: Row(
+              children: [
+                IconButton(
+                  tooltip: '上级目录',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.arrow_upward, size: 20),
+                  onPressed: canGoUp
+                      ? () => unawaited(_loadDir(pickerParentPath(_currentDir)))
+                      : null,
+                ),
+                Expanded(
+                  child: Text(
+                    _currentDir.isEmpty ? '/' : _currentDir,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: AppColors.secondary(context),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '刷新',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.refresh, size: 20),
+                  onPressed:
+                      _loading ? null : () => unawaited(_loadDir(_currentDir)),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(child: _buildBody(context)),
+          const Divider(height: 1),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 12, 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    _selectedPaths.isEmpty
+                        ? '请勾选要发送的文件'
+                        : '已选 ${_selectedPaths.length} 个文件',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: AppColors.secondary(context),
+                    ),
+                  ),
+                ),
+                FilledButton(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF0284C7),
+                    foregroundColor: Colors.white,
+                  ),
+                  onPressed: _selectedPaths.isEmpty ? null : _confirm,
+                  child: Text('发送 ${_selectedPaths.length} 个'),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBody(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    if (_loading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_error != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.error_outline, size: 40, color: scheme.error),
+              const SizedBox(height: 10),
+              Text(
+                _error!,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 13, color: scheme.error, height: 1.4),
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: () => unawaited(_loadDir(_currentDir)),
+                icon: const Icon(Icons.refresh, size: 16),
+                label: const Text('重试'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (_entries.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.folder_off_outlined,
+                size: 40, color: AppColors.faint(context)),
+            const SizedBox(height: 8),
+            Text(
+              '空目录',
+              style: TextStyle(
+                fontSize: 14,
+                color: AppColors.secondary(context),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+    return ListView.builder(
+      itemCount: _entries.length,
+      itemBuilder: (context, index) {
+        final entry = _entries[index];
+        if (entry.isDirectory) {
+          return ListTile(
+            dense: true,
+            leading: const Icon(Icons.folder, color: Color(0xFFF59E0B)),
+            title: Text(
+              entry.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 14),
+            ),
+            subtitle: Text(
+              '文件夹',
+              style: TextStyle(fontSize: 11, color: AppColors.faint(context)),
+            ),
+            trailing: const Icon(Icons.chevron_right, size: 18),
+            onTap: () => unawaited(_loadDir(entry.path)),
+          );
+        }
+        final checked = _selectedPaths.contains(entry.path);
+        return ListTile(
+          dense: true,
+          leading: Icon(
+            pickerFileIcon(entry.name),
+            color: const Color(0xFF0284C7),
+          ),
+          title: Text(
+            entry.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 14),
+          ),
+          subtitle: Text(
+            formatFileTransferSize(entry.size),
+            style: TextStyle(fontSize: 11, color: AppColors.faint(context)),
+          ),
+          trailing: Checkbox(
+            value: checked,
+            onChanged: (_) => _toggleSelected(entry.path),
+          ),
+          onTap: () => _toggleSelected(entry.path),
+        );
+      },
     );
   }
 }
