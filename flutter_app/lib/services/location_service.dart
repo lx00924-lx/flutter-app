@@ -9,7 +9,8 @@ import 'package:geolocator/geolocator.dart';
 enum LocationAccess { granted, denied, deniedForever }
 
 class LocationUnavailableException implements Exception {
-  /// `service_disabled` = 系统定位服务没开；`failed` = 超时 / 拿不到位置。
+  /// `service_disabled` = 系统定位服务没开；`gps_only` = 定位模式是「仅设备」，
+  /// 网络定位被系统屏蔽；`failed` = 超时 / 拿不到位置。
   final String reason;
 
   const LocationUnavailableException(this.reason);
@@ -149,6 +150,7 @@ class LocationService {
   /// 取一次当前位置：先高精度等 20 秒，再退到中等精度等 15 秒；
   /// 每次只接受 2 分钟内的新定位，系统缓存的旧位置不算数。
   /// 两者都失败且最近 2 分钟有系统缓存位置时，才用缓存位置兜底。
+  /// 最终失败时把原因细分出来（service_disabled / gps_only / failed），界面按原因出文案。
   Future<Position> getCurrentPosition() async {
     if (!await isServiceEnabled()) {
       throw const LocationUnavailableException('service_disabled');
@@ -176,7 +178,21 @@ class LocationService {
     } catch (_) {
       // ignore
     }
-    throw const LocationUnavailableException('failed');
+    throw LocationUnavailableException(await _diagnoseFailure());
+  }
+
+  /// 定位确实失败后再取失败原因：Android 定位模式为「仅设备」（1）时，
+  /// 系统会屏蔽 network / fused 定位，室内 GPS 等不到卫星——和普通超时分开，
+  /// 界面才能提示用户去把定位模式改成「高精度」。
+  Future<String> _diagnoseFailure() async {
+    if (!Platform.isAndroid) return 'failed';
+    try {
+      final mode = await _androidChannel.invokeMethod<int>('getLocationMode');
+      if (mode == 1) return 'gps_only';
+    } catch (_) {
+      // 读不到就按普通超时处理
+    }
+    return 'failed';
   }
 
   Future<bool> openAppSettings() async {

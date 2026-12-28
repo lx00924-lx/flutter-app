@@ -450,6 +450,11 @@ class MainActivity: FlutterActivity() {
                         result.success(loc)
                     }
                 }
+                // 定位失败后取系统定位模式（只读）：区分「仅设备」和普通超时，
+                // 见 FreshLocation.currentLocationMode。读不到返回 -1，Dart 侧按未知原因处理。
+                "getLocationMode" -> {
+                    result.success(FreshLocation.currentLocationMode(applicationContext))
+                }
                 "requestNotificationPermission" -> {
                     val granted = requestNotificationPermissionIfNeeded()
                     result.success(granted)

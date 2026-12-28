@@ -10,6 +10,7 @@ import android.location.LocationManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 
 /**
  * 一次新鲜定位（#78，2026-12-25）。
@@ -116,4 +117,17 @@ object FreshLocation {
 
     private fun isFresh(location: Location): Boolean =
         System.currentTimeMillis() - location.time <= MAX_FIX_AGE_MS
+
+    /**
+     * 当前系统定位模式（只读，定位失败后用来细分提示文案）：
+     * 3=高精度，2=省电（仅网络），1=仅设备（GPS only），0=关闭，-1=读不到。
+     * Android 9+ 上部分 ROM 可能对普通应用隐藏该值；读不到返回 -1，由 Dart 侧按未知原因处理。
+     */
+    fun currentLocationMode(context: Context): Int {
+        return try {
+            Settings.Secure.getInt(context.contentResolver, Settings.Secure.LOCATION_MODE, -1)
+        } catch (_: Throwable) {
+            -1
+        }
+    }
 }

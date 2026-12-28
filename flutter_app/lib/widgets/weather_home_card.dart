@@ -161,6 +161,22 @@ class _WeatherHomeCardState extends State<WeatherHomeCard> {
       );
     }
     if (status == WeatherUiStatus.locateFailed) {
+      if (wp.locateFailReason == 'service_disabled') {
+        return _buildState(
+          icon: Icons.location_off_outlined,
+          title: '系统定位服务已关闭',
+          subtitle: '点这里去系统设置打开「位置信息」',
+          hint: '点这里去开启',
+        );
+      }
+      if (wp.locateFailReason == 'gps_only') {
+        return _buildState(
+          icon: Icons.location_off_outlined,
+          title: '定位模式是「仅设备」',
+          subtitle: '改成「高精度」后回来会自动刷新',
+          hint: '点这里去系统设置',
+        );
+      }
       return _buildState(
         icon: Icons.location_off_outlined,
         title: '暂时定不到你的位置',

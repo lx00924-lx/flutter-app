@@ -53,6 +53,9 @@ class WeatherProvider extends ChangeNotifier with WidgetsBindingObserver {
   final LocationService _location;
 
   WeatherUiStatus _status = WeatherUiStatus.idle;
+  /// `locateFailed` 的细分原因（LocationUnavailableException.reason）：
+  /// `service_disabled` 总开关关、`gps_only` 定位模式仅设备、`failed` 普通超时。
+  String? _locateFailReason;
   WeatherSnapshot? _snapshot;
   bool _usingCache = false;
   bool _refreshing = false;
@@ -71,6 +74,7 @@ class WeatherProvider extends ChangeNotifier with WidgetsBindingObserver {
   static const Duration _weatherTtl = Duration(minutes: 15);
 
   WeatherUiStatus get status => _status;
+  String? get locateFailReason => _locateFailReason;
   WeatherSnapshot? get snapshot => _snapshot;
   bool get usingCache => _usingCache;
   bool get isRefreshing => _refreshing;
@@ -144,6 +148,7 @@ class WeatherProvider extends ChangeNotifier with WidgetsBindingObserver {
     _nextRetryAt = null;
     _snapshot = null;
     _status = WeatherUiStatus.idle;
+    _locateFailReason = null;
     _usingCache = false;
     unawaited(WeatherWidgetService.instance.clear());
   }
@@ -319,6 +324,14 @@ class WeatherProvider extends ChangeNotifier with WidgetsBindingObserver {
       await _location.openAppSettings();
       return;
     }
+    if (_status == WeatherUiStatus.locateFailed &&
+        (_locateFailReason == 'service_disabled' ||
+            _locateFailReason == 'gps_only')) {
+      // 开关没开 / 定位模式是仅设备：原地重试没有意义，直接带用户去系统位置设置；
+      // 从设置回来 onResume 会自动重新定位。
+      final opened = await _location.openLocationSettings();
+      if (opened) return;
+    }
     await _performRefresh(
       requestPermission: _status == WeatherUiStatus.locateFailed,
       userInitiated: true,
@@ -360,6 +373,7 @@ class WeatherProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (!_canUse) return;
 
     _refreshing = true;
+    _locateFailReason = null;
     final generation = _generation;
     final acct = _account;
     final sid = _clientSessionId;
@@ -457,6 +471,7 @@ class WeatherProvider extends ChangeNotifier with WidgetsBindingObserver {
       if (_disposed || generation != _generation) return;
       debugPrint('[Weather] 定位失败: ${e.reason}');
       _usingCache = false;
+      _locateFailReason = e.reason;
       _status = WeatherUiStatus.locateFailed;
       _scheduleTransientRetry();
       return;
@@ -464,6 +479,7 @@ class WeatherProvider extends ChangeNotifier with WidgetsBindingObserver {
       if (_disposed || generation != _generation) return;
       debugPrint('[Weather] 定位异常: $e');
       _usingCache = false;
+      _locateFailReason = 'failed';
       _status = WeatherUiStatus.locateFailed;
       _scheduleTransientRetry();
       return;

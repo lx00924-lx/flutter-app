@@ -54,6 +54,7 @@ class WeatherDetailScreen extends StatelessWidget {
                   : _StateBody(
                       status: wp.status,
                       isMobile: wp.supportsForegroundLocation,
+                      locateFailReason: wp.locateFailReason,
                     ),
             ),
           ],
@@ -326,10 +327,15 @@ class _LocationPill extends StatelessWidget {
 }
 
 class _StateBody extends StatelessWidget {
-  const _StateBody({required this.status, required this.isMobile});
+  const _StateBody({
+    required this.status,
+    required this.isMobile,
+    this.locateFailReason,
+  });
 
   final WeatherUiStatus status;
   final bool isMobile;
+  final String? locateFailReason;
 
   @override
   Widget build(BuildContext context) {
@@ -367,9 +373,19 @@ class _StateBody extends StatelessWidget {
         break;
       case WeatherUiStatus.locateFailed:
         icon = Icons.location_off_outlined;
-        title = '暂时定不到你的位置';
-        subtitle = '已尝试几秒仍未拿到位置。\n请确认系统定位服务（GPS）已开启，或到开阔一点的地方再试。';
-        action = '点这里重试';
+        if (locateFailReason == 'service_disabled') {
+          title = '系统定位服务已关闭';
+          subtitle = '请到系统设置打开「位置信息」，回来后会自动刷新。';
+          action = '去系统设置开启';
+        } else if (locateFailReason == 'gps_only') {
+          title = '定位模式是「仅设备」';
+          subtitle = '系统目前只允许 GPS 定位，室内可能收不到卫星。\n把定位模式改成「高精度」后回来会自动刷新。';
+          action = '去系统设置修改';
+        } else {
+          title = '暂时定不到你的位置';
+          subtitle = '已尝试几秒仍未拿到位置。\n请确认系统定位服务（GPS）已开启，或到开阔一点的地方再试。';
+          action = '点这里重试';
+        }
         break;
       case WeatherUiStatus.networkFailed:
         icon = Icons.cloud_off_outlined;
