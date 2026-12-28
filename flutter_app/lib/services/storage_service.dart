@@ -254,10 +254,17 @@ class StorageService {
   Future<void> saveMessage(ChatMessage message) async {
     final box = _messagesBox;
     if (box == null) return;
+    final map = message.toMap();
     // Hive 的 put 会先改内存里的箱再等落盘；缓存也必须在 await 之前更新，
     // 否则同一帧里紧接着的 getMessagesForSession 会命中旧缓存（比读箱还旧）。
     _applyMessageToCache(message);
-    await box.put(message.id, message.toMap());
+    try {
+      await box.put(message.id, map);
+    } catch (_) {
+      // 写盘失败：缓存里先反映出来的“成功”状态不能留着，清掉让下次读取回源
+      _messageCache.clear();
+      rethrow;
+    }
   }
 
   void _applyMessageToCache(ChatMessage message) {
@@ -325,7 +332,13 @@ class StorageService {
     }
     final box = _messagesBox;
     if (box != null) {
-      await box.delete(messageId);
+      try {
+        await box.delete(messageId);
+      } catch (_) {
+        // 删除落盘失败：同样不能留下“已删掉”的缓存，清掉回源
+        _messageCache.clear();
+        rethrow;
+      }
     }
   }
 
@@ -348,6 +361,8 @@ class StorageService {
   }
 
   int getMessageCountForSession(String sessionId) {
+    final cached = _messageCache[sessionId];
+    if (cached != null) return cached.length;
     final box = _messagesBox;
     if (box == null) return 0;
     int count = 0;

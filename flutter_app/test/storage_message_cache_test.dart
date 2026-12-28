@@ -68,10 +68,38 @@ void main() {
     // 删除消息同步移出缓存
     await storage.deleteMessage('a');
     expect(storage.getMessagesForSession('s1').map((m) => m.id), ['old', 'b']);
+    expect(storage.getMessageCountForSession('s1'), 2);
 
     // 删除会话清掉缓存
     await storage.deleteSession('s1');
     expect(storage.getMessagesForSession('s1'), isEmpty);
     expect(storage.getMessagesForSession('s2').map((m) => m.id), ['c']);
+  });
+
+  test('LRU 淘汰：超过 4 个会话后最久未读的重新从磁盘解析', () async {
+    final base = DateTime(2026, 12, 28, 11);
+    for (final sid in ['a', 'b', 'c', 'd', 'e']) {
+      await storage.saveMessage(ChatMessage(
+        id: 'm_$sid',
+        sessionId: sid,
+        role: MessageRole.user,
+        content: sid,
+        createdAt: base,
+      ));
+    }
+
+    final aFirst = storage.getMessagesForSession('a').single;
+    for (final sid in ['b', 'c', 'd', 'e']) {
+      storage.getMessagesForSession(sid);
+    }
+    // a 是最久未读，读 e 时已被淘汰：再读 a 必须重新 fromMap（新对象）
+    final aSecond = storage.getMessagesForSession('a').single;
+    expect(identical(aFirst, aSecond), isFalse);
+    // 刚读过的 a 在缓存里：再读命中同一对象
+    final aThird = storage.getMessagesForSession('a').single;
+    expect(identical(aSecond, aThird), isTrue);
+
+    // 计数优先走缓存
+    expect(storage.getMessageCountForSession('a'), 1);
   });
 }
