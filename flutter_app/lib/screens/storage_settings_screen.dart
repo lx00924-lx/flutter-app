@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/settings_provider.dart';
+import '../services/file_transfer_service.dart';
 import '../services/storage_path_service.dart';
 import '../utils/app_colors.dart';
 
@@ -363,6 +366,10 @@ class _StorageSettingsScreenState extends State<StorageSettingsScreen> {
           ),
           const SizedBox(height: 16),
 
+          // 文件互传接收目录（#69）：只存本机，不上云。
+          const _FileTransferReceiveCard(),
+          const SizedBox(height: 16),
+
           // 2. 缓存管理卡片
           Card(
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -423,6 +430,263 @@ class _StorageSettingsScreenState extends State<StorageSettingsScreen> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// 文件互传接收目录（#69）。
+///
+/// 只存本机 Hive（`FileTransferService` 的 `file_transfer_local_box`），不进 AppSettings、
+/// 不上云 —— 每台机器目录不同，云端同步会把别的机器路径盖过来。
+class _FileTransferReceiveCard extends StatefulWidget {
+  const _FileTransferReceiveCard();
+
+  @override
+  State<_FileTransferReceiveCard> createState() =>
+      _FileTransferReceiveCardState();
+}
+
+class _FileTransferReceiveCardState extends State<_FileTransferReceiveCard> {
+  String _effectiveDir = '';
+  String _customDir = '';
+  String? _probeError;
+  bool _busy = false;
+  bool _initialized = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    final service = FileTransferService.instance;
+    final custom = await service.getCustomReceiveDir();
+    final effective = await service.resolveReceiveDir();
+    String? probeError;
+    if (!kIsWeb && Platform.isWindows) {
+      probeError = await probeFileTransferDirWritable(effective);
+    }
+    if (!mounted) return;
+    setState(() {
+      _customDir = custom;
+      _effectiveDir = effective;
+      _probeError = probeError;
+      _initialized = true;
+    });
+  }
+
+  void _snack(String msg, {bool error = false}) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(
+        content: Text(msg),
+        backgroundColor: error ? Theme.of(context).colorScheme.error : null,
+      ));
+  }
+
+  Future<void> _pickDir() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final selected = await FilePicker.platform.getDirectoryPath(
+        dialogTitle: '选择文件互传接收目录',
+        lockParentWindow: true,
+      );
+      if (!mounted) return;
+      if (selected == null || selected.trim().isEmpty) return;
+      final dir = selected.trim();
+      final err = await probeFileTransferDirWritable(dir);
+      if (!mounted) return;
+      if (err != null) {
+        _snack('该目录不可写，未保存：$dir（$err）', error: true);
+        return;
+      }
+      await FileTransferService.instance.setCustomReceiveDir(dir);
+      await _load();
+      if (!mounted) return;
+      _snack('已设置文件互传接收目录：$dir');
+    } catch (e) {
+      if (!mounted) return;
+      _snack('选择目录失败：$e', error: true);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _restoreDefault() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await FileTransferService.instance.setCustomReceiveDir('');
+      await _load();
+      if (!mounted) return;
+      _snack('已恢复默认接收目录：$_effectiveDir');
+    } catch (e) {
+      if (!mounted) return;
+      _snack('恢复默认目录失败：$e', error: true);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isWindows = !kIsWeb && Platform.isWindows;
+    return Card(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Row(
+              children: [
+                Icon(Icons.swap_horiz, color: Color(0xFF0284C7)),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '文件互传接收目录',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              isWindows
+                  ? 'Windows 收到其他设备发来的文件时，会自动下载到此目录；只保存在本机，不随账号设置同步。'
+                  : '手机端收到的文件下载到系统下载目录（固定）；Windows 端可在本机设置接收目录。',
+              style: TextStyle(fontSize: 12, color: AppColors.secondary(context)),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: isDark ? const Color(0xFF0F172A) : const Color(0xFFF1F5F9),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        _customDir.isNotEmpty
+                            ? Icons.folder_special
+                            : Icons.folder_open,
+                        size: 20,
+                        color: const Color(0xFF0284C7),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        _customDir.isNotEmpty ? '自定义接收目录' : '默认接收目录',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF0284C7),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  SelectableText(
+                    !_initialized || _effectiveDir.isEmpty
+                        ? '（正在读取目录…）'
+                        : _effectiveDir,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontFamily: 'monospace',
+                      color: isDark
+                          ? const Color(0xFFE2E8F0)
+                          : const Color(0xFF1E293B),
+                    ),
+                  ),
+                  if (_probeError != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      '当前目录不可写：$_probeError',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (isWindows) ...[
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF0284C7),
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 11),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
+                      icon: _busy
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.drive_folder_upload, size: 18),
+                      label: Text(
+                        _busy ? '处理中…' : '选择目录',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      onPressed: _busy ? null : _pickDir,
+                    ),
+                  ),
+                  if (_customDir.isNotEmpty) ...[
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.orange,
+                        side: const BorderSide(color: Colors.orange),
+                        padding: const EdgeInsets.symmetric(
+                          vertical: 11,
+                          horizontal: 12,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
+                      icon: const Icon(Icons.restore, size: 16),
+                      label: const Text(
+                        '恢复默认',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      onPressed: _busy ? null : _restoreDefault,
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }

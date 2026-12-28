@@ -35,6 +35,7 @@ import 'package:flutter_test/flutter_test.dart';
 /// |---|---|---|
 /// | `services/sync_service.dart` | `_dio.*` | `_createOptions(...)` |
 /// | `services/music_api_service.dart` | `_dio.*`（自己的 Dio 实例） | `_opts(...)` |
+/// | `services/file_transfer_service.dart` | `_dio.*`（自己的 Dio 实例） | `_identityHeaders(...)` |
 /// | `screens/scanner_screen.dart` | `package:http` 的 `http.post` | 手写 `headers: {...}` |
 ///
 /// 另外两个文件（`api_service.dart` 打外部模型 API、`update_service.dart` 下更新包）
@@ -190,7 +191,8 @@ void main() {
       final missing = <String>[];
 
       for (final file in ['lib/services/sync_service.dart',
-                          'lib/services/music_api_service.dart']) {
+                          'lib/services/music_api_service.dart',
+                          'lib/services/file_transfer_service.dart']) {
         final raw = File(file).readAsStringSync();
         final code = stripComments(raw);
         final re = RegExp(r'_dio\.(get|post|put|delete|patch)');

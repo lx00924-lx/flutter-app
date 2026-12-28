@@ -13,6 +13,7 @@ import '../widgets/message_bubble.dart';
 import 'log_console_screen.dart';
 import 'session_management_screen.dart';
 import 'settings_screen.dart';
+import 'file_transfer_screen.dart';
 import 'voice_call_screen.dart';
 
 class ChatScreen extends StatefulWidget {
@@ -951,6 +952,20 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
               ),
               const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.swap_horiz, size: 20),
+                title: const Text('文件互传', style: TextStyle(fontSize: 13)),
+                trailing: const Icon(Icons.chevron_right, size: 18),
+                onTap: () async {
+                  FocusManager.instance.primaryFocus?.unfocus();
+                  Navigator.pop(context);
+                  await Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const FileTransferScreen()),
+                  );
+                  FocusManager.instance.primaryFocus?.unfocus();
+                },
+              ),
               ListTile(
                 // 气泡类图标（会话）。刻意不用 `chat_bubble_outline` —— 那正是本抽屉
                 // 顶部「历史对话」用的图标，同一个抽屉里出现两个一样的不合适；

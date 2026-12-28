@@ -10,6 +10,7 @@ import '../services/storage_service.dart';
 import '../services/storage_path_service.dart';
 import '../services/image_storage_service.dart';
 import '../services/sync_service.dart';
+import '../services/file_transfer_service.dart';
 import '../services/settings_media_cache.dart';
 import '../services/keep_alive_service.dart';
 import '../services/bridge_process_manager.dart';
@@ -528,6 +529,11 @@ class SettingsProvider extends ChangeNotifier {
       clientSessionId: _settings.clientSessionId,
       deviceType: AppSettings.currentDeviceType,
     );
+    // 文件互传：启动/登录后拉一次列表（Windows 靠这次触发对别的设备新文件的自动接收）。
+    unawaited(FileTransferService.instance.refreshList(
+      userId: _settings.loginAccount.trim(),
+      clientSessionId: _settings.clientSessionId,
+    ));
 
     // 已登录：开启 Android 常驻保活前台服务，确保划掉任务栏后
     // Dart isolate 仍存活，上面的会话轮询与中继长连接得以继续运行
@@ -600,6 +606,20 @@ class SettingsProvider extends ChangeNotifier {
         chatPushHandler?.call(event, data);
         // 断线期间别的设备可能改过歌单（红心），重连时补拉一次
         musicPlaylistsChangedHandler?.call();
+        // 断线期间可能错过 file_transfers_updated 广播，重连后按服务端列表收敛
+        unawaited(FileTransferService.instance.refreshList(
+          userId: _settings.loginAccount.trim(),
+          clientSessionId: _settings.clientSessionId,
+        ));
+        return;
+      case 'file_transfers_updated':
+        // 文件互传记录变化（created/completed/deleted/cleared）：重新拉列表，
+        // Windows 端由 refreshList 内部对「别的设备发来的 ready 文件」自动下载。
+        unawaited(FileTransferService.instance.handleBroadcastEvent(
+          data,
+          userId: _settings.loginAccount.trim(),
+          clientSessionId: _settings.clientSessionId,
+        ));
         return;
       case 'music_playlists_changed':
         final from = data['from']?.toString() ?? '';
@@ -776,6 +796,7 @@ class SettingsProvider extends ChangeNotifier {
     _bridgeTransition = null;
     // 同时断开推送长连接，避免被踢的设备还挂在那里收事件
     SyncService.instance.stopPushChannel();
+    FileTransferService.instance.resetSession();
     _settings.isLoggedIn = false;
     _save();
 
@@ -993,6 +1014,7 @@ class SettingsProvider extends ChangeNotifier {
       deviceType: AppSettings.currentDeviceType,
     );
     SyncService.instance.stopSessionWatcher();
+    FileTransferService.instance.resetSession();
 
     // 已退出登录：关闭常驻保活，避免未登录状态仍占着前台服务与常驻通知
     KeepAliveService.stop();
