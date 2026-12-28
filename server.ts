@@ -1512,6 +1512,13 @@ function fileTransferRowForUser(id: string, userId: string): any | null {
 /** 库行 → 给客户端的形状（不含 stored_name 等服务器内部字段）。 */
 function publicFileTransfer(row: any): any {
   const ready = row?.status === "ready";
+  const uploadedAt = row.uploaded_at == null ? null : Number(row.uploaded_at);
+  // 过期时间：保留期 >0 时按 uploadedAt + 保留天数计算（0 = 永久，返回 null）。
+  // 文件互传聊天卡片用它显示「未下载 · n天后过期 / 已过期」。
+  const retentionDays = Number.isFinite(FILE_TRANSFER_RETENTION_DAYS) ? FILE_TRANSFER_RETENTION_DAYS : 0;
+  const expiresAt = uploadedAt != null && retentionDays > 0
+    ? uploadedAt + retentionDays * 24 * 60 * 60 * 1000
+    : null;
   return {
     id: row.id,
     fileName: row.file_name,
@@ -1521,7 +1528,8 @@ function publicFileTransfer(row: any): any {
     sha256: row.sha256 || null,
     sourceDevice: row.source_device || null,
     createdAt: Number(row.created_at),
-    uploadedAt: row.uploaded_at == null ? null : Number(row.uploaded_at),
+    uploadedAt,
+    expiresAt,
     downloadUrl: ready ? `/api/files/transfers/${row.id}/download` : null,
   };
 }

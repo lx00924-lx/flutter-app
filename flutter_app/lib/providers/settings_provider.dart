@@ -1043,7 +1043,13 @@ class SettingsProvider extends ChangeNotifier {
 
   /// 刷新本地 Agent 连接状态
   Future<bool> refreshAgentStatus() async {
-    final isOnline = await SyncService.instance.checkAgentStatus(_settings.harnessToken);
+    // 服务端 /api/agent/status 会校验 token 归属（userId 必须是当前登录账号）；
+    // 以前这里没传 userId，被 401 拒绝后 catch 兜成 false —— 桥接明明在线，
+    // 界面却一直显示「桥接离线」。与 fetchAgentWorkspacesAndSessions 保持一致传 loginAccount。
+    final isOnline = await SyncService.instance.checkAgentStatus(
+      _settings.harnessToken,
+      userId: _settings.loginAccount,
+    );
     if (_settings.isHarnessOnline != isOnline) {
       _settings.isHarnessOnline = isOnline;
       _save();
