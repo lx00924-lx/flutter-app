@@ -1383,6 +1383,7 @@ class SettingsProvider extends ChangeNotifier {
     String workspace = '',
     String title = '',
     String model = '',
+    bool refreshCatalog = true,
   }) async {
     final sessionId = await SyncService.instance.createAgentSession(
       token: _settings.harnessToken,
@@ -1392,7 +1393,13 @@ class SettingsProvider extends ChangeNotifier {
       model: model.trim(),
     );
     if (sessionId == null || sessionId.isEmpty) return null;
-    await refreshAgentCatalog();
+    if (refreshCatalog) {
+      await refreshAgentCatalog();
+    } else {
+      // 新建空白 DSH 草稿不需要等目录刷新（DSH 目录里 blank 会话本来就不出现），
+      // 后台刷即可，避免点「＋」后卡在等待两次网络往返上。
+      unawaited(refreshAgentCatalog());
+    }
     return sessionId;
   }
 

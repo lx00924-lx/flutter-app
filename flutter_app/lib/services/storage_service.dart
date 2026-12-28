@@ -16,6 +16,23 @@ class StorageService {
   String get _settingsBoxName => 'settings_box$_scopeSuffix';
   String get _weatherBoxName => 'weather_box$_scopeSuffix';
 
+  /// 最近读过的会话消息解析结果（LRU，最多缓存 [_messageCacheLimit] 个会话）。
+  ///
+  /// 为什么：`getMessagesForSession` 每次都要遍历整个 messages_box 并逐个
+  /// `ChatMessage.fromMap`（DSH 过程消息的 timeline 很大）。切会话、新建会话、
+  /// 定时同步会连续读同一个会话好几次，在 UI isolate 上重复解析就是用户看到的卡顿。
+  /// 写入 / 删除路径同步维护缓存，保证读到的与落盘一致。
+  static const int _messageCacheLimit = 4;
+  final Map<String, List<ChatMessage>> _messageCache = <String, List<ChatMessage>>{};
+
+  void _cacheSessionMessages(String sessionId, List<ChatMessage> messages) {
+    _messageCache.remove(sessionId);
+    _messageCache[sessionId] = messages;
+    while (_messageCache.length > _messageCacheLimit) {
+      _messageCache.remove(_messageCache.keys.first);
+    }
+  }
+
   Box? get _sessionsBox => Hive.isBoxOpen(_sessionsBoxName) ? Hive.box(_sessionsBoxName) : null;
   Box? get _messagesBox => Hive.isBoxOpen(_messagesBoxName) ? Hive.box(_messagesBoxName) : null;
   Box? get _settingsBox => Hive.isBoxOpen(_settingsBoxName) ? Hive.box(_settingsBoxName) : null;
@@ -32,6 +49,7 @@ class StorageService {
     final nextScope = scopeForAccount(account);
     if (nextScope.isEmpty || nextScope == _scope) return;
     await closeAccountScope();
+    _messageCache.clear();
 
     final oldNames = ['sessions_box', 'messages_box', 'settings_box'];
     final newNames = [
@@ -84,6 +102,7 @@ class StorageService {
     for (final name in names) {
       if (Hive.isBoxOpen(name)) await Hive.box(name).close();
     }
+    _messageCache.clear();
     _scope = null;
   }
 
@@ -171,6 +190,7 @@ class StorageService {
         await mBox.deleteAll(orphanKeys);
       }
     }
+    _messageCache.clear();
   }
 
   Future<void> saveSession(ChatSession session) async {
@@ -181,6 +201,7 @@ class StorageService {
   }
 
   Future<void> deleteSession(String sessionId) async {
+    _messageCache.remove(sessionId);
     final sBox = _sessionsBox;
     if (sBox != null) {
       await sBox.delete(sessionId);
@@ -206,27 +227,56 @@ class StorageService {
 
   // --- 消息相关 ---
   List<ChatMessage> getMessagesForSession(String sessionId) {
+    final cached = _messageCache.remove(sessionId);
+    if (cached != null) {
+      // LRU 置新：刚读过的会话下次切换回来直接命中
+      _messageCache[sessionId] = cached;
+      // 返回列表副本：调用方会 removeWhere / sort，不能动到缓存本身；
+      // 里面的 ChatMessage 对象与缓存共享，写入路径会按 id 同步替换。
+      return List<ChatMessage>.of(cached);
+    }
     final box = _messagesBox;
     if (box == null) return [];
     final List<ChatMessage> list = [];
     for (var key in box.keys) {
       final val = box.get(key);
-      if (val != null && val['sessionId'] == sessionId) {
+      if (val is Map && val['sessionId'] == sessionId) {
         try {
-          if (val is Map) {
-            list.add(ChatMessage.fromMap(val));
-          }
+          list.add(ChatMessage.fromMap(val));
         } catch (_) {}
       }
     }
     list.sort((a, b) => a.createdAt.compareTo(b.createdAt));
-    return list;
+    _cacheSessionMessages(sessionId, list);
+    return List<ChatMessage>.of(list);
   }
 
   Future<void> saveMessage(ChatMessage message) async {
     final box = _messagesBox;
-    if (box != null) {
-      await box.put(message.id, message.toMap());
+    if (box == null) return;
+    // Hive 的 put 会先改内存里的箱再等落盘；缓存也必须在 await 之前更新，
+    // 否则同一帧里紧接着的 getMessagesForSession 会命中旧缓存（比读箱还旧）。
+    _applyMessageToCache(message);
+    await box.put(message.id, message.toMap());
+  }
+
+  void _applyMessageToCache(ChatMessage message) {
+    final cached = _messageCache[message.sessionId];
+    if (cached == null) return;
+    final idx = cached.indexWhere((m) => m.id == message.id);
+    if (idx >= 0) {
+      final orderChanged = cached[idx].createdAt != message.createdAt;
+      cached[idx] = message;
+      if (orderChanged) {
+        cached.sort((a, b) => a.createdAt.compareTo(b.createdAt));
+      }
+    } else {
+      // 按 createdAt 插入，避免同步一次导入多条时每条都整表排序
+      var insertAt = cached.length;
+      while (insertAt > 0 && cached[insertAt - 1].createdAt.isAfter(message.createdAt)) {
+        insertAt--;
+      }
+      cached.insert(insertAt, message);
     }
   }
 
@@ -270,6 +320,9 @@ class StorageService {
   }
 
   Future<void> deleteMessage(String messageId) async {
+    for (final list in _messageCache.values) {
+      list.removeWhere((m) => m.id == messageId);
+    }
     final box = _messagesBox;
     if (box != null) {
       await box.delete(messageId);
@@ -300,7 +353,7 @@ class StorageService {
     int count = 0;
     for (var key in box.keys) {
       final val = box.get(key);
-      if (val != null && (val['sessionId'] == sessionId || (val is Map && val['sessionId'] == sessionId))) {
+      if (val is Map && val['sessionId'] == sessionId) {
         count++;
       }
     }
@@ -357,6 +410,7 @@ class StorageService {
   }
 
   Future<void> clearAllData() async {
+    _messageCache.clear();
     final sBox = _sessionsBox;
     if (sBox != null) await sBox.clear();
     final mBox = _messagesBox;

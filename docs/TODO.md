@@ -591,6 +591,38 @@ A 的数据在 box 里，B 登录后读的还是同一批 box，所以 B 看到�
 `~/.dsh/user-plugins-group/plugins/dsh-app-bridge/lib/index.js` 的 `/v1/*` 路由与鉴权、`server.ts` 的 token 归属与下发路径、
 App 端密钥存放/签名能力；核清「哪些入口能被谁访问、哪些命令能被中继伪造」后再出方案给用户拍板。
 
+## 18. 切会话后聊天区空白与新建/切换会话渲染卡顿（2026-12-28，已改，待真机验）
+
+**要什么**：
+1. 在普通对话与 DSH 会话间切换后，聊天消息列表必须正常显示，不出现整片空白（只露壁纸）。
+2. 点击侧边栏「＋」新建会话以及切换会话时不再明显卡顿。
+
+**为什么**：用户 2026-12-28 实测在普通会话新建并来回切换普通/DSH 会话后，聊天区消息全部空白（强停重开才恢复）；并明确指出点击加号新建会话卡顿和切换会话卡顿也是渲染问题。
+
+**现状定位**（2026-12-28 源码与 V60 真机复现）：
+1. **空白问题已复现并定位根因**（`flutter_app/lib/screens/chat_screen.dart:1011–1017`、`1045–1054`）：
+   - `ListView.builder` 的 `findChildIndexCallback` 直接返回 `chat.messages.indexWhere((m) => m.id == messageId)`。
+   - 当跨会话切换时，旧会话的气泡 `ValueKey(msg.id)` 在新会话 `chat.messages` 里找不到，`indexWhere` 返回 **`-1`**，违反 `SliverMultiBoxAdaptorElement.performRebuild` 找不到时必须返回 **`null`** 的契约；且外层还有 `GlobalKey _lastUserMsgKey` 复用。
+   - 真机复现（普通会话「新对话 3:40」切回 DSH 会话）后，logcat 持续输出 `Another exception was thrown: Instance of 'DiagnosticsProperty<void>'`，消息列表渲染中止并显示整片空白，本地 `messages_box` 数据完好。
+2. **新建/切换卡顿**：除了消息区，还发现三处主线程重复开销：
+   - `ChatScreen.build` 里直接调用 `_buildSessionDrawerList`，每次流式刷新 / 切会话都把全部会话分组排序并 new 出上百个 ListTile（Drawer 关闭时也会执行）；
+   - `selectSession` 判空壳时用 `getMessagesForSession(...).isEmpty`，为了判空把整段消息重新 `fromMap` 解析一遍；切到 DSH 会话后 `refreshCurrentDshMirrorHistory` / `_mergeDshHistoryMessages` 还会反复重读同一个会话；
+   - `createDshSessionInWorkspace` 要等 `refreshAgentCatalog()` 跑完（含网络往返）才插入并选中新会话。
+
+**已做的改动（2026-12-28，未打包）**：
+- `flutter_app/lib/screens/chat_screen.dart`：
+  - 空白修法：`findChildIndexCallback` 找不到或不在渲染窗口时返回 `null`；`ListView.builder` 加 `key: ValueKey('chat_messages_<sessionId>')`，切会话不复用旧会话 child（含 `_lastUserMsgKey` 锚点）。
+  - QQ 式渲染分页：进入会话只渲染最近 30 条；到顶后继续下拉并松手（桌面端点顶部提示）再加载 30 条，加载后按 `maxScrollExtent` 增量保持阅读位置。`ChatProvider._messages` 仍是完整列表，同步 / 搜索 / 重试等逻辑不受影响。
+  - 抽屉内容用 `Builder` 推迟到打开时构建，并改 `ListView.builder` 懒构建。
+- `flutter_app/lib/services/storage_service.dart`：`getMessagesForSession` 加 LRU 解析缓存（最多 4 个会话），写入 / 删除同步维护缓存；省掉切会话与同步回调对同一会话的重复解析。
+- `flutter_app/lib/providers/chat_provider.dart`：`selectSession` 判空改用 `getMessageCountForSession`（不再解析整段消息）；`createDshSessionInWorkspace` 不等目录刷新，新会话立即插入并选中。
+- 回归测试：`flutter test test/storage_message_cache_test.dart` 通过；`flutter analyze` 无新增 error；全量 `flutter test` 仅既有 `widget_layout_ids_test`（音乐小组件 XML）失败，与本次改动无关。
+
+**待真机验**：
+1. 普通会话 ↔ DSH 会话来回切换后聊天区不再空白。
+2. 点击侧边栏「＋」新建会话、切换会话不再明显卡顿。
+3. 长会话只渲染最近一页；到顶后下拉松手（或点击顶部提示）能加载更早一页，且阅读位置不跳。
+
 ## 记录格式（沿用即可）
 
 每条至少写清四件事，否则下次还得重新摸一遍代码：

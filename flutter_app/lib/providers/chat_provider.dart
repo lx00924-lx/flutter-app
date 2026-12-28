@@ -3095,7 +3095,11 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     // 不在新建时给 DSH 写显式标题：显式 rename 会把标题钉死，DSH 之后就不会按首条消息
     // 自动生成标题了。本地先用 DSH 给空白会话显示的「新会话」，之后以目录同步来的标题为准。
     final title = '新会话';
-    final rawSid = await settingsProvider.createAgentSessionOnPc(workspace: ws, title: title);
+    final rawSid = await settingsProvider.createAgentSessionOnPc(
+      workspace: ws,
+      title: title,
+      refreshCatalog: false,
+    );
     if (rawSid == null || rawSid.isEmpty) return null;
     final appId = AgentBackends.sessionIdFor(AgentBackends.dsh, rawSid);
     final existing = _sessions.where((s) => s.id == appId).firstOrNull;
@@ -3211,7 +3215,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         leaving.id != session.id &&
         // DSH 镜像会话的消息不存中继、靠点开时按需取：刚打开时本地为空是正常的，不能当空壳删掉。
         !_isDshMirrorSession(leaving.id) &&
-        _storage.getMessagesForSession(leaving.id).isEmpty) {
+        _storage.getMessageCountForSession(leaving.id) == 0) {
       unawaited(_discardEmptySession(leaving.id));
     }
     // 2026-12-27：DSH 的空白草稿（刚点「新建会话」、一条消息都没发）切走就丢掉 ——
@@ -3220,7 +3224,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     if (leaving != null &&
         leaving.id != session.id &&
         _freshBlankDshIds.remove(leaving.id) &&
-        _storage.getMessagesForSession(leaving.id).isEmpty) {
+        _storage.getMessageCountForSession(leaving.id) == 0) {
       _sessions.removeWhere((s) => s.id == leaving.id);
       unawaited(_storage.deleteSession(leaving.id));
     }

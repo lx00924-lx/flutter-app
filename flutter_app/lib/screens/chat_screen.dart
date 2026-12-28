@@ -46,6 +46,18 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _userScrolledUp = false;
   bool _isUserInteracting = false;
 
+  /// QQ 式消息分页：进入会话先只渲染最近这么多条消息，滑到顶后继续下拉
+  /// （或点顶部提示）再按页把更早的历史放进渲染窗口。
+  ///
+  /// 为什么不直接渲染全部：DSH 会话动辄几百条消息、每条还带很长的过程时间线，
+  /// 一次性全塞进 ListView 会在切会话 / 新建会话时掉帧。只改渲染窗口，
+  /// `ChatProvider._messages` 仍是完整列表，同步、搜索、重试等逻辑都不受影响。
+  static const int _messagePageSize = 30;
+  static const double _loadMorePullThreshold = 48;
+  int _visibleMessageCount = 0;
+  double _topPullDistance = 0;
+  bool _releaseToLoadOlder = false;
+
   /// 「贴底校正」这一轮的世代号。
   ///
   /// 每开一轮 `settle()` 就 +1；正在跑的那一轮发现世代号变了就**自己退出**。
@@ -232,6 +244,44 @@ class _ChatScreenState extends State<ChatScreen> {
 
       settle(0);
     });
+  }
+
+  /// 把更早的一页消息放进渲染窗口（QQ 式「到顶后再下拉加载」）。
+  ///
+  /// 加载后用 `maxScrollExtent` 的增量把视口钉回原来的第一条可见消息，
+  /// 否则新插到顶部的历史会把当前阅读位置往下顶走。
+  /// 由「松开手指」或点击顶部提示触发，不在拖拽过程中 `jumpTo`（会打断手势）。
+  void _loadOlderMessages() {
+    final chat = context.read<ChatProvider>();
+    final total = chat.messages.length;
+    if (_visibleMessageCount >= total) return;
+    final position = _scrollController.hasClients ? _scrollController.position : null;
+    final beforeMax = position?.maxScrollExtent;
+    final beforePixels = position?.pixels;
+    final next = _visibleMessageCount + _messagePageSize;
+    setState(() {
+      _visibleMessageCount = next > total ? total : next;
+      _releaseToLoadOlder = false;
+      _topPullDistance = 0;
+    });
+    if (beforeMax == null || beforePixels == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) return;
+      final afterMax = _scrollController.position.maxScrollExtent;
+      final delta = afterMax - beforeMax;
+      if (delta <= 0) return;
+      final target = (beforePixels + delta).clamp(
+        _scrollController.position.minScrollExtent,
+        _scrollController.position.maxScrollExtent,
+      );
+      _scrollController.jumpTo(target.toDouble());
+    });
+  }
+
+  int _clampVisibleMessageCount(int count, int total) {
+    if (count < 0) return 0;
+    if (count > total) return total;
+    return count;
   }
 
   /// 重命名会话弹窗。
@@ -476,130 +526,137 @@ class _ChatScreenState extends State<ChatScreen> {
         return tb.compareTo(ta);
       });
 
-    final children = <Widget>[];
+    // 懒构建：抽屉里的会话可能上百条，只把当前视口内的条目建成 Widget。
+    // 以前这里把全部 ListTile 一次性 new 出来，抽屉打开 / 新建会话触发重建时
+    // 会在主线程卡一下。
+    final entries = <Widget Function()>[];
 
     // ---- 普通会话区 ----
-    children.add(_drawerSectionHeader(
-      context: context,
-      icon: Icons.chat_bubble_outline,
-      title: '普通对话',
-      count: ordinary.length,
-      collapsed: _ordinaryCollapsed,
-      onToggle: () => setState(() => _ordinaryCollapsed = !_ordinaryCollapsed),
-      trailing: [
-        _drawerNewSessionButton('新建会话', () {
-          FocusManager.instance.primaryFocus?.unfocus();
-          chat.createNewSession();
-          Navigator.pop(context);
-        }),
-      ],
-    ));
+    entries.add(() => _drawerSectionHeader(
+          context: context,
+          icon: Icons.chat_bubble_outline,
+          title: '普通对话',
+          count: ordinary.length,
+          collapsed: _ordinaryCollapsed,
+          onToggle: () => setState(() => _ordinaryCollapsed = !_ordinaryCollapsed),
+          trailing: [
+            _drawerNewSessionButton('新建会话', () {
+              FocusManager.instance.primaryFocus?.unfocus();
+              chat.createNewSession();
+              Navigator.pop(context);
+            }),
+          ],
+        ));
     if (!_ordinaryCollapsed) {
       if (ordinary.isEmpty) {
-        children.add(_drawerEmptyHint(context, '暂无普通对话'));
+        entries.add(() => _drawerEmptyHint(context, '暂无普通对话'));
       } else {
         for (final s in ordinary) {
-          children.add(_drawerSessionTile(context, chat, s));
+          entries.add(() => _drawerSessionTile(context, chat, s));
         }
       }
     }
 
-    children.add(const Divider(height: 16, indent: 12, endIndent: 12));
+    entries.add(() => const Divider(height: 16, indent: 12, endIndent: 12));
 
     // ---- DSH 会话区（直接同步电脑端 DSH；按工作区组，可折叠；带归档三态筛选） ----
-    children.add(_drawerSectionHeader(
-      context: context,
-      icon: Icons.folder_copy_outlined,
-      title: 'DSH 会话',
-      count: dshShown.length,
-      collapsed: _dshCollapsed,
-      onToggle: () => setState(() => _dshCollapsed = !_dshCollapsed),
-      trailing: [
-        PopupMenuButton<int>(
-          tooltip: '筛选会话',
-          initialValue: _dshArchiveFilter,
-          padding: EdgeInsets.zero,
-          icon: Icon(Icons.filter_list, size: 19, color: _dshArchiveFilter == 0 ? muted : const Color(0xFF0284C7)),
-          onSelected: (v) => setState(() => _dshArchiveFilter = v),
-          itemBuilder: (_) => [
-            CheckedPopupMenuItem<int>(
-              value: 0,
-              checked: _dshArchiveFilter == 0,
-              child: const Text('隐藏已归档', style: TextStyle(fontSize: 13)),
-            ),
-            CheckedPopupMenuItem<int>(
-              value: 1,
-              checked: _dshArchiveFilter == 1,
-              child: const Text('全部对话（显示已归档）', style: TextStyle(fontSize: 13)),
-            ),
-            CheckedPopupMenuItem<int>(
-              value: 2,
-              checked: _dshArchiveFilter == 2,
-              child: const Text('仅显示已归档', style: TextStyle(fontSize: 13)),
+    entries.add(() => _drawerSectionHeader(
+          context: context,
+          icon: Icons.folder_copy_outlined,
+          title: 'DSH 会话',
+          count: dshShown.length,
+          collapsed: _dshCollapsed,
+          onToggle: () => setState(() => _dshCollapsed = !_dshCollapsed),
+          trailing: [
+            PopupMenuButton<int>(
+              tooltip: '筛选会话',
+              initialValue: _dshArchiveFilter,
+              padding: EdgeInsets.zero,
+              icon: Icon(Icons.filter_list, size: 19, color: _dshArchiveFilter == 0 ? muted : const Color(0xFF0284C7)),
+              onSelected: (v) => setState(() => _dshArchiveFilter = v),
+              itemBuilder: (_) => [
+                CheckedPopupMenuItem<int>(
+                  value: 0,
+                  checked: _dshArchiveFilter == 0,
+                  child: const Text('隐藏已归档', style: TextStyle(fontSize: 13)),
+                ),
+                CheckedPopupMenuItem<int>(
+                  value: 1,
+                  checked: _dshArchiveFilter == 1,
+                  child: const Text('全部对话（显示已归档）', style: TextStyle(fontSize: 13)),
+                ),
+                CheckedPopupMenuItem<int>(
+                  value: 2,
+                  checked: _dshArchiveFilter == 2,
+                  child: const Text('仅显示已归档', style: TextStyle(fontSize: 13)),
+                ),
+              ],
             ),
           ],
-        ),
-      ],
-    ));
+        ));
     if (!_dshCollapsed) {
       if (dshAll.isEmpty) {
-        children.add(_drawerEmptyHint(context, '暂无同步过来的 DSH 会话'));
+        entries.add(() => _drawerEmptyHint(context, '暂无同步过来的 DSH 会话'));
       } else if (wsKeys.isEmpty) {
-        children.add(_drawerEmptyHint(
-          context,
-          _dshArchiveFilter == 2 ? '没有已归档的 DSH 会话' : '没有未归档的 DSH 会话',
-        ));
+        entries.add(() => _drawerEmptyHint(
+              context,
+              _dshArchiveFilter == 2 ? '没有已归档的 DSH 会话' : '没有未归档的 DSH 会话',
+            ));
       } else {
         for (final wsKey in wsKeys) {
           final collapsedWs = _collapsedDshWorkspaces.contains(wsKey);
-          children.add(InkWell(
-            onTap: () => setState(() {
-              if (collapsedWs) {
-                _collapsedDshWorkspaces.remove(wsKey);
-              } else {
-                _collapsedDshWorkspaces.add(wsKey);
-              }
-            }),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 6, 6, 2),
-              child: Row(
-                children: [
-                  Icon(collapsedWs ? Icons.chevron_right : Icons.expand_more, size: 18, color: muted),
-                  const Icon(Icons.folder_outlined, size: 17, color: Color(0xFF0284C7)),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      _dshWorkspaceLabel(wsKey),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-                    ),
+          entries.add(() => InkWell(
+                onTap: () => setState(() {
+                  if (collapsedWs) {
+                    _collapsedDshWorkspaces.remove(wsKey);
+                  } else {
+                    _collapsedDshWorkspaces.add(wsKey);
+                  }
+                }),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 6, 6, 2),
+                  child: Row(
+                    children: [
+                      Icon(collapsedWs ? Icons.chevron_right : Icons.expand_more, size: 18, color: muted),
+                      const Icon(Icons.folder_outlined, size: 17, color: Color(0xFF0284C7)),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          _dshWorkspaceLabel(wsKey),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                      _drawerNewSessionButton('在这个工作区新建会话', () async {
+                        final messenger = ScaffoldMessenger.of(context);
+                        FocusManager.instance.primaryFocus?.unfocus();
+                        Navigator.pop(context);
+                        final created = await chat.createDshSessionInWorkspace(wsKey);
+                        if (created == null) {
+                          messenger.showSnackBar(
+                            const SnackBar(content: Text('新建会话失败：电脑端桥接可能不在线')),
+                          );
+                        }
+                      }),
+                    ],
                   ),
-                  _drawerNewSessionButton('在这个工作区新建会话', () async {
-                    final messenger = ScaffoldMessenger.of(context);
-                    FocusManager.instance.primaryFocus?.unfocus();
-                    Navigator.pop(context);
-                    final created = await chat.createDshSessionInWorkspace(wsKey);
-                    if (created == null) {
-                      messenger.showSnackBar(
-                        const SnackBar(content: Text('新建会话失败：电脑端桥接可能不在线')),
-                      );
-                    }
-                  }),
-                ],
-              ),
-            ),
-          ));
+                ),
+              ));
           if (!collapsedWs) {
             for (final s in groups[wsKey]!) {
-              children.add(_drawerSessionTile(context, chat, s, indented: true));
+              entries.add(() => _drawerSessionTile(context, chat, s, indented: true));
             }
           }
         }
       }
     }
-    children.add(const SizedBox(height: 12));
-    return ListView(padding: EdgeInsets.zero, children: children);
+    entries.add(() => const SizedBox(height: 12));
+    return ListView.builder(
+      padding: EdgeInsets.zero,
+      itemCount: entries.length,
+      itemBuilder: (_, index) => entries[index](),
+    );
   }
 
   void _showModelSelector(BuildContext context) {
@@ -689,8 +746,30 @@ class _ChatScreenState extends State<ChatScreen> {
     //      —— 那是打字机时代留下来的，那时气泡高度是一跳一跳长上去的。）
     if (chat.messages.length != _lastMessageCount || chat.currentSession?.id != _lastSessionId) {
       final isSessionSwitched = chat.currentSession?.id != _lastSessionId;
+      final previousCount = _lastMessageCount;
+      final currentCount = chat.messages.length;
       _lastMessageCount = chat.messages.length;
       _lastSessionId = chat.currentSession?.id;
+      if (isSessionSwitched) {
+        // 换会话：重新从第一页开始渲染（QQ 式分页，不把几百条历史一次性塞进列表）。
+        _visibleMessageCount = currentCount < _messagePageSize ? currentCount : _messagePageSize;
+        _topPullDistance = 0;
+        _releaseToLoadOlder = false;
+      } else {
+        // 同一会话里消息增删：保持当前渲染窗口的顶部不动，追加到末尾的新消息自动进入窗口。
+        final delta = currentCount - previousCount;
+        if ((previousCount == 0 && currentCount > 0) ||
+            (delta >= _messagePageSize && _visibleMessageCount <= _messagePageSize)) {
+          // 会话刚打开时本地还是空的，随后按需历史/同步一次性灌进来一大批：
+          // 仍然只渲染最近一页，不能因为条数从 0 涨到 N 就把 N 条全塞进列表。
+          _visibleMessageCount = currentCount < _messagePageSize ? currentCount : _messagePageSize;
+        } else {
+          _visibleMessageCount = _clampVisibleMessageCount(
+            _visibleMessageCount + delta,
+            currentCount,
+          );
+        }
+      }
       // 会话切换或收到新消息时，重置用户上滑与手势交互状态并强制吸底。
       //
       // 但"消息条数变了"并不都是用户自己发的：云端迟到的回答、另一端同步过来的
@@ -733,6 +812,23 @@ class _ChatScreenState extends State<ChatScreen> {
       _didInitialScroll = true;
       _startSettleLoop();
     }
+
+    // 当前渲染窗口（只渲染 messages 末尾的 _visibleMessageCount 条）。
+    final totalMessageCount = chat.messages.length;
+    if (totalMessageCount > 0 && _visibleMessageCount <= 0) {
+      _visibleMessageCount = totalMessageCount < _messagePageSize ? totalMessageCount : _messagePageSize;
+    }
+    final windowStart = totalMessageCount > _visibleMessageCount
+        ? totalMessageCount - _visibleMessageCount
+        : 0;
+    final hasOlderMessages = windowStart > 0;
+    final historyHeaderCount = hasOlderMessages ? 1 : 0;
+    final lastAssistantIndex = totalMessageCount == 0
+        ? -1
+        : chat.messages.lastIndexWhere((m) => m.role == MessageRole.assistant);
+    final lastUserIndex = totalMessageCount == 0
+        ? -1
+        : chat.messages.lastIndexWhere((m) => m.role == MessageRole.user);
 
     final displayName = settings.aiName.isNotEmpty
         ? '${settings.aiName} (${settings.activeModelDisplayName})'
@@ -846,7 +942,13 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
               const Divider(height: 1),
               Expanded(
-                child: _buildSessionDrawerList(context, chat),
+                // 用 Builder 把抽屉内容的构建推迟到抽屉真正打开时：
+                // DrawerController 关闭时不会 build child，但以前 `_buildSessionDrawerList`
+                // 在 ChatScreen.build 里就被直接调用了 —— 每次流式刷新 / 切会话都要把
+                // 全部会话分组排序并 new 出上百个 ListTile，白白卡主线程。
+                child: Builder(
+                  builder: (drawerContext) => _buildSessionDrawerList(drawerContext, chat),
+                ),
               ),
               const Divider(height: 1),
               ListTile(
@@ -967,10 +1069,26 @@ class _ChatScreenState extends State<ChatScreen> {
                             if (notification is ScrollStartNotification) {
                               if (notification.dragDetails != null) {
                                 _isUserInteracting = true;
+                                _topPullDistance = 0;
+                                if (_releaseToLoadOlder) {
+                                  setState(() => _releaseToLoadOlder = false);
+                                }
                               }
                             } else if (notification is UserScrollNotification) {
                               if (notification.direction != ScrollDirection.idle) {
                                 _isUserInteracting = true;
+                              }
+                            } else if (notification is OverscrollNotification) {
+                              // 手指在顶部继续往下拉：累计到位后先提示“松开加载”，
+                              // 等松手（ScrollEnd）再真正加页，避免拖拽中途 jumpTo 打断手势。
+                              if (hasOlderMessages &&
+                                  notification.dragDetails != null &&
+                                  notification.overscroll < 0 &&
+                                  !_releaseToLoadOlder) {
+                                _topPullDistance += -notification.overscroll;
+                                if (_topPullDistance >= _loadMorePullThreshold) {
+                                  setState(() => _releaseToLoadOlder = true);
+                                }
                               }
                             } else if (notification is ScrollUpdateNotification) {
                               final metrics = notification.metrics;
@@ -988,6 +1106,14 @@ class _ChatScreenState extends State<ChatScreen> {
                                   });
                                 }
                               }
+                              // iOS 回弹把 pixels 拉成负数时同样按阈值提示，
+                              // 松手后加载（Android 的 clamping 走上面的 OverscrollNotification）。
+                              if (hasOlderMessages &&
+                                  notification.dragDetails != null &&
+                                  metrics.pixels < -_loadMorePullThreshold &&
+                                  !_releaseToLoadOlder) {
+                                setState(() => _releaseToLoadOlder = true);
+                              }
                             } else if (notification is ScrollEndNotification) {
                               _isUserInteracting = false;
                               final metrics = notification.metrics;
@@ -997,31 +1123,65 @@ class _ChatScreenState extends State<ChatScreen> {
                                   _userScrolledUp = false;
                                 });
                               }
+                              final shouldLoadOlder = _releaseToLoadOlder;
+                              _releaseToLoadOlder = false;
+                              _topPullDistance = 0;
+                              if (shouldLoadOlder) {
+                                _loadOlderMessages();
+                              }
                             }
                             return false;
                           },
                           child: Stack(
                             children: [
                               ListView.builder(
+                                // 换会话换一个 ListView key：旧会话的 child element（含 GlobalKey 锚点）
+                                // 不能带进新会话的列表里复用 —— 那正是切会话后整片空白的根因之一。
+                                key: ValueKey('chat_messages_${chat.currentSession?.id ?? ''}'),
                                 controller: _scrollController,
                                 padding: const EdgeInsets.symmetric(vertical: 12),
                                 cacheExtent: 600,
                                 addRepaintBoundaries: true,
-                                itemCount: chat.messages.length,
+                                itemCount: totalMessageCount - windowStart + historyHeaderCount,
                                 findChildIndexCallback: (key) {
-                                  final messageId =
-                                      (key is ValueKey ? key.value : null) as String?;
-                                  if (messageId == null) return null;
-                                  return chat.messages
-                                      .indexWhere((m) => m.id == messageId);
+                                  // 最后一条用户消息挂的是 GlobalKey 锚点，不在 ValueKey 分支里；
+                                  // 加载更早一页后它的下标也会后移，同样要告诉 Sliver 新位置。
+                                  if (identical(key, _lastUserMsgKey)) {
+                                    if (lastUserIndex < 0 || lastUserIndex < windowStart) return null;
+                                    return lastUserIndex - windowStart + historyHeaderCount;
+                                  }
+                                  if (key is! ValueKey) return null;
+                                  final messageId = key.value;
+                                  if (messageId is! String) return null;
+                                  // 只在当前渲染窗口里找：窗口外的旧消息本来就不该有 child，
+                                  // 找不到就返回 null，也省得每次从头扫完整段历史。
+                                  var idx = -1;
+                                  for (var i = windowStart; i < chat.messages.length; i++) {
+                                    if (chat.messages[i].id == messageId) {
+                                      idx = i;
+                                      break;
+                                    }
+                                  }
+                                  // ⚠️ 找不到必须返回 null（Flutter 的契约），
+                                  // 以前直接返回 -1 会让 Sliver 子节点索引越界，
+                                  // 跨会话切换后列表持续抛异常、整片消息区变空白。
+                                  if (idx < 0) return null;
+                                  return idx - windowStart + historyHeaderCount;
                                 },
                                 itemBuilder: (ctx, index) {
-                                  final msg = chat.messages[index];
+                                  if (hasOlderMessages && index == 0) {
+                                    return _HistoryLoadHint(
+                                      releaseToLoad: _releaseToLoadOlder,
+                                      onTap: _loadOlderMessages,
+                                    );
+                                  }
+                                  final msgIndex = windowStart + index - historyHeaderCount;
+                                  final msg = chat.messages[msgIndex];
                                   // 「重新生成 / 重试」出不出，规则只在 ChatProvider 里一处：
                                   // 先按"是不是最后一轮"筛（每行不用都去算一遍），再问它。
-                                  final isLatestAssistant = msg.role == MessageRole.assistant &&
-                                      index == chat.messages.lastIndexWhere((m) => m.role == MessageRole.assistant);
-                                  final prev = index > 0 ? chat.messages[index - 1] : null;
+                                  final isLatestAssistant =
+                                      msg.role == MessageRole.assistant && msgIndex == lastAssistantIndex;
+                                  final prev = msgIndex > 0 ? chat.messages[msgIndex - 1] : null;
                                   final bubble = MessageBubble(
                                     message: msg,
                                     canRegenerate: isLatestAssistant && chat.canRegenerateMessage(msg),
@@ -1044,10 +1204,8 @@ class _ChatScreenState extends State<ChatScreen> {
                                   }
                                   row = KeyedSubtree(key: ValueKey(msg.id), child: row);
                                   // 最后一条用户消息挂锚点：发消息后滚到它顶部
-                                  final isLastUser = msg.role == MessageRole.user &&
-                                      index ==
-                                          chat.messages.lastIndexWhere(
-                                              (m) => m.role == MessageRole.user);
+                                  final isLastUser =
+                                      msg.role == MessageRole.user && msgIndex == lastUserIndex;
                                   if (isLastUser) {
                                     return KeyedSubtree(
                                         key: _lastUserMsgKey, child: row);
@@ -1154,6 +1312,48 @@ class _ChatScreenState extends State<ChatScreen> {
               ],
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 消息列表顶部的「加载更早消息」提示（QQ 式分页）。
+///
+/// 列表只渲染最近一页；滑到顶部后继续下拉、松手才会加载上一页。
+/// 桌面端没法手指下拉，所以这里同时可点击。
+class _HistoryLoadHint extends StatelessWidget {
+  const _HistoryLoadHint({required this.releaseToLoad, required this.onTap});
+
+  final bool releaseToLoad;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final color = releaseToLoad
+        ? const Color(0xFF0284C7)
+        : (isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B));
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Center(
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.keyboard_arrow_down, size: 16, color: color),
+                const SizedBox(width: 4),
+                Text(
+                  releaseToLoad ? '松开加载更早的消息' : '下拉或点击加载更早的消息',
+                  style: TextStyle(fontSize: 12, color: color),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );
