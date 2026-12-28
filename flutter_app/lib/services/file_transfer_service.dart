@@ -1871,7 +1871,12 @@ class FileTransferService extends ChangeNotifier {
       final existing = File(candidate);
       if (await existing.exists()) {
         final len = await existing.length();
-        if (total > 0 && len == total) {
+        // 同名同大小也要对 sha256：用户目录里可能已有一个大小碰巧相同、
+        // 内容不同的文件，不能直接当成"已下载完成"。
+        final expectedSha = record.sha256?.trim() ?? '';
+        final sameContent = expectedSha.isEmpty ||
+            await _fileSha256Matches(existing, expectedSha);
+        if (total > 0 && len == total && sameContent) {
           job.destPath = candidate;
           _markDownloadDone(id, job, candidate, total);
           return;
@@ -2073,12 +2078,25 @@ class FileTransferService extends ChangeNotifier {
         retryable: true,
       );
     }
+    // 完整性校验：record.sha256 非空时，落盘前对分片/临时文件重算 SHA256。
+    // 不一致说明下载内容损坏（或旧 .part 是坏的），删掉临时文件并让上层重下，
+    // 绝不能让坏文件改名成最终文件、显示成"下载完成"。
+    final expectedSha = job.record.sha256?.trim() ?? '';
+    if (expectedSha.isNotEmpty && !await _fileSha256Matches(part, expectedSha)) {
+      await _safeDelete(part);
+      throw _DownloadFailure(
+        'SHA256 校验失败（下载内容与服务器记录不一致），已删除损坏文件',
+        retryable: true,
+      );
+    }
     var finalPath = dest;
     final existing = File(finalPath);
     if (await existing.exists()) {
       final existingLen = await existing.length();
-      if (total > 0 && existingLen == total) {
-        // 目标文件已存在且大小一致：直接算完成，删掉临时文件，不覆盖。
+      final sameContent = expectedSha.isEmpty ||
+          await _fileSha256Matches(existing, expectedSha);
+      if (total > 0 && existingLen == total && sameContent) {
+        // 目标文件已存在、大小和内容都一致：直接算完成，删掉临时文件，不覆盖。
         await _safeDelete(part);
         job.destPath = finalPath;
         _markDownloadDone(id, job, finalPath, total);
@@ -2093,6 +2111,18 @@ class FileTransferService extends ChangeNotifier {
     }
     job.destPath = finalPath;
     _markDownloadDone(id, job, finalPath, len);
+  }
+
+  /// 流式比对本地文件 SHA256（不把整个文件读进内存；10GB 文件也适用）。
+  Future<bool> _fileSha256Matches(File file, String expectedHex) async {
+    final expected = expectedHex.trim().toLowerCase();
+    if (expected.isEmpty) return true;
+    try {
+      final digest = await sha256.bind(file.openRead()).first;
+      return digest.toString().toLowerCase() == expected;
+    } on FileSystemException {
+      return false;
+    }
   }
 
   void _markDownloadDone(

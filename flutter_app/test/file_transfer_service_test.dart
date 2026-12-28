@@ -684,6 +684,130 @@ void main() {
       }
     });
 
+    test('下载完整性：同名同大小但内容不同不当作已完成，另存新文件且内容正确', () async {
+      final tmp = await Directory.systemTemp.createTemp('lx_ft_dl_hash_existing_');
+      const full = '0123456789';
+      const id = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final base = 'http://127.0.0.1:${server.port}';
+      server.listen((req) async {
+        if (req.uri.path == '/api/files/transfers/$id/download') {
+          final bytes = utf8.encode(full);
+          final res = req.response;
+          res.statusCode = HttpStatus.ok;
+          res.contentLength = bytes.length;
+          res.add(bytes);
+          await res.close();
+          return;
+        }
+        await sendJson(req.response, {'error': 'not found', 'code': 'NOT_FOUND'}, status: 404);
+      });
+
+      final existingPath = '${tmp.path}${Platform.pathSeparator}同名.txt';
+      await File(existingPath).writeAsString('XXXXXXXXXX');
+      final record = FileTransferRecord(
+        id: id,
+        fileName: '同名.txt',
+        size: full.length,
+        sha256: sha256.convert(utf8.encode(full)).toString(),
+        mime: 'text/plain',
+        status: 'ready',
+        sourceDevice: 'Android-phone',
+        createdAt: 1,
+        uploadedAt: 2,
+        downloadUrl: '/api/files/transfers/$id/download',
+      );
+      final service = FileTransferService(
+        dio: Dio(),
+        baseUrl: base,
+        autoReceiveEnabled: false,
+      );
+      try {
+        await service.enqueueDownload(
+          record: record,
+          targetDir: tmp.path,
+          userId: 'u',
+          clientSessionId: 's',
+        );
+        await waitUntil(
+          () => service.downloadTaskOf(id)?.state == FileTransferDownloadState.done,
+          reason: '下载应完成；状态=${service.downloadTaskOf(id)?.state} 错误=${service.downloadTaskOf(id)?.error}',
+        );
+        expect(await File(existingPath).readAsString(), 'XXXXXXXXXX');
+        final saved = '${tmp.path}${Platform.pathSeparator}同名 (2).txt';
+        expect(await File(saved).readAsString(), full);
+        expect(service.downloadTaskOf(id)?.destPath, saved);
+      } finally {
+        service.dispose();
+        await server.close(force: true);
+        await tmp.delete(recursive: true);
+      }
+    });
+
+    test('下载完整性：长度对但内容损坏的 .part 被删除并重新下载，最终文件通过 SHA256', () async {
+      final tmp = await Directory.systemTemp.createTemp('lx_ft_dl_hash_part_');
+      const full = '0123456789';
+      const id = 'ffffffffffffffffffffffffffffffff';
+      final requests = <String>[];
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final base = 'http://127.0.0.1:${server.port}';
+      server.listen((req) async {
+        if (req.uri.path == '/api/files/transfers/$id/download') {
+          requests.add(req.headers.value(HttpHeaders.rangeHeader) ?? '');
+          final bytes = utf8.encode(full);
+          final res = req.response;
+          res.headers.set(HttpHeaders.etagHeader, '"ft-$id-${bytes.length}"');
+          res.statusCode = HttpStatus.ok;
+          res.contentLength = bytes.length;
+          res.add(bytes);
+          await res.close();
+          return;
+        }
+        await sendJson(req.response, {'error': 'not found', 'code': 'NOT_FOUND'}, status: 404);
+      });
+
+      final dest = '${tmp.path}${Platform.pathSeparator}损坏测试.txt';
+      await File('$dest.part').writeAsString('ZZZZZZZZZZ');
+      final record = FileTransferRecord(
+        id: id,
+        fileName: '损坏测试.txt',
+        size: full.length,
+        sha256: sha256.convert(utf8.encode(full)).toString(),
+        mime: 'text/plain',
+        status: 'ready',
+        sourceDevice: 'Android-phone',
+        createdAt: 1,
+        uploadedAt: 2,
+        downloadUrl: '/api/files/transfers/$id/download',
+      );
+      final service = FileTransferService(
+        dio: Dio(),
+        baseUrl: base,
+        autoReceiveEnabled: false,
+      );
+      try {
+        await service.enqueueDownload(
+          record: record,
+          targetDir: tmp.path,
+          userId: 'u',
+          clientSessionId: 's',
+        );
+        await waitUntil(
+          () => service.downloadTaskOf(id)?.state == FileTransferDownloadState.done,
+          reason: '下载应完成；状态=${service.downloadTaskOf(id)?.state} 错误=${service.downloadTaskOf(id)?.error}',
+        );
+        expect(await File(dest).readAsString(), full);
+        expect(await File('$dest.part').exists(), isFalse);
+        // 坏 .part 被删掉后从头重下（不应带着坏字节发 Range）。
+        expect(requests, isNotEmpty);
+        expect(requests.every((r) => r.isEmpty), isTrue);
+      } finally {
+        service.dispose();
+        await server.close(force: true);
+        await tmp.delete(recursive: true);
+      }
+    });
+
     test('服务器回 200（忽略 Range）时清空 .part 重写，不拼出坏文件', () async {
       final tmp = await Directory.systemTemp.createTemp('lx_ft_dl200_');
       const full = 'abcdefghij';

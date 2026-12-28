@@ -1090,23 +1090,30 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         return;
       case 'agent_approval_resolved':
         final msg = _extractBridgeMsg(data);
-        if (msg is Map) {
-          final verified = await E2eService.instance.verifyBridgeMessage(msg);
-          if (!verified.ok) {
-            debugPrint('[E2E] 丢弃未通过验签的 agent_approval_resolved: ${verified.code} ${verified.error}');
-            return;
-          }
+        if (msg is! Map) {
+          // resolved 事件同样必须由桥接签名（中继本地裁决产生的未签名广播会被
+          // 桥接随后补发的签名 approval_closed/question_resolved 取代）。
+          // 缺签名直接丢弃，否则中继可伪造一条关闭事件把本地审批卡片消掉。
+          debugPrint('[E2E] 丢弃缺少 bridgeMsg 的 agent_approval_resolved');
+          return;
+        }
+        final verified = await E2eService.instance.verifyBridgeMessage(msg);
+        if (!verified.ok) {
+          debugPrint('[E2E] 丢弃未通过验签的 agent_approval_resolved: ${verified.code} ${verified.error}');
+          return;
         }
         dismissApproval();
         return;
       case 'agent_question_resolved':
         final msg = _extractBridgeMsg(data);
-        if (msg is Map) {
-          final verified = await E2eService.instance.verifyBridgeMessage(msg);
-          if (!verified.ok) {
-            debugPrint('[E2E] 丢弃未通过验签的 agent_question_resolved: ${verified.code} ${verified.error}');
-            return;
-          }
+        if (msg is! Map) {
+          debugPrint('[E2E] 丢弃缺少 bridgeMsg 的 agent_question_resolved');
+          return;
+        }
+        final verified = await E2eService.instance.verifyBridgeMessage(msg);
+        if (!verified.ok) {
+          debugPrint('[E2E] 丢弃未通过验签的 agent_question_resolved: ${verified.code} ${verified.error}');
+          return;
         }
         dismissQuestion();
         return;
