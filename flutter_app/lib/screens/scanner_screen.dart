@@ -274,7 +274,7 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
           children: [
             Icon(Icons.keyboard_alt_outlined, color: Color(0xFF0284C7)),
             SizedBox(width: 8),
-            Text('手动输入配对码', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+            Text('手动输入配对链接', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
           ],
         ),
         content: Column(
@@ -282,7 +282,8 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              '新版配对已启用端到端签名，需直接扫描电脑端生成的完整二维码；'
+              '新版配对已启用端到端签名：请扫描电脑端生成的完整二维码，或直接粘贴二维码里的整条配对链接'
+              '（形如 http://…?e2e=1&bkid=…&bk=…&ps=…&agentToken=…）；'
               '旧的 6 位配对码已停用（请更新电脑端桥接后重新生成二维码）。',
               style: TextStyle(fontSize: 13, color: AppColors.secondary(context)),
             ),
@@ -290,9 +291,9 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
             TextField(
               controller: textController,
               autofocus: true,
-              maxLength: 12,
+              maxLength: 512,
               decoration: InputDecoration(
-                hintText: '如: 894215',
+                hintText: '粘贴完整配对链接',
                 border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
                 contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               ),
