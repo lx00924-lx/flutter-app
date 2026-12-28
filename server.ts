@@ -7161,7 +7161,12 @@ async function startServer() {
     if (!(await verifyUserIdentity(req, res, req.params.userId, "读取设置"))) return;
     try {
       const allSettings = await loadSettingsFile();
-      res.json(sanitizeSettings(allSettings[req.params.userId] || {}));
+      const payload = sanitizeSettings(allSettings[req.params.userId] || {});
+      // clientSessionId 是单台设备本次登录的凭证，绝不能从云端回写：旧设备推上去的旧值
+      // 会让刚登录的新设备下一次拉设置后拿旧 sid 发请求 → 401 FORCE_LOGOUT 自踢下线。
+      // 读设置时一律返回「调用方这次校验通过的 sid」，不返回云端旧值。
+      payload.clientSessionId = String(req.headers["x-client-session-id"] || "").trim();
+      res.json(payload);
     } catch (error) {
       res.status(500).json({ error: "Failed to load settings" });
     }
@@ -7236,6 +7241,8 @@ async function startServer() {
     if (!(await verifyUserIdentity(req, res, userId, "写入设置"))) return;
     if (settingsPayloadGuard(req.body, userId, res)) return;
     const newSettings = sanitizeSettings(req.body || {});
+    // 同上：clientSessionId 只属于本机，不写入云端。
+    delete (newSettings as any).clientSessionId;
     // 服务端时间戳 = 这份设置的「第几版」。用**服务端**时间而不是客户端传来的：
     // 两台设备时钟可能差几分钟，用它裁决"谁新"会错；服务端只有一个时钟。
     // 客户端把返回的值记下来，下次拉取时比自己这份新才覆盖。
@@ -7246,13 +7253,16 @@ async function startServer() {
         allSettings[userId] = { ...(allSettings[userId] || {}), ...newSettings };
         // 老数据里可能残留过这个字段（它是运行时状态，不该上云），保存时顺手清掉：
         // 只靠 sanitizeSettings 的话，合并语义会让历史值一直留在文件里。
-        if (allSettings[userId]) delete allSettings[userId].isHarnessOnline;
+        if (allSettings[userId]) {
+          delete allSettings[userId].isHarnessOnline;
+          delete allSettings[userId].clientSessionId;
+        }
         await saveSettingsFile(allSettings);
       });
       io.to(`user_${userId}`).emit("settings_updated", newSettings);
       // 记下版本：其他设备的会话轮询拿到后会主动拉一次，实现运行中的双端同步
       bumpSettingsRevision(userId, (req.headers["x-client-session-id"] as string) || "");
-      res.json({ success: true, data: newSettings });
+      res.json({ success: true, data: { ...newSettings, clientSessionId: String(req.headers["x-client-session-id"] || "").trim() } });
     } catch (error) {
       console.error("Failed to save user settings:", error);
       res.status(500).json({ error: "Failed to save settings" });
@@ -7268,11 +7278,16 @@ async function startServer() {
     if (!(await verifyUserIdentity(req, res, cleanUserId, "同步设置"))) return;
     if (settingsPayloadGuard(settings, cleanUserId, res)) return;
     const cleanSettings = sanitizeSettings(settings || {});
+    // clientSessionId 是单设备登录凭证，绝不入云（同 /api/settings）。
+    delete (cleanSettings as any).clientSessionId;
     try {
       await withFileLock(SETTINGS_FILE, async () => {
         const allSettings = await loadSettingsFile();
         allSettings[cleanUserId] = { ...(allSettings[cleanUserId] || {}), ...cleanSettings };
-        if (allSettings[cleanUserId]) delete allSettings[cleanUserId].isHarnessOnline;
+        if (allSettings[cleanUserId]) {
+          delete allSettings[cleanUserId].isHarnessOnline;
+          delete allSettings[cleanUserId].clientSessionId;
+        }
         await saveSettingsFile(allSettings);
       });
 
