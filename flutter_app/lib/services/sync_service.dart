@@ -13,6 +13,7 @@ import '../models/chat_message.dart';
 import '../models/chat_session.dart';
 import '../utils/http_client_helper.dart';
 import '../utils/image_picker_helper.dart';
+import 'e2e_service.dart';
 import 'storage_service.dart';
 import 'sync_debug.dart';
 
@@ -348,6 +349,81 @@ class SyncService {
         if (clientSessionId != null && clientSessionId.isNotEmpty) 'x-client-session-id': clientSessionId,
       },
     );
+  }
+
+  /// E2E（§8 通用要求）：桥接要的 sessionId 是**去掉 `dsh:` / `<backend>:` 前缀**的原始 id。
+  static String _e2eRawSessionId(String sessionId, String backend) {
+    var raw = sessionId.trim();
+    if (raw.startsWith('$backend:')) raw = raw.substring(backend.length + 1);
+    if (raw.startsWith('dsh:')) raw = raw.substring(4);
+    return raw;
+  }
+
+  /// E2E：把错误响应体（Map 或 JSON 字符串）翻成中文可读文案；有 `bridgeMsg` 时先验签。
+  Future<String> _e2eErrorText(
+    dynamic data,
+    String cmdId, {
+    String fallback = '请求失败',
+  }) async {
+    dynamic decoded = data;
+    if (decoded is String && decoded.trim().isNotEmpty) {
+      try {
+        decoded = jsonDecode(decoded);
+      } catch (_) {
+        // 不是 JSON：大概率是反代/网关层直接吐的 502 页面，Express 根本没接到这次请求
+      }
+    }
+    if (decoded is Map) {
+      final topCode = (decoded['code'] ?? decoded['e2e'] ?? '').toString();
+      final topError = decoded['error']?.toString();
+      // 中继自身拒绝（强制升级 / 信封无效 / 旧桥接）：直接按错误码给文案，
+      // 不要拿随包附带的旧桥接结果去验签（它本来就没有签名）。
+      if (topCode == 'CLIENT_TOO_OLD' ||
+          topCode == 'BRIDGE_TOO_OLD' ||
+          topCode == 'BRIDGE_E2E_INVALID' ||
+          topCode == 'E2E_INVALID') {
+        return E2eService.describeE2eCode(topCode, topError);
+      }
+      if (decoded['bridgeMsg'] is Map) {
+        final outcome = await E2eService.instance.verifyHttpBridgeResult(decoded, cmdId);
+        if (outcome.verified) {
+          final body = outcome.body!;
+          final bCode = (body['code'] ?? '').toString();
+          final bErr = (body['error'] ?? body['message'] ?? '').toString();
+          if (bCode.isNotEmpty) return E2eService.describeE2eCode(bCode, bErr);
+          if (bErr.isNotEmpty) return bErr;
+        } else {
+          return outcome.error.isNotEmpty ? outcome.error : '电脑端返回结果验签失败，已丢弃';
+        }
+      }
+      if (topCode.isNotEmpty || (topError != null && topError.isNotEmpty)) {
+        return E2eService.describeE2eCode(topCode, topError ?? fallback);
+      }
+    }
+    return fallback;
+  }
+
+  /// E2E：从验签通过的桥接 `agent_result` 字段合成 App 的 `agentExecution` 结构。
+  static Map<String, dynamic> _agentExecutionFromVerified(Map<String, dynamic> body) {
+    final success = body['success'] != false;
+    final steps = <String>[];
+    final rawSteps = body['steps'];
+    if (rawSteps is List) {
+      for (final s in rawSteps) {
+        steps.add(s.toString());
+      }
+    }
+    final output = body['output']?.toString() ?? '';
+    final tsRaw = body['timestamp'];
+    final ts = tsRaw is int
+        ? DateTime.fromMillisecondsSinceEpoch(tsRaw, isUtc: true).toIso8601String()
+        : DateTime.now().toUtc().toIso8601String();
+    return <String, dynamic>{
+      'status': success ? 'completed' : 'failed',
+      'steps': steps.isNotEmpty ? steps : <String>['本地执行完成'],
+      'rawOutput': output,
+      'timestamp': ts,
+    };
   }
 
   /// 按 id 取一张设置图片（聊天背景 / 用户头像 / AI 头像）。
@@ -2010,6 +2086,27 @@ class SyncService {
   }) async {
     final cleanToken = token.trim();
     if (cleanToken.isEmpty) return (ok: false, message: '缺少配对 Token');
+    // E2E（§8 #12/#13）：会话选项也是一条 App→桥接 指令，必须带签名信封。
+    final cmd = <String, dynamic>{
+      'type': kind == 'permission' ? 'apply_session_permission' : 'apply_session_model',
+      'sessionId': _e2eRawSessionId(sessionId, AgentBackends.dsh),
+      if (kind == 'permission') 'permission': permission.trim(),
+      if (kind == 'model') ...<String, dynamic>{
+        'model': model.trim(),
+        'reasoningEffort': reasoningEffort.trim(),
+      },
+      if (harnessUrl.trim().isNotEmpty) 'harnessUrl': harnessUrl.trim(),
+    };
+    E2eSignedCommand signed;
+    try {
+      signed = await E2eService.instance.signCommand(cmd);
+    } on E2eException catch (e) {
+      debugPrint('[SyncService] applyAgentSessionOption($kind) 签名失败: ${e.code} ${e.message}');
+      return (ok: false, message: e.message);
+    } catch (e) {
+      debugPrint('[SyncService] applyAgentSessionOption($kind) 签名异常: $e');
+      return (ok: false, message: '指令签名失败：$e');
+    }
     try {
       final resp = await _dio.post(
         '$serverBaseUrl/api/agent/session-option',
@@ -2022,10 +2119,23 @@ class SyncService {
           if (reasoningEffort.isNotEmpty) 'reasoningEffort': reasoningEffort,
           if (model.isNotEmpty) 'model': model,
           if (harnessUrl.isNotEmpty) 'harnessUrl': harnessUrl,
+          'e2e': signed.envelope,
         },
       );
-      if (resp.statusCode == 200 && resp.data is Map && resp.data['success'] == true) {
-        final raw = resp.data['message']?.toString() ?? '';
+      if (resp.statusCode == 200) {
+        // E2E（§10.4）：只采信验签通过的 bridgeMsg，不用顶层未签名字段。
+        final outcome = await E2eService.instance.verifyHttpBridgeResult(resp.data, signed.cmdId);
+        if (!outcome.verified) {
+          final msg = outcome.hasBridgeMsg
+              ? outcome.error
+              : '电脑端响应缺少签名（bridgeMsg），已拒绝采信';
+          return (ok: false, message: msg.isEmpty ? '电脑端返回结果验签失败，已拒绝采信' : msg);
+        }
+        final body = outcome.body!;
+        final raw = body['message']?.toString() ?? '';
+        if (body['success'] != true) {
+          return (ok: false, message: raw.isNotEmpty ? raw : '切换失败');
+        }
         // 关键：不能只看 HTTP 成功。插件历史上出现过"排了一条命令就回 applied:true"
         // 的假成功（宿主根本不把排队文本当命令），所以这里解析真实回执，
         // applied:false 一律按失败报给用户，并把"当前实际值"带出来。
@@ -2054,22 +2164,11 @@ class SyncService {
       // 毫无信息量，还会把服务器真实返回的 error 原因盖掉。
       // 这里补一步：data 若是字符串，先尝试当 JSON 解一次，解不出来才认输。
       final data = e.response?.data;
-      String? parsedError;
-      if (data is Map) {
-        parsedError = data['error']?.toString();
-      } else if (data is String && data.trim().isNotEmpty) {
-        try {
-          final decoded = jsonDecode(data);
-          if (decoded is Map) parsedError = decoded['error']?.toString();
-        } catch (_) {
-          // 不是 JSON：大概率是反代/网关层直接吐的 502 页面，Express 根本没接到这次请求
-        }
-      }
       final statusCode = e.response?.statusCode;
-      final msg = parsedError ??
-          (statusCode != null
-              ? 'HTTP $statusCode（服务器没有返回可读的错误信息，可能是中继重启或反代网关拦截，不是本地插件的业务报错）'
-              : (e.message ?? '网络异常'));
+      final fallback = statusCode != null
+          ? 'HTTP $statusCode（服务器没有返回可读的错误信息，可能是中继重启或反代网关拦截，不是本地插件的业务报错）'
+          : (e.message ?? '网络异常');
+      final msg = await _e2eErrorText(data, signed.cmdId, fallback: fallback);
       debugPrint('[SyncService] applyAgentSessionOption($kind) 失败: $msg (status=$statusCode, raw=$data)');
       return (ok: false, message: msg);
     } catch (e) {
@@ -2114,6 +2213,23 @@ class SyncService {
   }) async {
     final cleanToken = token.trim();
     if (cleanToken.isEmpty || approvalId.isEmpty) return false;
+    // E2E（§8 #3）：agent_approve 是驱动 DSH 的指令，必须带签名信封。
+    final cmd = <String, dynamic>{
+      'type': 'agent_approve',
+      'approvalId': approvalId,
+      'action': action.isEmpty ? 'allow' : action,
+      if (taskId.isNotEmpty) 'taskId': taskId,
+    };
+    E2eSignedCommand signed;
+    try {
+      signed = await E2eService.instance.signCommand(cmd);
+    } on E2eException catch (e) {
+      debugPrint('[SyncService] approveAgentTask 签名失败: ${e.code} ${e.message}');
+      return false;
+    } catch (e) {
+      debugPrint('[SyncService] approveAgentTask 签名异常: $e');
+      return false;
+    }
     try {
       final resp = await _dio.post(
         '$serverBaseUrl/api/agent/approve',
@@ -2123,9 +2239,14 @@ class SyncService {
           'action': action,
           if (taskId.isNotEmpty) 'taskId': taskId,
           if (userId.isNotEmpty) 'userId': userId,
+          'e2e': signed.envelope,
         },
       );
       return resp.statusCode == 200;
+    } on DioException catch (e) {
+      final msg = await _e2eErrorText(e.response?.data, signed.cmdId, fallback: '审批提交失败');
+      debugPrint('[SyncService] approveAgentTask 被拒绝: $msg (status=${e.response?.statusCode})');
+      return false;
     } catch (e) {
       debugPrint('[SyncService] approveAgentTask error: $e');
       return false;
@@ -2206,6 +2327,22 @@ class SyncService {
   }) async {
     final cleanToken = token.trim();
     if (cleanToken.isEmpty || questionId.isEmpty) return false;
+    // E2E（§8 #4）：decline=true → decline_question（answers 为空数组）。
+    final cmd = <String, dynamic>{
+      'type': decline ? 'decline_question' : 'answer_question',
+      'questionId': questionId,
+      'answers': decline ? <dynamic>[] : answers,
+    };
+    E2eSignedCommand signed;
+    try {
+      signed = await E2eService.instance.signCommand(cmd);
+    } on E2eException catch (e) {
+      debugPrint('[SyncService] answerAgentQuestion 签名失败: ${e.code} ${e.message}');
+      return false;
+    } catch (e) {
+      debugPrint('[SyncService] answerAgentQuestion 签名异常: $e');
+      return false;
+    }
     try {
       final resp = await _dio.post(
         '$serverBaseUrl/api/agent/answer-question',
@@ -2215,9 +2352,14 @@ class SyncService {
           'answers': answers,
           'decline': decline,
           if (userId.isNotEmpty) 'userId': userId,
+          'e2e': signed.envelope,
         },
       );
       return resp.statusCode == 200;
+    } on DioException catch (e) {
+      final msg = await _e2eErrorText(e.response?.data, signed.cmdId, fallback: '选择框答复提交失败');
+      debugPrint('[SyncService] answerAgentQuestion 被拒绝: $msg (status=${e.response?.statusCode})');
+      return false;
     } catch (e) {
       debugPrint('[SyncService] answerAgentQuestion error: $e');
       return false;
@@ -2252,6 +2394,23 @@ class SyncService {
   }) async {
     final cleanUserId = userId.trim();
     if (cleanUserId.isEmpty || cleanUserId == 'guest') return false;
+    // E2E（§8 #2）：正在跑本地 Agent 任务时 /api/chat/cancel 会向桥接下发 cancel_task。
+    // 已配对就带签名信封；普通模式没有本地 Agent 任务时中继不校验 e2e，不影响取消。
+    Map<String, dynamic>? e2eEnvelope;
+    String e2eCmdId = '';
+    try {
+      await E2eService.instance.ensureLoaded();
+      if (E2eService.instance.isPaired) {
+        final signed = await E2eService.instance.signCommand(<String, dynamic>{
+          'type': 'cancel_task',
+          if (assistantMessageId.isNotEmpty) 'assistantMessageId': assistantMessageId,
+        });
+        e2eEnvelope = signed.envelope;
+        e2eCmdId = signed.cmdId;
+      }
+    } catch (e) {
+      debugPrint('[SyncService] cancelServerGeneration 签名失败（将不带 e2e 发送）: $e');
+    }
     try {
       final resp = await _dio.post(
         '$serverBaseUrl/api/chat/cancel',
@@ -2259,6 +2418,7 @@ class SyncService {
           'userId': cleanUserId,
           if (assistantMessageId.isNotEmpty) 'assistantMessageId': assistantMessageId,
           if (sessionId.isNotEmpty) 'sessionId': sessionId,
+          if (e2eEnvelope != null) 'e2e': e2eEnvelope,
         },
         options: _createOptions(userId: cleanUserId, clientSessionId: clientSessionId),
       );
@@ -2268,6 +2428,10 @@ class SyncService {
         debugPrint('[SyncService] cancelServerGeneration 被拒绝: HTTP ${resp.statusCode} ${resp.data}');
       }
       return resp.statusCode == 200;
+    } on DioException catch (e) {
+      final msg = await _e2eErrorText(e.response?.data, e2eCmdId, fallback: '取消失败');
+      debugPrint('[SyncService] cancelServerGeneration 被拒绝: $msg (status=${e.response?.statusCode})');
+      return false;
     } catch (e) {
       debugPrint('[SyncService] cancelServerGeneration error: $e');
       return false;
@@ -2384,6 +2548,22 @@ class SyncService {
   }) async {
     final cleanToken = token.trim();
     if (cleanToken.isEmpty) return null;
+    // E2E（§8 #14）：create_session 指令。
+    E2eSignedCommand signed;
+    try {
+      signed = await E2eService.instance.signCommand(<String, dynamic>{
+        'type': 'create_session',
+        'workspace': workspace.trim(),
+        'title': title.trim(),
+        'model': model.trim(),
+      });
+    } on E2eException catch (e) {
+      debugPrint('[SyncService] createAgentSession 签名失败: ${e.code} ${e.message}');
+      return null;
+    } catch (e) {
+      debugPrint('[SyncService] createAgentSession 签名异常: $e');
+      return null;
+    }
     try {
       final resp = await _dio.post(
         '$serverBaseUrl/api/agent/create-session',
@@ -2393,16 +2573,19 @@ class SyncService {
           'workspace': workspace.trim(),
           'title': title.trim(),
           if (model.trim().isNotEmpty) 'model': model.trim(),
+          'e2e': signed.envelope,
         },
       );
       if (resp.statusCode == 200 && resp.data is Map) {
-        final data = Map<String, dynamic>.from(resp.data as Map);
-        if (data['success'] == false) {
-          debugPrint('[SyncService] createAgentSession 被服务端拒绝: ${data['error']}');
+        // E2E（§10.4）：只采信验签通过的 bridgeMsg 里的字段。
+        final outcome = await E2eService.instance.verifyHttpBridgeResult(resp.data, signed.cmdId);
+        if (!outcome.verified) {
+          debugPrint('[SyncService] createAgentSession 响应验签失败: ${outcome.hasBridgeMsg ? outcome.error : "缺少 bridgeMsg"}');
           return null;
         }
-        if (data['online'] == false) {
-          debugPrint('[SyncService] createAgentSession：电脑端桥接不在线');
+        final data = outcome.body!;
+        if (data['success'] == false) {
+          debugPrint('[SyncService] createAgentSession 被服务端拒绝: ${data['error']}');
           return null;
         }
         final sid = data['sessionId']?.toString().trim();
@@ -2413,6 +2596,9 @@ class SyncService {
         debugPrint('[SyncService] createAgentSession：服务端未返回真实会话 id（$sid）');
         return null;
       }
+    } on DioException catch (e) {
+      final msg = await _e2eErrorText(e.response?.data, signed.cmdId, fallback: '新建会话失败');
+      debugPrint('[SyncService] createAgentSession 被拒绝: $msg (status=${e.response?.statusCode})');
     } catch (e) {
       debugPrint('[SyncService] createAgentSession error: $e');
     }
@@ -2433,6 +2619,24 @@ class SyncService {
   }) async {
     final cleanToken = token.trim();
     if (cleanToken.isEmpty) return {'ok': false, 'messages': const [], 'error': '没有桥接 Token'};
+    final rawSid = _e2eRawSessionId(sessionId, backend);
+    final isDsh = backend == AgentBackends.dsh;
+    // E2E（§8 #5）：dsh_fetch_history / agent_history。
+    E2eSignedCommand signed;
+    try {
+      signed = await E2eService.instance.signCommand(<String, dynamic>{
+        'type': isDsh ? 'dsh_fetch_history' : 'agent_history',
+        'backend': backend,
+        'sessionId': rawSid,
+        'limit': limit,
+      });
+    } on E2eException catch (e) {
+      debugPrint('[SyncService] fetchDshHistory 签名失败: ${e.code} ${e.message}');
+      return {'ok': false, 'messages': const [], 'error': e.message, 'code': e.code};
+    } catch (e) {
+      debugPrint('[SyncService] fetchDshHistory 签名异常: $e');
+      return {'ok': false, 'messages': const [], 'error': '指令签名失败：$e'};
+    }
     try {
       final resp = await _dio.post(
         '$serverBaseUrl/api/agent/$backend/history',
@@ -2441,18 +2645,48 @@ class SyncService {
           'token': cleanToken,
           'sessionId': sessionId.trim(),
           'limit': limit,
+          'e2e': signed.envelope,
         },
         options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),
       );
       if (resp.statusCode == 200 && resp.data is Map) {
-        final data = Map<String, dynamic>.from(resp.data as Map);
+        // E2E（§10.4）：只采信验签通过的 bridgeMsg（含 e2eRef.cmdId 校验）。
+        final outcome = await E2eService.instance.verifyHttpBridgeResult(resp.data, signed.cmdId);
+        if (!outcome.verified) {
+          final err = outcome.hasBridgeMsg
+              ? outcome.error
+              : '电脑端响应缺少签名（bridgeMsg），已拒绝采信';
+          debugPrint('[SyncService] fetchDshHistory 验签失败: $err');
+          return {'ok': false, 'messages': const [], 'error': err, 'code': outcome.code};
+        }
+        final data = outcome.body!;
+        if (data['success'] == false) {
+          final err = (data['error'] ?? '读取会话历史失败').toString();
+          return {'ok': false, 'messages': const [], 'error': err, 'code': (data['code'] ?? '').toString()};
+        }
+        final rawMessages = data['messages'];
+        final appSid = '$backend:$rawSid';
+        final messages = <Map<String, dynamic>>[];
+        if (rawMessages is List) {
+          for (final item in rawMessages) {
+            if (item is! Map) continue;
+            final m = Map<String, dynamic>.from(item);
+            if ((m['sessionId']?.toString() ?? '').isEmpty) m['sessionId'] = appSid;
+            messages.add(m);
+          }
+        }
         return {
           'ok': true,
-          'messages': data['messages'] is List ? data['messages'] as List : const [],
+          'messages': messages,
           'error': '',
         };
       }
       return {'ok': false, 'messages': const [], 'error': '中继返回 HTTP ${resp.statusCode}'};
+    } on DioException catch (e) {
+      _checkAndTriggerForceLogout(e);
+      final msg = await _e2eErrorText(e.response?.data, signed.cmdId, fallback: '连接不到中继');
+      debugPrint('[SyncService] fetchDshHistory error: $msg');
+      return {'ok': false, 'messages': const [], 'error': msg};
     } catch (e) {
       _checkAndTriggerForceLogout(e);
       var msg = '连接不到中继';
@@ -2470,14 +2704,17 @@ class SyncService {
   // 请求转给电脑端桥接 → DSH Remote RPC（session/state、session/prompt、
   // session/updateQueue），不落库、不改 DSH 会话状态机。
 
-  Map<String, dynamic> _dshErrorBody(dynamic e, String fallback) {
+  Future<Map<String, dynamic>> _dshErrorBody(dynamic e, String fallback, {String cmdId = ''}) async {
     var msg = fallback;
     var code = '';
     dynamic state;
     try {
       final data = (e as dynamic).response?.data;
+      if (cmdId.isNotEmpty) {
+        msg = await _e2eErrorText(data, cmdId, fallback: fallback);
+      }
       if (data is Map) {
-        if (data['error'] != null) msg = data['error'].toString();
+        if (cmdId.isEmpty && data['error'] != null) msg = data['error'].toString();
         if (data['code'] != null) code = data['code'].toString();
         if (data['state'] is Map) {
           state = Map<String, dynamic>.from(data['state'] as Map);
@@ -2503,6 +2740,22 @@ class SyncService {
     if (cleanToken.isEmpty) {
       return {'ok': false, 'state': const {}, 'error': '没有桥接 Token'};
     }
+    final rawSid = _e2eRawSessionId(sessionId, backend);
+    // E2E（§8 #6）：dsh_queue_state / agent_queue_state。
+    E2eSignedCommand signed;
+    try {
+      signed = await E2eService.instance.signCommand(<String, dynamic>{
+        'type': backend == AgentBackends.dsh ? 'dsh_queue_state' : 'agent_queue_state',
+        'backend': backend,
+        'sessionId': rawSid,
+      });
+    } on E2eException catch (e) {
+      debugPrint('[SyncService] fetchDshQueueState 签名失败: ${e.code} ${e.message}');
+      return {'ok': false, 'state': const {}, 'error': e.message, 'code': e.code};
+    } catch (e) {
+      debugPrint('[SyncService] fetchDshQueueState 签名异常: $e');
+      return {'ok': false, 'state': const {}, 'error': '指令签名失败：$e'};
+    }
     try {
       final resp = await _dio.post(
         '$serverBaseUrl/api/agent/$backend/queue-state',
@@ -2510,11 +2763,20 @@ class SyncService {
           'userId': userId.trim(),
           'token': cleanToken,
           'sessionId': sessionId.trim(),
+          'e2e': signed.envelope,
         },
         options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),
       );
       if (resp.statusCode == 200 && resp.data is Map) {
-        final data = Map<String, dynamic>.from(resp.data as Map);
+        final outcome = await E2eService.instance.verifyHttpBridgeResult(resp.data, signed.cmdId);
+        if (!outcome.verified) {
+          final err = outcome.hasBridgeMsg
+              ? outcome.error
+              : '电脑端响应缺少签名（bridgeMsg），已拒绝采信';
+          debugPrint('[SyncService] fetchDshQueueState 验签失败: $err');
+          return {'ok': false, 'state': const {}, 'error': err, 'code': outcome.code};
+        }
+        final data = outcome.body!;
         if (data['success'] == true) {
           return {
             'ok': true,
@@ -2529,10 +2791,14 @@ class SyncService {
         };
       }
       return {'ok': false, 'state': const {}, 'error': '中继返回 HTTP ${resp.statusCode}'};
+    } on DioException catch (e) {
+      _checkAndTriggerForceLogout(e);
+      debugPrint('[SyncService] fetchDshQueueState error: $e');
+      return _dshErrorBody(e, '连接不到中继', cmdId: signed.cmdId);
     } catch (e) {
       _checkAndTriggerForceLogout(e);
       debugPrint('[SyncService] fetchDshQueueState error: $e');
-      return _dshErrorBody(e, '连接不到中继');
+      return _dshErrorBody(e, '连接不到中继', cmdId: signed.cmdId);
     }
   }
 
@@ -2551,6 +2817,27 @@ class SyncService {
     if (cleanToken.isEmpty) {
       return {'ok': false, 'state': const {}, 'error': '没有桥接 Token'};
     }
+    final rawSid = _e2eRawSessionId(sessionId, backend);
+    final attachmentsList = attachments ?? const <String>[];
+    // E2E（§8 #7）：dsh_prompt / agent_prompt。
+    E2eSignedCommand signed;
+    try {
+      signed = await E2eService.instance.signCommand(<String, dynamic>{
+        'type': backend == AgentBackends.dsh ? 'dsh_prompt' : 'agent_prompt',
+        'backend': backend,
+        'sessionId': rawSid,
+        'prompt': prompt,
+        'images': images,
+        'attachments': attachmentsList,
+        'mode': mode,
+      });
+    } on E2eException catch (e) {
+      debugPrint('[SyncService] sendDshPrompt 签名失败: ${e.code} ${e.message}');
+      return {'ok': false, 'state': const {}, 'error': e.message, 'code': e.code};
+    } catch (e) {
+      debugPrint('[SyncService] sendDshPrompt 签名异常: $e');
+      return {'ok': false, 'state': const {}, 'error': '指令签名失败：$e'};
+    }
     try {
       final resp = await _dio.post(
         '$serverBaseUrl/api/agent/$backend/prompt',
@@ -2560,13 +2847,22 @@ class SyncService {
           'sessionId': sessionId.trim(),
           'prompt': prompt,
           'images': images,
-          'attachments': attachments ?? const [],
+          'attachments': attachmentsList,
           'mode': mode,
+          'e2e': signed.envelope,
         },
         options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),
       );
       if (resp.statusCode == 200 && resp.data is Map) {
-        final data = Map<String, dynamic>.from(resp.data as Map);
+        final outcome = await E2eService.instance.verifyHttpBridgeResult(resp.data, signed.cmdId);
+        if (!outcome.verified) {
+          final err = outcome.hasBridgeMsg
+              ? outcome.error
+              : '电脑端响应缺少签名（bridgeMsg），已拒绝采信';
+          debugPrint('[SyncService] sendDshPrompt 验签失败: $err');
+          return {'ok': false, 'state': const {}, 'error': err, 'code': outcome.code};
+        }
+        final data = outcome.body!;
         if (data['success'] == true) {
           return {
             'ok': true,
@@ -2582,10 +2878,14 @@ class SyncService {
         };
       }
       return {'ok': false, 'state': const {}, 'error': '中继返回 HTTP ${resp.statusCode}'};
+    } on DioException catch (e) {
+      _checkAndTriggerForceLogout(e);
+      debugPrint('[SyncService] sendDshPrompt error: $e');
+      return _dshErrorBody(e, '连接不到中继', cmdId: signed.cmdId);
     } catch (e) {
       _checkAndTriggerForceLogout(e);
       debugPrint('[SyncService] sendDshPrompt error: $e');
-      return _dshErrorBody(e, '连接不到中继');
+      return _dshErrorBody(e, '连接不到中继', cmdId: signed.cmdId);
     }
   }
 
@@ -2602,6 +2902,24 @@ class SyncService {
     if (cleanToken.isEmpty) {
       return {'ok': false, 'state': const {}, 'error': '没有桥接 Token'};
     }
+    final rawSid = _e2eRawSessionId(sessionId, backend);
+    // E2E（§8 #9）：dsh_queue_action / agent_queue_action。
+    E2eSignedCommand signed;
+    try {
+      signed = await E2eService.instance.signCommand(<String, dynamic>{
+        'type': backend == AgentBackends.dsh ? 'dsh_queue_action' : 'agent_queue_action',
+        'backend': backend,
+        'sessionId': rawSid,
+        'itemId': itemId,
+        'action': action,
+      });
+    } on E2eException catch (e) {
+      debugPrint('[SyncService] dshQueueAction 签名失败: ${e.code} ${e.message}');
+      return {'ok': false, 'state': const {}, 'error': e.message, 'code': e.code};
+    } catch (e) {
+      debugPrint('[SyncService] dshQueueAction 签名异常: $e');
+      return {'ok': false, 'state': const {}, 'error': '指令签名失败：$e'};
+    }
     try {
       final resp = await _dio.post(
         '$serverBaseUrl/api/agent/$backend/queue-action',
@@ -2611,11 +2929,20 @@ class SyncService {
           'sessionId': sessionId.trim(),
           'itemId': itemId,
           'action': action,
+          'e2e': signed.envelope,
         },
         options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),
       );
       if (resp.statusCode == 200 && resp.data is Map) {
-        final data = Map<String, dynamic>.from(resp.data as Map);
+        final outcome = await E2eService.instance.verifyHttpBridgeResult(resp.data, signed.cmdId);
+        if (!outcome.verified) {
+          final err = outcome.hasBridgeMsg
+              ? outcome.error
+              : '电脑端响应缺少签名（bridgeMsg），已拒绝采信';
+          debugPrint('[SyncService] dshQueueAction 验签失败: $err');
+          return {'ok': false, 'state': const {}, 'error': err, 'code': outcome.code};
+        }
+        final data = outcome.body!;
         if (data['success'] == true) {
           return {
             'ok': true,
@@ -2631,10 +2958,14 @@ class SyncService {
         };
       }
       return {'ok': false, 'state': const {}, 'error': '中继返回 HTTP ${resp.statusCode}'};
+    } on DioException catch (e) {
+      _checkAndTriggerForceLogout(e);
+      debugPrint('[SyncService] dshQueueAction error: $e');
+      return _dshErrorBody(e, '连接不到中继', cmdId: signed.cmdId);
     } catch (e) {
       _checkAndTriggerForceLogout(e);
       debugPrint('[SyncService] dshQueueAction error: $e');
-      return _dshErrorBody(e, '连接不到中继');
+      return _dshErrorBody(e, '连接不到中继', cmdId: signed.cmdId);
     }
   }
 
@@ -2650,6 +2981,22 @@ class SyncService {
     if (cleanToken.isEmpty) {
       return {'ok': false, 'state': const {}, 'error': '没有桥接 Token'};
     }
+    final rawSid = _e2eRawSessionId(sessionId, backend);
+    // E2E（§8 #8）：dsh_cancel / agent_cancel。
+    E2eSignedCommand signed;
+    try {
+      signed = await E2eService.instance.signCommand(<String, dynamic>{
+        'type': backend == AgentBackends.dsh ? 'dsh_cancel' : 'agent_cancel',
+        'backend': backend,
+        'sessionId': rawSid,
+      });
+    } on E2eException catch (e) {
+      debugPrint('[SyncService] cancelDshTurn 签名失败: ${e.code} ${e.message}');
+      return {'ok': false, 'state': const {}, 'error': e.message, 'code': e.code};
+    } catch (e) {
+      debugPrint('[SyncService] cancelDshTurn 签名异常: $e');
+      return {'ok': false, 'state': const {}, 'error': '指令签名失败：$e'};
+    }
     try {
       final resp = await _dio.post(
         '$serverBaseUrl/api/agent/$backend/cancel',
@@ -2657,11 +3004,20 @@ class SyncService {
           'userId': userId.trim(),
           'token': cleanToken,
           'sessionId': sessionId.trim(),
+          'e2e': signed.envelope,
         },
         options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),
       );
       if (resp.statusCode == 200 && resp.data is Map) {
-        final data = Map<String, dynamic>.from(resp.data as Map);
+        final outcome = await E2eService.instance.verifyHttpBridgeResult(resp.data, signed.cmdId);
+        if (!outcome.verified) {
+          final err = outcome.hasBridgeMsg
+              ? outcome.error
+              : '电脑端响应缺少签名（bridgeMsg），已拒绝采信';
+          debugPrint('[SyncService] cancelDshTurn 验签失败: $err');
+          return {'ok': false, 'state': const {}, 'error': err, 'code': outcome.code};
+        }
+        final data = outcome.body!;
         if (data['success'] == true) {
           return {
             'ok': true,
@@ -2676,10 +3032,14 @@ class SyncService {
         };
       }
       return {'ok': false, 'state': const {}, 'error': '中继返回 HTTP ${resp.statusCode}'};
+    } on DioException catch (e) {
+      _checkAndTriggerForceLogout(e);
+      debugPrint('[SyncService] cancelDshTurn error: $e');
+      return _dshErrorBody(e, '连接不到中继', cmdId: signed.cmdId);
     } catch (e) {
       _checkAndTriggerForceLogout(e);
       debugPrint('[SyncService] cancelDshTurn error: $e');
-      return _dshErrorBody(e, '连接不到中继');
+      return _dshErrorBody(e, '连接不到中继', cmdId: signed.cmdId);
     }
   }
 
@@ -2694,6 +3054,25 @@ class SyncService {
   }) async {
     final cleanToken = token.trim();
     if (cleanToken.isEmpty) return {'ok': false, 'error': '没有桥接 Token'};
+    final rawSid = _e2eRawSessionId(sessionId, backend);
+    final isDsh = backend == AgentBackends.dsh;
+    // E2E（§8 #10）：归档/取消归档指令。
+    E2eSignedCommand signed;
+    try {
+      signed = await E2eService.instance.signCommand(<String, dynamic>{
+        'type': isDsh
+            ? (archived ? 'dsh_archive_session' : 'dsh_unarchive_session')
+            : (archived ? 'agent_archive_session' : 'agent_unarchive_session'),
+        'backend': backend,
+        'sessionId': rawSid,
+      });
+    } on E2eException catch (e) {
+      debugPrint('[SyncService] setDshSessionArchived 签名失败: ${e.code} ${e.message}');
+      return {'ok': false, 'error': e.message, 'code': e.code};
+    } catch (e) {
+      debugPrint('[SyncService] setDshSessionArchived 签名异常: $e');
+      return {'ok': false, 'error': '指令签名失败：$e'};
+    }
     try {
       final resp = await _dio.post(
         '$serverBaseUrl/api/agent/$backend/archive-session',
@@ -2702,14 +3081,30 @@ class SyncService {
           'token': cleanToken,
           'sessionId': sessionId.trim(),
           'archived': archived,
+          'e2e': signed.envelope,
         },
         options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),
       );
-      if (resp.statusCode == 200 && resp.data is Map && (resp.data as Map)['success'] != false) {
-        return {'ok': true, 'error': ''};
+      if (resp.statusCode == 200 && resp.data is Map) {
+        final outcome = await E2eService.instance.verifyHttpBridgeResult(resp.data, signed.cmdId);
+        if (!outcome.verified) {
+          final err = outcome.hasBridgeMsg
+              ? outcome.error
+              : '电脑端响应缺少签名（bridgeMsg），已拒绝采信';
+          debugPrint('[SyncService] setDshSessionArchived 验签失败: $err');
+          return {'ok': false, 'error': err, 'code': outcome.code};
+        }
+        final data = outcome.body!;
+        if (data['success'] == true) return {'ok': true, 'error': ''};
+        return {'ok': false, 'error': data['error']?.toString() ?? '操作失败'};
       }
       final data = resp.data is Map ? Map<String, dynamic>.from(resp.data as Map) : null;
       return {'ok': false, 'error': data?['error']?.toString() ?? '中继返回 HTTP ${resp.statusCode}'};
+    } on DioException catch (e) {
+      _checkAndTriggerForceLogout(e);
+      final msg = await _e2eErrorText(e.response?.data, signed.cmdId, fallback: '连接不到中继');
+      debugPrint('[SyncService] setDshSessionArchived error: $msg');
+      return {'ok': false, 'error': msg};
     } catch (e) {
       _checkAndTriggerForceLogout(e);
       var msg = '连接不到中继';
@@ -2736,6 +3131,23 @@ class SyncService {
     final cleanTitle = title.trim();
     if (cleanToken.isEmpty) return {'ok': false, 'error': '没有桥接 Token'};
     if (cleanTitle.isEmpty) return {'ok': false, 'error': '标题不能为空'};
+    final rawSid = _e2eRawSessionId(sessionId, backend);
+    // E2E（§8 #11）：重命名指令。
+    E2eSignedCommand signed;
+    try {
+      signed = await E2eService.instance.signCommand(<String, dynamic>{
+        'type': backend == AgentBackends.dsh ? 'dsh_rename_session' : 'agent_rename_session',
+        'backend': backend,
+        'sessionId': rawSid,
+        'title': cleanTitle,
+      });
+    } on E2eException catch (e) {
+      debugPrint('[SyncService] renameDshSession 签名失败: ${e.code} ${e.message}');
+      return {'ok': false, 'error': e.message, 'code': e.code};
+    } catch (e) {
+      debugPrint('[SyncService] renameDshSession 签名异常: $e');
+      return {'ok': false, 'error': '指令签名失败：$e'};
+    }
     try {
       final resp = await _dio.post(
         '$serverBaseUrl/api/agent/$backend/rename-session',
@@ -2744,14 +3156,30 @@ class SyncService {
           'token': cleanToken,
           'sessionId': sessionId.trim(),
           'title': cleanTitle,
+          'e2e': signed.envelope,
         },
         options: _createOptions(userId: userId.trim(), clientSessionId: clientSessionId),
       );
-      if (resp.statusCode == 200 && resp.data is Map && (resp.data as Map)['success'] != false) {
-        return {'ok': true, 'error': ''};
+      if (resp.statusCode == 200 && resp.data is Map) {
+        final outcome = await E2eService.instance.verifyHttpBridgeResult(resp.data, signed.cmdId);
+        if (!outcome.verified) {
+          final err = outcome.hasBridgeMsg
+              ? outcome.error
+              : '电脑端响应缺少签名（bridgeMsg），已拒绝采信';
+          debugPrint('[SyncService] renameDshSession 验签失败: $err');
+          return {'ok': false, 'error': err, 'code': outcome.code};
+        }
+        final data = outcome.body!;
+        if (data['success'] == true) return {'ok': true, 'error': ''};
+        return {'ok': false, 'error': data['error']?.toString() ?? '重命名失败'};
       }
       final data = resp.data is Map ? Map<String, dynamic>.from(resp.data as Map) : null;
       return {'ok': false, 'error': data?['error']?.toString() ?? '中继返回 HTTP ${resp.statusCode}'};
+    } on DioException catch (e) {
+      _checkAndTriggerForceLogout(e);
+      final msg = await _e2eErrorText(e.response?.data, signed.cmdId, fallback: '连接不到中继');
+      debugPrint('[SyncService] renameDshSession error: $msg');
+      return {'ok': false, 'error': msg};
     } catch (e) {
       _checkAndTriggerForceLogout(e);
       var msg = '连接不到中继';
@@ -2781,6 +3209,81 @@ class SyncService {
   }) async* {
     final cleanUserId = userId.trim().isEmpty ? 'guest' : userId.trim();
     final url = '$serverBaseUrl/api/chat/stream';
+    final isAgentMode = settings['agentMode'] == true;
+    final requestMessages = messages.map((m) => m.toMap()).toList();
+
+    // E2E（§8 #1 / §10.3）：只有 Agent 模式才会向桥接下 run_agent 指令，
+    // 普通模式（中继直接调 LLM）不需要也不加 e2e。
+    E2eSignedCommand? runSigned;
+    Map<String, dynamic> requestBody = {
+      'userId': cleanUserId,
+      'assistantMessageId': assistantMessageId,
+      'messages': requestMessages,
+      'settings': settings,
+      // 图片（Agent 模式附件）：中继原样下发给桥接，再由 DSH 插件的 attachments
+      // 服务换成宿主的持久引用（ImageBlock）。
+      // ⚠️ data 必须是**规范 base64** —— 宿主逐字节校验（重新编码不一致就报
+      // INVALID_IMAGE_BASE64），所以这一路只做搬运，不许中途重新编码。
+      // 只有真带了图才加这个字段：中继与桥接都按"有 images 才处理"写的。
+      if (images != null && images.isNotEmpty) 'images': images,
+    };
+    if (isAgentMode) {
+      // run_agent 的 cmd 按 §8 从现有 /api/chat/stream 请求体推导（与原中继 taskPayload 一致）。
+      String prompt = '';
+      if (requestMessages.isNotEmpty) {
+        final lastContent = requestMessages.last['content'];
+        if (lastContent is String) {
+          prompt = lastContent;
+        } else if (lastContent is List && lastContent.isNotEmpty) {
+          final first = lastContent.first;
+          if (first is Map && first['text'] != null) prompt = first['text'].toString();
+        }
+      }
+      String settingStr(String key, [String fallback = '']) {
+        final v = settings[key]?.toString() ?? '';
+        return v.isEmpty ? fallback : v;
+      }
+      final last5 = requestMessages.length > 5
+          ? requestMessages.sublist(requestMessages.length - 5)
+          : requestMessages;
+      final runCmd = <String, dynamic>{
+        'type': 'run_agent',
+        'assistantMessageId': assistantMessageId,
+        'prompt': prompt,
+        'messages': last5,
+        'sessionId': settingStr('agentSessionId'),
+        'agentWorkspace': settingStr('agentWorkspace'),
+        'harnessUrl': settingStr('agentHarnessUrl', 'http://127.0.0.1:3080'),
+        'model': settingStr('agentModel', 'deepseek-v4-flash'),
+        'reasoningEffort': settingStr('agentReasoningEffort', 'high'),
+        'permission': settingStr('agentPermission', 'workspace-write'),
+        'apiEndpoint': settingStr('apiEndpoint'),
+        'apiKey': settingStr('apiKey'),
+        'chatModel': settingStr('modelName'),
+        if (images != null && images.isNotEmpty) 'images': images,
+      };
+      try {
+        runSigned = await E2eService.instance.signCommand(runCmd);
+        requestBody = {...requestBody, 'e2e': runSigned.envelope};
+      } on E2eException catch (e) {
+        debugPrint('[E2E] run_agent 指令签名失败: ${e.code} ${e.message}');
+        yield {
+          'error': e.message,
+          // 请求根本没发出 → 一定未派发，可以安全重试
+          'errorCode': errorCodeStreamNotEstablished,
+          'done': true,
+        };
+        return;
+      } catch (e) {
+        debugPrint('[E2E] run_agent 指令签名异常: $e');
+        yield {
+          'error': '指令签名失败：$e',
+          'errorCode': errorCodeStreamNotEstablished,
+          'done': true,
+        };
+        return;
+      }
+    }
 
     Response<ResponseBody> response;
     try {
@@ -2791,18 +3294,7 @@ class SyncService {
           'base64 总长=${images == null ? 0 : images.fold<int>(0, (sum, e) => sum + ((e['data'] as String?)?.length ?? 0))}');
       response = await _dio.post<ResponseBody>(
         url,
-        data: {
-          'userId': cleanUserId,
-          'assistantMessageId': assistantMessageId,
-          'messages': messages.map((m) => m.toMap()).toList(),
-          'settings': settings,
-          // 图片（Agent 模式附件）：中继原样下发给桥接，再由 DSH 插件的 attachments
-          // 服务换成宿主的持久引用（ImageBlock）。
-          // ⚠️ data 必须是**规范 base64** —— 宿主逐字节校验（重新编码不一致就报
-          // INVALID_IMAGE_BASE64），所以这一路只做搬运，不许中途重新编码。
-          // 只有真带了图才加这个字段：中继与桥接都按"有 images 才处理"写的。
-          if (images != null && images.isNotEmpty) 'images': images,
-        },
+        data: requestBody,
         options: Options(
           responseType: ResponseType.stream,
           // SSE 是长连接：一轮 Agent 任务里，本地宿主可能要跑几分钟、中途还可能
@@ -2822,6 +3314,34 @@ class SyncService {
         ),
         cancelToken: cancelToken,
       );
+    } on DioException catch (e) {
+      // E2E（§10.3）：426 CLIENT_TOO_OLD / E2E_* 等错误体要翻成明确中文提示。
+      dynamic data = e.response?.data;
+      if (data is ResponseBody) {
+        try {
+          final raw = await utf8.decoder.bind(data.stream).join();
+          data = jsonDecode(raw);
+        } catch (_) {
+          data = null;
+        }
+      }
+      String msg = '无法连接到调度服务器: $e';
+      if (data is Map) {
+        final code = (data['code'] ?? data['e2e'] ?? '').toString();
+        final err = (data['error'] ?? '').toString();
+        if (code.isNotEmpty || err.isNotEmpty) {
+          msg = E2eService.describeE2eCode(code, err);
+        }
+      }
+      debugPrint('[SyncService] /api/chat/stream 请求失败: $msg');
+      yield {
+        'error': msg,
+        // 见 errorCodeStreamNotEstablished 的注释：这是"连都没连上"，不是"流断了"。
+        // 上层据此判定「这一轮没派发出去」，允许安全重试。
+        'errorCode': errorCodeStreamNotEstablished,
+        'done': true,
+      };
+      return;
     } catch (e) {
       yield {
         'error': '无法连接到调度服务器: $e',
@@ -2863,30 +3383,80 @@ class SyncService {
 
         if (dataStr.isNotEmpty) {
           try {
-            final parsed = jsonDecode(dataStr);
+            final parsedRaw = jsonDecode(dataStr);
+            if (parsedRaw is! Map) continue;
+            final parsed = Map<String, dynamic>.from(parsedRaw);
+            final bridgeMsg = parsed['bridgeMsg'];
             if (eventName == 'chunk') {
-              yield {
-                'content': parsed['content'] ?? '',
-                'reasoning': parsed['reasoning'] ?? '',
-                'fullContent': parsed['fullContent'],
-                'fullReasoning': parsed['fullReasoning'],
-                // 润色阶段的内容属于「回答气泡」（另一个消息框），不是在写过程消息
-                'answerMessageId': parsed['answerMessageId'],
-                'done': false,
-              };
+              if (bridgeMsg is Map) {
+                // E2E（§10.4）：桥接 agent_content 的正文增量 —— 验签通过才追加。
+                final verified = await E2eService.instance.verifyBridgeMessage(
+                  bridgeMsg,
+                  expectedCmdId: runSigned?.cmdId,
+                );
+                if (!verified.ok) {
+                  debugPrint('[E2E] 丢弃未通过验签的 chunk: ${verified.code} ${verified.error}');
+                  continue;
+                }
+                final body = verified.body!;
+                yield {
+                  'content': body['content']?.toString() ?? '',
+                  'reasoning': '',
+                  'fullContent': null,
+                  'fullReasoning': null,
+                  'answerMessageId': null,
+                  'done': false,
+                };
+              } else {
+                // 无 bridgeMsg：普通模式中继 LLM 输出，或中继自身的提示（如 Agent 离线说明），
+                // 不属于桥接输出，按原有逻辑处理（§10.4）。
+                yield {
+                  'content': parsed['content'] ?? '',
+                  'reasoning': parsed['reasoning'] ?? '',
+                  'fullContent': parsed['fullContent'],
+                  'fullReasoning': parsed['fullReasoning'],
+                  // 润色阶段的内容属于「回答气泡」（另一个消息框），不是在写过程消息
+                  'answerMessageId': parsed['answerMessageId'],
+                  'done': false,
+                };
+              }
             } else if (eventName == 'step') {
-              yield {
-                'step': parsed['step'] ?? '',
-                // detail = 完整工具参数或工具输出原文（折叠展示）
-                // kind = thinking/action/result/note；tool = 工具名；
-                // status = success/error；callId = 调用与结果的精确配对
-                'detail': parsed['detail'] ?? '',
-                'kind': parsed['kind'] ?? '',
-                'tool': parsed['tool'] ?? '',
-                'status': parsed['status'] ?? '',
-                'callId': parsed['callId'] ?? '',
-                'done': false,
-              };
+              if (bridgeMsg is Map) {
+                final verified = await E2eService.instance.verifyBridgeMessage(
+                  bridgeMsg,
+                  expectedCmdId: runSigned?.cmdId,
+                );
+                if (!verified.ok) {
+                  debugPrint('[E2E] 丢弃未通过验签的 step: ${verified.code} ${verified.error}');
+                  continue;
+                }
+                final body = verified.body!;
+                yield {
+                  'step': body['step'] ?? '',
+                  // detail = 完整工具参数或工具输出原文（折叠展示）
+                  // kind = thinking/action/result/note；tool = 工具名；
+                  // status = success/error；callId = 调用与结果的精确配对
+                  'detail': body['detail'] ?? '',
+                  'kind': body['kind'] ?? '',
+                  'tool': body['tool'] ?? '',
+                  'status': body['status'] ?? '',
+                  'callId': body['callId'] ?? '',
+                  'done': false,
+                };
+              } else if (isAgentMode) {
+                // Agent 模式下 step 只应来自桥接签名事件 —— 缺签名一律丢弃。
+                debugPrint('[E2E] 丢弃缺少签名的 step 事件（Agent 模式只采信 bridgeMsg）');
+              } else {
+                yield {
+                  'step': parsed['step'] ?? '',
+                  'detail': parsed['detail'] ?? '',
+                  'kind': parsed['kind'] ?? '',
+                  'tool': parsed['tool'] ?? '',
+                  'status': parsed['status'] ?? '',
+                  'callId': parsed['callId'] ?? '',
+                  'done': false,
+                };
+              }
             } else if (eventName == 'agent_started') {
               yield {
                 'agent_started': true,
@@ -2894,11 +3464,40 @@ class SyncService {
                 'done': false,
               };
             } else if (eventName == 'agent_finished') {
-              yield {
-                'agent_finished': true,
-                'result': parsed['result'],
-                'done': false,
-              };
+              if (bridgeMsg is Map) {
+                final verified = await E2eService.instance.verifyBridgeMessage(
+                  bridgeMsg,
+                  expectedCmdId: runSigned?.cmdId,
+                );
+                if (!verified.ok) {
+                  debugPrint('[E2E] 丢弃未通过验签的 agent_finished: ${verified.code} ${verified.error}');
+                  continue;
+                }
+                yield {
+                  'agent_finished': true,
+                  'result': _agentExecutionFromVerified(verified.body!),
+                  'done': false,
+                };
+              } else if (!isAgentMode) {
+                yield {
+                  'agent_finished': true,
+                  'result': parsed['result'],
+                  'done': false,
+                };
+              } else {
+                // Agent 阶段失败时中继自己合成的失败说明没有桥接签名：只允许 failed 结果。
+                final result = parsed['result'];
+                final status = result is Map ? (result['status'] ?? '').toString() : '';
+                if (status == 'failed') {
+                  yield {
+                    'agent_finished': true,
+                    'result': result,
+                    'done': false,
+                  };
+                } else {
+                  debugPrint('[E2E] 丢弃缺少签名的 agent_finished 事件（Agent 模式只采信 bridgeMsg）');
+                }
+              }
             } else if (eventName == 'phase') {
               yield {
                 'phase': parsed['phase'] ?? '',
@@ -2909,31 +3508,116 @@ class SyncService {
             } else if (eventName == 'approval') {
               // 宿主在本地执行时请求用户拍板（越权操作确认）。以前这条通知只走
               // socket.io，而 App 没有 socket.io 客户端 —— 所以只有宿主自己弹窗。
-              yield {
-                'approval': parsed['approval'],
-                'taskId': parsed['taskId'],
-                'done': false,
-              };
+              if (bridgeMsg is Map) {
+                final verified = await E2eService.instance.verifyBridgeMessage(
+                  bridgeMsg,
+                  expectedCmdId: runSigned?.cmdId,
+                );
+                if (!verified.ok) {
+                  debugPrint('[E2E] 丢弃未通过验签的 approval: ${verified.code} ${verified.error}');
+                  continue;
+                }
+                final body = verified.body!;
+                yield {
+                  'approval': body['approval'],
+                  'taskId': body['taskId'],
+                  'done': false,
+                };
+              } else if (isAgentMode) {
+                debugPrint('[E2E] 丢弃缺少签名的 approval 事件');
+              } else {
+                yield {
+                  'approval': parsed['approval'],
+                  'taskId': parsed['taskId'],
+                  'done': false,
+                };
+              }
             } else if (eventName == 'question') {
               // 宿主的 ask_user_question 挂起了：走插件 → 桥接 → 中继这条链路推上来。
               // 和审批一样，不能只依赖推送通道（SSE 在流就顺手带一份）。
-              yield {
-                'question': parsed['questions'],
-                'questionId': parsed['questionId'],
-                'done': false,
-              };
+              if (bridgeMsg is Map) {
+                final verified = await E2eService.instance.verifyBridgeMessage(bridgeMsg);
+                if (!verified.ok) {
+                  debugPrint('[E2E] 丢弃未通过验签的 question: ${verified.code} ${verified.error}');
+                  continue;
+                }
+                final body = verified.body!;
+                yield {
+                  'question': body['questions'],
+                  'questionId': body['questionId'],
+                  'done': false,
+                };
+              } else if (isAgentMode) {
+                debugPrint('[E2E] 丢弃缺少签名的 question 事件');
+              } else {
+                yield {
+                  'question': parsed['questions'],
+                  'questionId': parsed['questionId'],
+                  'done': false,
+                };
+              }
             } else if (eventName == 'done') {
-              yield {
-                'content': '',
-                'reasoning': '',
-                'fullContent': parsed['fullContent'],
-                'fullReasoning': parsed['fullReasoning'],
-                'agentExecution': parsed['agentExecution'],
-                'answerMessageId': parsed['answerMessageId'],
-                'answerContent': parsed['answerContent'],
-                'interrupted': parsed['interrupted'] == true,
-                'done': true,
-              };
+              if (bridgeMsg is Map) {
+                final verified = await E2eService.instance.verifyBridgeMessage(
+                  bridgeMsg,
+                  expectedCmdId: runSigned?.cmdId,
+                );
+                if (!verified.ok) {
+                  // 最终结果验签失败：不应用任何内容，明确报错。
+                  yield {
+                    'error': '电脑端最终结果验签失败：${verified.error}',
+                    'done': true,
+                  };
+                  continue;
+                }
+                final body = verified.body!;
+                yield {
+                  'content': '',
+                  'reasoning': '',
+                  // Agent 模式下最终正文以验签后的 bridgeMsg.output 为准（§10.4）
+                  'fullContent': body['output']?.toString() ?? '',
+                  'fullReasoning': parsed['fullReasoning'],
+                  'agentExecution': _agentExecutionFromVerified(body),
+                  'answerMessageId': parsed['answerMessageId'],
+                  'answerContent': parsed['answerContent'],
+                  'interrupted': parsed['interrupted'] == true,
+                  'done': true,
+                };
+              } else if (isAgentMode) {
+                final exec = parsed['agentExecution'];
+                final status = exec is Map ? (exec['status'] ?? '').toString() : '';
+                if (status == 'failed') {
+                  // 中继自身的失败/离线提示（例如「本地 Agent 未在线」），不是 Agent 成功结果
+                  yield {
+                    'content': '',
+                    'reasoning': '',
+                    'fullContent': parsed['fullContent'],
+                    'fullReasoning': parsed['fullReasoning'],
+                    'agentExecution': parsed['agentExecution'],
+                    'answerMessageId': parsed['answerMessageId'],
+                    'answerContent': parsed['answerContent'],
+                    'interrupted': parsed['interrupted'] == true,
+                    'done': true,
+                  };
+                } else {
+                  yield {
+                    'error': '电脑端结果缺少签名（bridgeMsg），已拒绝采信',
+                    'done': true,
+                  };
+                }
+              } else {
+                yield {
+                  'content': '',
+                  'reasoning': '',
+                  'fullContent': parsed['fullContent'],
+                  'fullReasoning': parsed['fullReasoning'],
+                  'agentExecution': parsed['agentExecution'],
+                  'answerMessageId': parsed['answerMessageId'],
+                  'answerContent': parsed['answerContent'],
+                  'interrupted': parsed['interrupted'] == true,
+                  'done': true,
+                };
+              }
             } else if (eventName == 'error') {
               yield {
                 'error': parsed['error'] ?? '生成中断',

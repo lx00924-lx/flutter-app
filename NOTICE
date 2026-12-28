@@ -59,3 +59,22 @@ https://github.com/lx00924-lx/flutter-app
   https://pub.dev/packages/home_widget/license
   ⚠️ BSD-3 还禁止在未获书面许可时用作者名义为衍生作品背书 —— 本项目仅为
   使用者，未获此类许可，相关表述中不得暗示原作者为本项目背书。
+
+* cryptography（Dart/Flutter 包，用于 App ↔ 桥接端到端签名 E2E 的 Ed25519 签名/验签）
+  Copyright (c) 2019-2020 Gohilla / dint.dev（pub.dev 认证发布者）
+  依 Apache License 2.0 授权，许可全文：https://www.apache.org/licenses/LICENSE-2.0
+  本项目未修改该包源码（仅作为依赖原样分发）。
+
+* cryptography 的传递依赖（均为 Dart 官方维护的 pub 包，依 BSD 3-Clause 授权）：
+  - collection    Copyright 2015, the Dart project authors.
+  - crypto        Copyright 2015, the Dart project authors.
+  - ffi           Copyright 2019, the Dart project authors.
+  - meta          Copyright 2016, the Dart project authors.
+  - typed_data    Copyright 2015, the Dart project authors.
+  该许可要求在源码与二进制形式的分发中保留上述版权声明、条件列表与免责声明。
+  许可全文随包分发，亦可在 pub.dev 查看：
+  https://pub.dev/packages/collection/license
+  https://pub.dev/packages/crypto/license
+  https://pub.dev/packages/ffi/license
+  https://pub.dev/packages/meta/license
+  https://pub.dev/packages/typed_data/license

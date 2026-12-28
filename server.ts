@@ -557,6 +557,26 @@ const getDb = (): DatabaseSync => {
       data       TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     );
+
+    -- 文件互传（#69，2026-12-29）
+    -- 独立于聊天消息的收件箱：文件本体在 messages_data/file_transfers/<user>/<stored_name>，
+    -- 原始文件名只做展示/下载头（file_name），存储名一律服务端随机 hex（stored_name）。
+    -- status：uploading（分片在 .tmp/<id>/ 里，不可下载）→ ready（合并完成，可下载）。
+    -- 保留期 90 天与聊天媒体共用清理；删记录时先删物理文件再删行，不留孤儿。
+    CREATE TABLE IF NOT EXISTS file_transfers (
+      id            TEXT PRIMARY KEY,
+      user_id       TEXT NOT NULL,
+      file_name     TEXT NOT NULL,
+      size          INTEGER NOT NULL,
+      mime          TEXT NOT NULL DEFAULT 'application/octet-stream',
+      sha256        TEXT,
+      stored_name   TEXT NOT NULL,
+      status        TEXT NOT NULL DEFAULT 'uploading',
+      created_at    INTEGER NOT NULL,
+      uploaded_at   INTEGER,
+      source_device TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_file_transfers_user ON file_transfers(user_id, created_at DESC, id DESC);
   `);
   // 老库补 rev 列（2026-12-16）。守卫理由同下面的 lyrics / cover_state：
   // SQLite 没有 ADD COLUMN IF NOT EXISTS，已有的老库不能重复 ALTER。
@@ -1217,6 +1237,13 @@ const MESSAGE_RETENTION_DAYS = Number((process.env.MESSAGE_RETENTION_DAYS ?? "18
 const MEDIA_RETENTION_DAYS = Number((process.env.MEDIA_RETENTION_DAYS ?? "90").trim());
 /** 清理巡检间隔（6 小时）；首次在启动 60 秒后跑，避免和启动流程抢 IO。 */
 const RETENTION_SWEEP_MS = 6 * 60 * 60 * 1000;
+/**
+ * 首次巡检延迟（默认 60 秒）。可用环境变量 `RETENTION_SWEEP_INITIAL_DELAY_MS` 覆盖 ——
+ * 只给隔离冒烟测试用（临时 cwd + 临时端口，不想真等 60 秒）；生产别改，保持默认。
+ */
+const RETENTION_SWEEP_INITIAL_DELAY_MS = Number(process.env.RETENTION_SWEEP_INITIAL_DELAY_MS) > 0
+  ? Number(process.env.RETENTION_SWEEP_INITIAL_DELAY_MS)
+  : 60_000;
 
 // ==================== #17 跨端原图（内容寻址） ====================
 //
@@ -1336,6 +1363,403 @@ const userReferencesMediaId = (userId: string, mediaId: string): boolean => {
   return false;
 };
 
+// ==================== #69 文件互传（2026-12-29） ====================
+//
+// 设计口径（用户 2026-12-29 拍板，改之前先读这里）：
+//   · 独立功能（类 QQ「我的电脑」）：文件存服务器，**不经过模型、不进聊天消息列表、
+//     不发给 agent**；记录只存在 file_transfers 表里，App 端单独展示。
+//   · 单文件上限 10 GB；分片流式上传（PUT 原始二进制，每片固定 8 MiB，支持断点续传 /
+//     幂等重传），下载流式 + HTTP Range。旧的 100 MB multer/base64 上传接口保留不动。
+//   · 目录：正式文件 `messages_data/file_transfers/<safeUserId>/<storedName>`；
+//     临时分片 `messages_data/file_transfers/.tmp/<uploadId>/<index>.part`。
+//     存储名一律用服务端随机 hex，**绝不用客户端文件名/路径拼路径**；原始文件名只进库，
+//     用于展示和下载响应头（RFC 5987 编码）。uploadId 与 transferId 是同一个 32 位 hex。
+//   · 保留期与聊天媒体共用 90 天口径：优先 FILE_TRANSFER_RETENTION_DAYS，未设置则跟
+//     MEDIA_RETENTION_DAYS（默认 90；0 = 永久）。到期清理与用户删除都是「先删物理文件、
+//     再删库行」；启动后首次巡检另做一次孤儿扫描（只认本功能自己的随机 hex 文件名）。
+//   · 所有接口都走 verifyUserIdentity + SQL 带 user_id 过滤，跨账号一律 404。
+const FILE_TRANSFERS_DIR = path.join(DATA_DIR, "file_transfers");
+const FILE_TRANSFERS_TMP_DIR = path.join(FILE_TRANSFERS_DIR, ".tmp");
+const FILE_TRANSFER_MAX_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB（10737418240）
+const FILE_TRANSFER_CHUNK_SIZE = 8 * 1024 * 1024; // 8 MiB（固定；init 返回给客户端，文档写死）
+const FILE_TRANSFER_UPLOAD_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 天仍未完成的上传作废
+const FILE_TRANSFER_ORPHAN_GRACE_MS = 60 * 60 * 1000; // 孤儿文件宽限 1 小时（防误删正在合并的新文件）
+const FILE_TRANSFER_ID_RE = /^[0-9a-f]{32}$/;
+const FILE_TRANSFER_SHA256_RE = /^[0-9a-f]{64}$/i;
+const FILE_TRANSFER_MIME_RE = /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/;
+/** 文件互传保留期：优先 FILE_TRANSFER_RETENTION_DAYS，否则沿用媒体保留期（默认 90 天）。 */
+const FILE_TRANSFER_RETENTION_DAYS = (() => {
+  const raw = (process.env.FILE_TRANSFER_RETENTION_DAYS ?? "").trim();
+  if (raw !== "") return Number(raw);
+  return Number.isFinite(MEDIA_RETENTION_DAYS) ? MEDIA_RETENTION_DAYS : 90;
+})();
+/** 正在合并的 uploadId（同一 uploadId 不允许并发 complete）。 */
+const fileTransferCompleting = new Set<string>();
+/** 每个 uploadId 当前正在写入的分片请求数（合并前必须等它们结束）。 */
+const fileTransferActiveChunks = new Map<string, number>();
+
+/** 账号目录名：只保留 [A-Za-z0-9_-]（去掉点号，`..` 变 `__`，不可能穿越）。 */
+function fileTransferUserKey(userId: string): string {
+  const safe = String(userId || "").replace(/[^A-Za-z0-9_-]/g, "_");
+  return safe || "_";
+}
+
+/** 该账号的正式文件目录（默认按需创建；解析后必须仍在 FILE_TRANSFERS_DIR 内）。 */
+function fileTransferUserDir(userId: string, create = true): string {
+  const dir = path.join(FILE_TRANSFERS_DIR, fileTransferUserKey(userId));
+  const root = path.resolve(FILE_TRANSFERS_DIR) + path.sep;
+  if (!path.resolve(dir).startsWith(root)) throw new Error("invalid file transfer dir");
+  if (create) fsSync.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** 某个上传任务的临时分片目录（uploadId 必须先过 hex 校验，防路径穿越）。 */
+function fileTransferTmpDir(uploadId: string): string {
+  if (!FILE_TRANSFER_ID_RE.test(String(uploadId || ""))) throw new Error("invalid uploadId");
+  return path.join(FILE_TRANSFERS_TMP_DIR, uploadId);
+}
+
+function fileTransferChunkPath(uploadId: string, index: number): string {
+  if (!Number.isSafeInteger(index) || index < 0) throw new Error("invalid chunk index");
+  return path.join(fileTransferTmpDir(uploadId), `${index}.part`);
+}
+
+/** 正式文件的绝对路径（stored_name 必须是 32 位 hex，且解析后仍在账号目录内）。 */
+function fileTransferStoredPath(userId: string, storedName: string, createDir = true): string {
+  if (!FILE_TRANSFER_ID_RE.test(String(storedName || ""))) throw new Error("invalid storedName");
+  const dir = fileTransferUserDir(userId, createDir);
+  const full = path.join(dir, storedName);
+  const root = path.resolve(dir) + path.sep;
+  if (!path.resolve(full).startsWith(root)) throw new Error("invalid stored path");
+  return full;
+}
+
+function fileTransferChunkCount(size: number): number {
+  return Math.max(1, Math.ceil(size / FILE_TRANSFER_CHUNK_SIZE));
+}
+
+/** 第 index 片应有的字节数：除最后一片外都是 chunkSize，最后一片是余数。 */
+function fileTransferExpectedChunkBytes(size: number, index: number): number {
+  const total = fileTransferChunkCount(size);
+  if (index < total - 1) return FILE_TRANSFER_CHUNK_SIZE;
+  return size - (total - 1) * FILE_TRANSFER_CHUNK_SIZE;
+}
+
+/**
+ * 清洗客户端传来的文件名：只取最后一段（同时认 / 和 \）、去控制字符、限长。
+ * 结果只用于展示与下载头，**绝不参与存储路径**；清洗后为空/./.. 返回空串（调用方回 400）。
+ */
+function sanitizeTransferFileName(raw: any): string {
+  let name = String(raw ?? "");
+  const parts = name.split(/[\\/]/);
+  name = parts[parts.length - 1] ?? "";
+  name = name.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  if (!name || name === "." || name === "..") return "";
+  const chars = Array.from(name);
+  if (chars.length > 200) name = chars.slice(0, 200).join("");
+  return name;
+}
+
+/** MIME 只认 `type/subtype`（去掉 `; charset=...` 参数），非法一律回落 octet-stream（防响应头注入）。 */
+function sanitizeTransferMime(raw: any): string {
+  const s = String(raw ?? "").split(";")[0].trim().toLowerCase();
+  if (s && s.length <= 127 && FILE_TRANSFER_MIME_RE.test(s)) return s;
+  return "application/octet-stream";
+}
+
+/** RFC 5987 编码（filename*=UTF-8''...）。 */
+function encodeRfc5987(value: string): string {
+  return encodeURIComponent(value).replace(/['()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+/** Content-Disposition：ASCII 兜底 filename + RFC 5987 filename*（中文/引号/换行都安全）。 */
+function contentDispositionFor(fileName: string): string {
+  const raw = String(fileName || "download");
+  let encoded = "";
+  try {
+    encoded = encodeRfc5987(raw);
+  } catch {
+    encoded = encodeRfc5987(raw.replace(/[\uD800-\uDFFF]/g, "_"));
+  }
+  const ascii = raw.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_").slice(0, 150) || "download";
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}
+
+/** 磁盘剩余空间粗检：拿不到容量（平台/文件系统不支持 statfs）时放行，不误伤上传。 */
+async function fileTransferHasDiskSpace(dir: string, neededBytes: number): Promise<boolean> {
+  try {
+    const st: any = await (fs as any).statfs(dir);
+    const free = Number(st?.bavail ?? st?.bfree ?? 0) * Number(st?.bsize ?? 0);
+    if (!Number.isFinite(free) || free <= 0) return true;
+    return free >= neededBytes;
+  } catch {
+    return true;
+  }
+}
+
+function fileTransferRowForUser(id: string, userId: string): any | null {
+  if (!FILE_TRANSFER_ID_RE.test(String(id || "")) || !userId) return null;
+  try {
+    const row = getDb()
+      .prepare("SELECT * FROM file_transfers WHERE id = ? AND user_id = ?")
+      .get(id, userId) as any;
+    return row ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** 库行 → 给客户端的形状（不含 stored_name 等服务器内部字段）。 */
+function publicFileTransfer(row: any): any {
+  const ready = row?.status === "ready";
+  return {
+    id: row.id,
+    fileName: row.file_name,
+    size: Number(row.size),
+    mime: row.mime || "application/octet-stream",
+    status: row.status,
+    sha256: row.sha256 || null,
+    sourceDevice: row.source_device || null,
+    createdAt: Number(row.created_at),
+    uploadedAt: row.uploaded_at == null ? null : Number(row.uploaded_at),
+    downloadUrl: ready ? `/api/files/transfers/${row.id}/download` : null,
+  };
+}
+
+/** 扫临时分片目录：哪些序号已收且大小正好符合预期、哪些缺失/损坏。 */
+async function fileTransferReceivedChunks(row: any): Promise<{
+  received: number[];
+  missing: number[];
+  corrupt: number[];
+  receivedBytes: number;
+}> {
+  const size = Number(row.size);
+  const total = fileTransferChunkCount(size);
+  const dir = fileTransferTmpDir(row.id);
+  const entries = await fs.readdir(dir).catch(() => [] as string[]);
+  const sizes = new Map<number, number>();
+  for (const name of entries) {
+    const m = /^(\d+)\.part$/.exec(name);
+    if (!m) continue;
+    const idx = Number(m[1]);
+    if (!Number.isSafeInteger(idx) || idx < 0 || idx >= total) continue;
+    try {
+      const st = await fs.stat(path.join(dir, name));
+      if (st.isFile()) sizes.set(idx, st.size);
+    } catch {
+      /* 单个分片读不到就当没收到 */
+    }
+  }
+  const received: number[] = [];
+  const missing: number[] = [];
+  const corrupt: number[] = [];
+  let receivedBytes = 0;
+  for (let i = 0; i < total; i++) {
+    const expected = fileTransferExpectedChunkBytes(size, i);
+    if (sizes.get(i) === expected) {
+      received.push(i);
+      receivedBytes += expected;
+    } else {
+      if (sizes.has(i)) corrupt.push(i);
+      missing.push(i);
+    }
+  }
+  return { received, missing, corrupt, receivedBytes };
+}
+
+/**
+ * 删除一条记录对应的物理文件（临时分片目录 + 正式文件 + 合并残片）。
+ * 先物理后库行：任何一步抛错都保留库行，下次重试仍能定位到文件，不留孤儿。
+ */
+async function removeFileTransferData(row: any): Promise<void> {
+  if (FILE_TRANSFER_ID_RE.test(String(row?.id || ""))) {
+    await fs.rm(fileTransferTmpDir(row.id), { recursive: true, force: true });
+  }
+  const storedName = String(row?.stored_name || "");
+  if (!FILE_TRANSFER_ID_RE.test(storedName)) return; // 记录异常：没有可安全删除的正式文件
+  const full = fileTransferStoredPath(row.user_id, storedName, false);
+  try {
+    await fs.unlink(full);
+  } catch (err: any) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  await fs.unlink(`${full}.assembling`).catch(() => {});
+}
+
+/**
+ * 把分片顺序流式合并到 assemblingPath（不整份读进内存），边写边算 sha256。
+ * 成功时返回 {sha256, size} 并**保留** assemblingPath（由调用方校验 hash 后再 rename 到正式名）；
+ * 失败时自己删掉 assemblingPath，分片保持原样（客户端可重传坏片后再次 complete）。
+ */
+async function assembleFileTransfer(row: any, assemblingPath: string): Promise<{ sha256: string; size: number }> {
+  const size = Number(row.size);
+  const total = fileTransferChunkCount(size);
+  const hash = createHash("sha256");
+  let written = 0;
+  let outErr: any = null;
+  const out = fsSync.createWriteStream(assemblingPath, { flags: "w" });
+  out.on("error", (e) => { outErr = e; });
+  const waitDrain = () =>
+    new Promise<void>((resolve, reject) => {
+      const onDrain = () => { cleanup(); resolve(); };
+      const onErr = (e: any) => { cleanup(); reject(e); };
+      const cleanup = () => { out.off("drain", onDrain); out.off("error", onErr); };
+      out.once("drain", onDrain);
+      out.once("error", onErr);
+    });
+  try {
+    for (let i = 0; i < total; i++) {
+      const rs = fsSync.createReadStream(fileTransferChunkPath(row.id, i));
+      for await (const chunk of rs) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as any);
+        written += buf.length;
+        if (written > size) throw Object.assign(new Error("合并后大小超过记录值"), { code: "SIZE_MISMATCH" });
+        if (outErr) throw outErr;
+        hash.update(buf);
+        if (!out.write(buf)) await waitDrain();
+      }
+    }
+    if (outErr) throw outErr;
+    if (written !== size) throw Object.assign(new Error("合并后大小与记录不一致"), { code: "SIZE_MISMATCH" });
+    await new Promise<void>((resolve, reject) => {
+      out.once("error", reject);
+      out.end(() => resolve());
+    });
+    return { sha256: hash.digest("hex"), size: written };
+  } catch (err) {
+    try { out.destroy(); } catch { /* ignore */ }
+    await fs.unlink(assemblingPath).catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * 文件互传巡检（由 retentionSweep 调用：启动后首次 + 每 6 小时）：
+ *   1) 超过保留期的 ready 记录：先删文件再删库行（失败留到下次重试）；
+ *   2) 超过 7 天未完成的 uploading 记录：删临时分片 + 记录；
+ *   3) 孤儿扫描：.tmp 下没有 uploading 记录的目录、账号目录里没有库行引用的
+ *      hex 文件 / .assembling 残片（超过 1 小时宽限才删）。只认 32 位 hex 文件名，
+ *      **不碰别的功能目录**，也不碰账号目录里非 hex 命名的文件。
+ */
+const sweepFileTransfers = async (): Promise<void> => {
+  const dayMs = 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  let db: DatabaseSync;
+  try {
+    db = getDb();
+  } catch (err: any) {
+    console.error("[FileTransfer] 打开数据库失败:", err?.message ?? err);
+    return;
+  }
+
+  // 1) 保留期到期：记录 + 物理文件一起清
+  if (Number.isFinite(FILE_TRANSFER_RETENTION_DAYS) && FILE_TRANSFER_RETENTION_DAYS > 0) {
+    const cutoff = now - FILE_TRANSFER_RETENTION_DAYS * dayMs;
+    try {
+      const expired = db
+        .prepare("SELECT * FROM file_transfers WHERE status = 'ready' AND COALESCE(uploaded_at, created_at) < ?")
+        .all(cutoff) as any[];
+      let removed = 0;
+      for (const row of expired) {
+        try {
+          await removeFileTransferData(row);
+          db.prepare("DELETE FROM file_transfers WHERE id = ?").run(row.id);
+          removed++;
+        } catch (err: any) {
+          console.warn(`[FileTransfer] 过期记录 ${row.id} 清理失败（下次巡检重试）:`, err?.message ?? err);
+        }
+      }
+      if (removed > 0) {
+        console.log(`[Retention] 已清理 ${removed} 条超过 ${FILE_TRANSFER_RETENTION_DAYS} 天的文件互传（记录+文件）`);
+      }
+    } catch (err: any) {
+      console.error("[Retention] 文件互传清理失败:", err?.message ?? err);
+    }
+  }
+
+  // 2) 超时未完成的上传：临时分片 + 记录一起清
+  try {
+    const staleUploads = db
+      .prepare("SELECT * FROM file_transfers WHERE status = 'uploading' AND created_at < ?")
+      .all(now - FILE_TRANSFER_UPLOAD_TTL_MS) as any[];
+    let removedStale = 0;
+    for (const row of staleUploads) {
+      try {
+        if (FILE_TRANSFER_ID_RE.test(String(row.id || ""))) {
+          await fs.rm(fileTransferTmpDir(row.id), { recursive: true, force: true });
+        }
+        db.prepare("DELETE FROM file_transfers WHERE id = ?").run(row.id);
+        removedStale++;
+      } catch (err: any) {
+        console.warn(`[FileTransfer] 超时上传 ${row.id} 清理失败:`, err?.message ?? err);
+      }
+    }
+    if (removedStale > 0) {
+      console.log(`[FileTransfer] 已清理 ${removedStale} 个超时未完成的上传（临时分片+记录）`);
+    }
+  } catch (err: any) {
+    console.error("[FileTransfer] 超时上传清理失败:", err?.message ?? err);
+  }
+
+  // 3) 孤儿扫描：磁盘上有、库里没有的正式文件/临时目录
+  try {
+    const uploadingIds = new Set(
+      (db.prepare("SELECT id FROM file_transfers WHERE status = 'uploading'").all() as any[]).map((r) => String(r.id)),
+    );
+    const referencedNames = new Set(
+      (db.prepare("SELECT stored_name FROM file_transfers").all() as any[]).map((r) => String(r.stored_name)),
+    );
+    let orphansRemoved = 0;
+
+    // 3a) .tmp 下没有 uploading 记录的目录
+    const tmpEntries = await fs.readdir(FILE_TRANSFERS_TMP_DIR, { withFileTypes: true }).catch(() => [] as any[]);
+    for (const ent of tmpEntries) {
+      if (!ent.isDirectory()) continue;
+      const name = String(ent.name || "");
+      if (!FILE_TRANSFER_ID_RE.test(name)) continue;
+      if (uploadingIds.has(name)) continue;
+      try {
+        const full = path.join(FILE_TRANSFERS_TMP_DIR, name);
+        const stat = await fs.stat(full);
+        if (now - stat.mtimeMs < FILE_TRANSFER_ORPHAN_GRACE_MS) continue;
+        await fs.rm(full, { recursive: true, force: true });
+        orphansRemoved++;
+      } catch {
+        /* 单个目录失败不影响整体 */
+      }
+    }
+
+    // 3b) 账号目录里没有库行引用的正式文件 / .assembling 残片
+    const userDirs = await fs.readdir(FILE_TRANSFERS_DIR, { withFileTypes: true }).catch(() => [] as any[]);
+    for (const ent of userDirs) {
+      if (!ent.isDirectory() || ent.name === ".tmp") continue;
+      const dirPath = path.join(FILE_TRANSFERS_DIR, ent.name);
+      const files = await fs.readdir(dirPath).catch(() => [] as string[]);
+      for (const fname of files) {
+        const isAssembling = fname.endsWith(".assembling");
+        const base = isAssembling ? fname.slice(0, -".assembling".length) : fname;
+        if (!FILE_TRANSFER_ID_RE.test(base)) continue; // 只认自己的随机 hex 文件，别的文件一律不碰
+        if (!isAssembling && referencedNames.has(base)) continue;
+        try {
+          const full = path.join(dirPath, fname);
+          const stat = await fs.stat(full);
+          if (!stat.isFile()) continue;
+          if (now - stat.mtimeMs < FILE_TRANSFER_ORPHAN_GRACE_MS) continue;
+          await fs.unlink(full);
+          orphansRemoved++;
+        } catch {
+          /* 单个文件失败不影响整体 */
+        }
+      }
+    }
+    if (orphansRemoved > 0) {
+      console.log(`[FileTransfer] 已清理 ${orphansRemoved} 个孤儿文件/临时目录`);
+    }
+  } catch (err: any) {
+    console.error("[FileTransfer] 孤儿扫描失败:", err?.message ?? err);
+  }
+};
+
 const retentionSweep = async (): Promise<void> => {
   const dayMs = 24 * 60 * 60 * 1000;
 
@@ -1395,16 +1819,21 @@ const retentionSweep = async (): Promise<void> => {
       console.error("[Retention] 媒体清理失败:", err?.message ?? err);
     }
   }
+
+  // 3) 文件互传（#69）：保留期到期清记录+物理文件、超时未完成的临时分片、孤儿文件扫描
+  await sweepFileTransfers();
 };
 
 /** 启动保留期巡检：60 秒后跑一次，之后每 6 小时一次。 */
 const startRetentionSweeper = (): void => {
   const msgDays = Number.isFinite(MESSAGE_RETENTION_DAYS) ? MESSAGE_RETENTION_DAYS : 180;
   const mediaDays = Number.isFinite(MEDIA_RETENTION_DAYS) ? MEDIA_RETENTION_DAYS : 90;
+  const ftDays = Number.isFinite(FILE_TRANSFER_RETENTION_DAYS) ? FILE_TRANSFER_RETENTION_DAYS : 90;
   console.log(
     `[Retention] 数据保留期：消息 ${msgDays > 0 ? `${msgDays} 天` : "永久"} / ` +
-      `媒体 ${mediaDays > 0 ? `${mediaDays} 天` : "永久"}` +
-      `（可用 MESSAGE_RETENTION_DAYS / MEDIA_RETENTION_DAYS 调整，0 = 永久）`,
+      `媒体 ${mediaDays > 0 ? `${mediaDays} 天` : "永久"} / ` +
+      `文件互传 ${ftDays > 0 ? `${ftDays} 天` : "永久"}` +
+      `（可用 MESSAGE_RETENTION_DAYS / MEDIA_RETENTION_DAYS / FILE_TRANSFER_RETENTION_DAYS 调整，0 = 永久）`,
   );
   setTimeout(() => {
     // 2026-11-23：dry-run 验过了（引用 3 个 / 候选 4 个孤儿 / 跳过最近新增 0 个，
@@ -1412,10 +1841,10 @@ const startRetentionSweeper = (): void => {
     // 判据：只在启动 60 秒后跑一次，不会周期性删；`skippedRecent` 仍会放过刚上传的，
     // 防止「用户刚换完图、设置还没推上来」这个窗口期内把新图删掉。
     void runSettingsMediaCleanup(false);
-  }, 60_000);
+  }, RETENTION_SWEEP_INITIAL_DELAY_MS);
   setTimeout(() => {
     void retentionSweep();
-  }, 60_000);
+  }, RETENTION_SWEEP_INITIAL_DELAY_MS);
   setInterval(() => {
     void retentionSweep();
   }, RETENTION_SWEEP_MS);
@@ -2496,7 +2925,7 @@ interface ConnectedAgent {
 
 const connectedAgents = new Map<string, ConnectedAgent>();
 const pendingAgentTasks = new Map<string, {
-  resolve: (value: { success: boolean; output: string; steps: string[] }) => void;
+  resolve: (value: { success: boolean; output: string; steps: string[]; bridgeMsg?: any }) => void;
   reject: (reason: any) => void;
   timeoutId: NodeJS.Timeout;
   /** 收到任务进展/心跳时重置“无进展”计时（长任务不应按总耗时判死）。 */
@@ -2617,7 +3046,8 @@ async function runServerSideGeneration({
   messages,
   settings,
   images,
-  io
+  io,
+  e2e
 }: {
   userId: string;
   assistantMessageId: string;
@@ -2626,6 +3056,8 @@ async function runServerSideGeneration({
   /** App 附件图片（{data, mediaType, name?}）。原样下发给桥接，由插件换成宿主的持久引用。 */
   images?: any[];
   io: Server;
+  /** App 的 E2E 命令信封（agentMode=true 时必填；中继原样转发给桥接验签） */
+  e2e?: any;
 }) {
   const genKey = `${userId}_${assistantMessageId}`;
   if (activeGenerations.has(genKey)) {
@@ -2676,6 +3108,8 @@ async function runServerSideGeneration({
   // （保留已生成的内容与执行结果），放在 try 内会取不到作用域。
   const isAgentMode = settings?.agentMode === true;
   let agentExecutionResult: { status: 'completed' | 'failed'; steps: string[]; rawOutput?: string; timestamp?: string } | null = null;
+  // 桥接签名的 agent_result 原始消息（App 验签用；随 SSE / 推送事件原样透传）
+  let agentResultMsg: any = null;
   /** Agent 阶段是否失败：失败时不再继续生成（绝不能拿主模型替 Agent 作答）。 */
   let agentStageFailed = false;
   let accumulatedContent = "";
@@ -2771,7 +3205,7 @@ async function runServerSideGeneration({
       });
 
       try {
-        const taskPromise = new Promise<{ success: boolean; output: string; steps: string[] }>((resolve, reject) => {
+        const taskPromise = new Promise<{ success: boolean; output: string; steps: string[]; bridgeMsg?: any }>((resolve, reject) => {
           /**
            * 任务超时：**正在等用户确认时不算超时**。
            *
@@ -2837,7 +3271,7 @@ async function runServerSideGeneration({
           sessionId = userAssignedSid;
         }
 
-        const taskPayload = {
+        const taskPayload = e2eAttachCommand({
           type: "run_agent",
           taskId,
           sessionId,
@@ -2857,7 +3291,7 @@ async function runServerSideGeneration({
           apiEndpoint: settings?.apiEndpoint || "",
           apiKey: settings?.apiKey || "",
           chatModel: settings?.modelName || ""
-        };
+        }, e2e);
 
         // 在派发动作之前登记消息 id。即使紧接着 send / resolver / queue 失败也保留记录，
         // 让客户端按“可能已经送达”处理，避免因回程错误而把有副作用的任务跑第二遍。
@@ -2875,6 +3309,7 @@ async function runServerSideGeneration({
         }
 
         const taskResult = await taskPromise;
+        agentResultMsg = taskResult.bridgeMsg || null;
         agentExecutionResult = {
           status: taskResult.success ? 'completed' : 'failed',
           steps: taskResult.steps && taskResult.steps.length > 0 ? taskResult.steps : ['本地执行完成'],
@@ -2885,12 +3320,14 @@ async function runServerSideGeneration({
         io.to(`user_${userId}`).emit("agent_task_finished", {
           messageId: assistantMessageId,
           taskId,
-          result: agentExecutionResult
+          result: agentExecutionResult,
+          bridgeMsg: agentResultMsg,
         });
         generationEvents.emit(`task_finished_${assistantMessageId}`, {
           messageId: assistantMessageId,
           taskId,
-          result: agentExecutionResult
+          result: agentExecutionResult,
+          bridgeMsg: agentResultMsg,
         });
 
         // Construct Stage 2 augmented prompt for the App's target model
@@ -2952,6 +3389,7 @@ async function runServerSideGeneration({
         content: notice,
         isAgentMode: true,
         agentExecution: agentExecutionResult,
+        bridgeMsg: agentResultMsg,
       });
       genState.status = 'completed';
       genState.content = notice;
@@ -3005,6 +3443,7 @@ async function runServerSideGeneration({
         content: notice,
         isAgentMode: true,
         agentExecution: agentExecutionResult,
+        bridgeMsg: agentResultMsg,
       });
       genState.status = 'completed';
       genState.content = notice;
@@ -3247,6 +3686,7 @@ async function runServerSideGeneration({
       reasoningContent: processReasoning,
       isAgentMode: isAgentMode || false,
       agentExecution: agentExecutionResult,
+      ...(agentResultMsg ? { bridgeMsg: agentResultMsg } : {}),
     };
     io.to(`user_${userId}`).emit("chat_completed", completedPayload);
     generationEvents.emit(`completed_${assistantMessageId}`, completedPayload);
@@ -3290,7 +3730,8 @@ async function runServerSideGeneration({
         reasoningContent: interruptedMessage.reasoningContent,
         interrupted: true,
         isAgentMode: isAgentMode || false,
-        agentExecution: agentExecutionResult
+        agentExecution: agentExecutionResult,
+        ...(agentResultMsg ? { bridgeMsg: agentResultMsg } : {}),
       });
       console.log(`[Server Background Gen] 已被用户打断，保留内容 ${keepContent.length} 字 (${assistantMessageId})`);
       return;
@@ -3332,6 +3773,9 @@ async function ensureDirs() {
     await fs.mkdir(UPLOADS_DIR, { recursive: true });
     // 曲库根目录（各用户子目录在首次上传/列流时按需建）
     await fs.mkdir(MUSIC_DIR, { recursive: true });
+    // #69 文件互传根目录与临时分片目录（正式文件按账号建子目录，首次上传时按需建）
+    await fs.mkdir(FILE_TRANSFERS_DIR, { recursive: true });
+    await fs.mkdir(FILE_TRANSFERS_TMP_DIR, { recursive: true });
     // 清掉上次异常退出留下的半截上传（.tmp 里的 *.part 没有对应库行，纯垃圾）
     try {
       const tmpDir = path.join(MUSIC_DIR, ".tmp");
@@ -3830,6 +4274,695 @@ function startWeatherBackgroundRefresh(): void {
   // 不要因为这个定时器把测试 / 短命进程挂住
   try { timer.unref?.(); } catch { /* ignore */ }
 }
+
+/**
+ * #69 文件互传路由（2026-12-29）。
+ *
+ * 全部接口都走 verifyUserIdentity：userId 只是「声明身份」，真正凭证是
+ * x-client-session-id（必须与该账号槽位严格匹配）；SQL 一律带 user_id 过滤，
+ * 跨账号拿 id 来查/删/下都只会得到 404。
+ *
+ * 接口清单（详见 docs/file-transfer-api.md）：
+ *   POST   /api/files/transfers/upload/init              初始化上传
+ *   PUT    /api/files/transfers/upload/:uploadId/chunk/:index  上传一片（原始二进制流）
+ *   GET    /api/files/transfers/upload/:uploadId         查询已收/缺失分片（断点续传）
+ *   POST   /api/files/transfers/upload/:uploadId/complete 校验并合并为正式文件
+ *   GET    /api/files/transfers                          列表（limit / before 分页）
+ *   GET    /api/files/transfers/:id/download             流式下载（Range / 206）
+ *   DELETE /api/files/transfers/:id                      删记录 + 物理文件
+ *   DELETE /api/files/transfers                          清空本人全部记录 + 物理文件
+ *
+ * 变更广播：`io.to(user_<id>).emit("file_transfers_updated", { action, transferId?, status?, at })`
+ * 会被 startServer 里的包装层镜像到 /ws/app（该账号所有在线设备）；事件不带文件内容/路径。
+ */
+function registerFileTransferRoutes(app: any, io: any): void {
+  const claimedUserIdOf = (req: any): string =>
+    String(req.headers["x-user-id"] || req.query?.userId || req.body?.userId || "").trim();
+
+  const notifyTransfersUpdated = (userId: string, payload: any) => {
+    try {
+      io.to(`user_${userId}`).emit("file_transfers_updated", { ...payload, at: Date.now() });
+    } catch (err: any) {
+      console.warn("[FileTransfer] 广播失败:", err?.message ?? err);
+    }
+  };
+
+  // ── 初始化上传 ──────────────────────────────────────────────
+  app.post("/api/files/transfers/upload/init", async (req: any, res: any) => {
+    const userId = claimedUserIdOf(req);
+    if (!(await verifyUserIdentity(req, res, userId, "初始化文件互传上传"))) return;
+    const body = req.body || {};
+    const fileName = sanitizeTransferFileName(body.fileName);
+    if (!fileName) {
+      return res.status(400).json({ error: "缺少有效的文件名", code: "INVALID_FILE_NAME" });
+    }
+    const size = typeof body.size === "number" ? body.size : Number(body.size);
+    if (!Number.isSafeInteger(size) || size < 1) {
+      return res.status(400).json({ error: "文件大小无效（需为 1 字节以上的整数）", code: "INVALID_SIZE" });
+    }
+    if (size > FILE_TRANSFER_MAX_BYTES) {
+      return res.status(413).json({
+        error: `单文件最大 ${FILE_TRANSFER_MAX_BYTES / (1024 * 1024 * 1024)} GB`,
+        code: "FILE_TOO_LARGE",
+        maxBytes: FILE_TRANSFER_MAX_BYTES,
+      });
+    }
+    let sha256: string | null = null;
+    if (body.sha256 != null && String(body.sha256).trim() !== "") {
+      const s = String(body.sha256).trim().toLowerCase();
+      if (!FILE_TRANSFER_SHA256_RE.test(s)) {
+        return res.status(400).json({ error: "sha256 格式不对（应为 64 位 hex）", code: "INVALID_SHA256" });
+      }
+      sha256 = s;
+    }
+    const mime = sanitizeTransferMime(body.mime);
+    const sourceDevice =
+      String(body.sourceDevice ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 64) || null;
+    try {
+      const userDir = fileTransferUserDir(userId, true);
+      await fs.mkdir(FILE_TRANSFERS_TMP_DIR, { recursive: true });
+      // 磁盘空间粗检：剩余空间连这个文件都放不下就直接拒绝（拿不到容量时放行）
+      if (!(await fileTransferHasDiskSpace(userDir, size))) {
+        return res.status(507).json({ error: "服务器磁盘空间不足", code: "INSUFFICIENT_STORAGE" });
+      }
+      // uploadId 与 transferId 用同一个 32 位随机 hex；stored_name 也是随机 hex，
+      // 与客户端文件名完全无关（路径穿越在结构上就不可能）。
+      const id = randomBytes(16).toString("hex");
+      const storedName = randomBytes(16).toString("hex");
+      const now = Date.now();
+      getDb()
+        .prepare(
+          `INSERT INTO file_transfers
+            (id, user_id, file_name, size, mime, sha256, stored_name, status, created_at, uploaded_at, source_device)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(id, userId, fileName, size, mime, sha256, storedName, "uploading", now, null, sourceDevice);
+      await fs.mkdir(fileTransferTmpDir(id), { recursive: true });
+      const totalChunks = fileTransferChunkCount(size);
+      console.log(`[FileTransfer] ${userId} 发起上传 ${id} 《${fileName}》 ${size} B（${totalChunks} 片）`);
+      notifyTransfersUpdated(userId, { action: "created", transferId: id, status: "uploading" });
+      return res.json({
+        ok: true,
+        uploadId: id,
+        transferId: id,
+        chunkSize: FILE_TRANSFER_CHUNK_SIZE,
+        totalChunks,
+        fileName,
+        size,
+        mime,
+        sha256,
+        status: "uploading",
+        createdAt: now,
+      });
+    } catch (err: any) {
+      console.error("[FileTransfer] 初始化上传失败:", err?.message ?? err);
+      return res.status(500).json({ error: "初始化上传失败", code: "INIT_FAILED" });
+    }
+  });
+
+  // ── 上传分片（PUT 原始二进制流：不经过 express.json、不 base64、不落 multer）──
+  app.put("/api/files/transfers/upload/:uploadId/chunk/:index", async (req: any, res: any) => {
+    const drainReject = (status: number, payload: any) => {
+      try { req.resume(); } catch { /* ignore */ }
+      return res.status(status).json(payload);
+    };
+    const userId = claimedUserIdOf(req);
+    if (!(await verifyUserIdentity(req, res, userId, "上传文件互传分片"))) {
+      try { req.resume(); } catch { /* ignore */ }
+      return;
+    }
+    const uploadId = String(req.params.uploadId || "").trim();
+    const indexRaw = String(req.params.index || "").trim();
+    if (!FILE_TRANSFER_ID_RE.test(uploadId) || !/^\d{1,9}$/.test(indexRaw)) {
+      return drainReject(400, { error: "上传编号或分片序号无效", code: "BAD_CHUNK_REQUEST" });
+    }
+    const index = Number(indexRaw);
+    const row = fileTransferRowForUser(uploadId, userId);
+    if (!row) return drainReject(404, { error: "上传任务不存在", code: "UPLOAD_NOT_FOUND" });
+    if (row.status !== "uploading") {
+      return drainReject(409, { error: "该上传已完成，不能再传分片", code: "UPLOAD_NOT_ACTIVE" });
+    }
+    const size = Number(row.size);
+    const totalChunks = fileTransferChunkCount(size);
+    if (!Number.isSafeInteger(index) || index < 0 || index >= totalChunks) {
+      return drainReject(400, {
+        error: `分片序号超出范围（0..${totalChunks - 1}）`,
+        code: "CHUNK_INDEX_OUT_OF_RANGE",
+        totalChunks,
+      });
+    }
+    if (fileTransferCompleting.has(uploadId)) {
+      return drainReject(409, { error: "文件正在合并，请稍候", code: "COMPLETE_IN_PROGRESS" });
+    }
+    const ctype = String(req.headers["content-type"] || "").toLowerCase();
+    if (!ctype.startsWith("application/octet-stream")) {
+      return drainReject(415, {
+        error: "分片请求必须使用 application/octet-stream 原始二进制流",
+        code: "BAD_CONTENT_TYPE",
+      });
+    }
+    const expected = fileTransferExpectedChunkBytes(size, index);
+    // 单请求上限保护：Content-Length 必须正好等于该片预期大小（最后一片是余数）。
+    const clRaw = req.headers["content-length"];
+    if (clRaw != null && String(clRaw).trim() !== "") {
+      const cl = Number(clRaw);
+      if (!Number.isSafeInteger(cl) || cl < 0) {
+        return drainReject(400, { error: "Content-Length 无效", code: "BAD_CONTENT_LENGTH" });
+      }
+      if (cl > expected) {
+        return drainReject(413, {
+          error: `分片过大：期望 ${expected} 字节`,
+          code: "CHUNK_TOO_LARGE",
+          expectedBytes: expected,
+        });
+      }
+      if (cl !== expected) {
+        return drainReject(400, {
+          error: `分片大小不符：期望 ${expected} 字节，收到 Content-Length=${cl}`,
+          code: "CHUNK_SIZE_MISMATCH",
+          expectedBytes: expected,
+        });
+      }
+    }
+
+    const tmpDir = fileTransferTmpDir(uploadId);
+    const partPath = path.join(tmpDir, `${index}.part`);
+    // 先写随机临时名、校验字节数后再 rename 覆盖 <index>.part：幂等重传同 index 覆盖，
+    // 写一半断掉也不会留下"看起来已收到"的坏分片。
+    const writingPath = path.join(tmpDir, `${index}.part.${randomBytes(6).toString("hex")}.tmp`);
+    fileTransferActiveChunks.set(uploadId, (fileTransferActiveChunks.get(uploadId) || 0) + 1);
+    let ws: any = null;
+    try {
+      await fs.mkdir(tmpDir, { recursive: true });
+      ws = fsSync.createWriteStream(writingPath, { flags: "w" });
+      let wsErr: any = null;
+      ws.on("error", (e: any) => { wsErr = e; });
+      let received = 0;
+      let oversize = false;
+      // destroyOnReturn:false —— 超长时 break 不炸掉请求流，后面还能把 413 响应发回去
+      const iter: any = typeof req.iterator === "function" ? req.iterator({ destroyOnReturn: false }) : req;
+      for await (const chunk of iter) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as any);
+        received += buf.length;
+        if (received > expected) {
+          oversize = true;
+          break;
+        }
+        if (wsErr) throw wsErr;
+        if (!ws.write(buf)) {
+          await new Promise<void>((resolve, reject) => {
+            const onDrain = () => { cleanup(); resolve(); };
+            const onErr = (e: any) => { cleanup(); reject(e); };
+            const cleanup = () => { ws.off("drain", onDrain); ws.off("error", onErr); };
+            ws.once("drain", onDrain);
+            ws.once("error", onErr);
+          });
+        }
+      }
+      if (oversize) {
+        try { ws.destroy(); } catch { /* ignore */ }
+        ws = null;
+        await fs.unlink(writingPath).catch(() => {});
+        try { req.resume(); } catch { /* ignore */ }
+        return res.status(413).json({
+          error: `分片超过预期大小 ${expected} 字节`,
+          code: "CHUNK_TOO_LARGE",
+          expectedBytes: expected,
+        });
+      }
+      if (wsErr) throw wsErr;
+      if (received !== expected) {
+        try { ws.destroy(); } catch { /* ignore */ }
+        ws = null;
+        await fs.unlink(writingPath).catch(() => {});
+        return res.status(400).json({
+          error: `分片大小不符：期望 ${expected} 字节，实际收到 ${received} 字节`,
+          code: "CHUNK_SIZE_MISMATCH",
+          expectedBytes: expected,
+          receivedBytes: received,
+        });
+      }
+      await new Promise<void>((resolve, reject) => {
+        ws.once("error", reject);
+        ws.end(() => resolve());
+      });
+      ws = null;
+      await fs.rename(writingPath, partPath);
+      let receivedCount = 0;
+      const names = await fs.readdir(tmpDir).catch(() => [] as string[]);
+      for (const n of names) if (/^\d+\.part$/.test(n)) receivedCount++;
+      return res.json({
+        ok: true,
+        uploadId,
+        index,
+        bytesReceived: expected,
+        receivedChunks: receivedCount,
+        totalChunks,
+        complete: receivedCount === totalChunks,
+      });
+    } catch (err: any) {
+      try { if (ws) ws.destroy(); } catch { /* ignore */ }
+      await fs.unlink(writingPath).catch(() => {});
+      if (req.aborted || req.destroyed) return; // 客户端中途断开：不发响应，重传幂等
+      console.error("[FileTransfer] 分片写入失败:", err?.message ?? err);
+      if (!res.headersSent) {
+        try { req.resume(); } catch { /* ignore */ }
+        return res.status(500).json({ error: "分片写入失败", code: "CHUNK_WRITE_FAILED" });
+      }
+      return;
+    } finally {
+      const left = (fileTransferActiveChunks.get(uploadId) || 1) - 1;
+      if (left <= 0) fileTransferActiveChunks.delete(uploadId);
+      else fileTransferActiveChunks.set(uploadId, left);
+    }
+  });
+
+  // ── 查询上传状态（断点续传：已收分片列表 / 缺失分片列表）──
+  app.get("/api/files/transfers/upload/:uploadId", async (req: any, res: any) => {
+    const userId = claimedUserIdOf(req);
+    if (!(await verifyUserIdentity(req, res, userId, "查询文件互传上传进度"))) return;
+    const uploadId = String(req.params.uploadId || "").trim();
+    if (!FILE_TRANSFER_ID_RE.test(uploadId)) {
+      return res.status(404).json({ error: "上传任务不存在", code: "UPLOAD_NOT_FOUND" });
+    }
+    const row = fileTransferRowForUser(uploadId, userId);
+    if (!row) return res.status(404).json({ error: "上传任务不存在", code: "UPLOAD_NOT_FOUND" });
+    try {
+      const size = Number(row.size);
+      const totalChunks = fileTransferChunkCount(size);
+      const base = {
+        ok: true,
+        uploadId,
+        transferId: row.id,
+        fileName: row.file_name,
+        size,
+        mime: row.mime,
+        sha256: row.sha256 || null,
+        status: row.status,
+        chunkSize: FILE_TRANSFER_CHUNK_SIZE,
+        totalChunks,
+        createdAt: Number(row.created_at),
+        uploadedAt: row.uploaded_at == null ? null : Number(row.uploaded_at),
+      };
+      if (row.status !== "uploading") {
+        return res.json({ ...base, receivedChunks: [], missingChunks: [], corruptChunks: [], receivedBytes: size });
+      }
+      const st = await fileTransferReceivedChunks(row);
+      return res.json({
+        ...base,
+        receivedChunks: st.received,
+        missingChunks: st.missing,
+        corruptChunks: st.corrupt,
+        receivedBytes: st.receivedBytes,
+      });
+    } catch (err: any) {
+      console.error("[FileTransfer] 查询上传进度失败:", err?.message ?? err);
+      return res.status(500).json({ error: "查询上传进度失败", code: "STATUS_FAILED" });
+    }
+  });
+
+  // ── 完成上传：校验分片齐全 → 流式合并 → 校验大小/sha256 → 原子 rename → ready ──
+  app.post("/api/files/transfers/upload/:uploadId/complete", async (req: any, res: any) => {
+    const userId = claimedUserIdOf(req);
+    if (!(await verifyUserIdentity(req, res, userId, "完成文件互传上传"))) return;
+    const uploadId = String(req.params.uploadId || "").trim();
+    if (!FILE_TRANSFER_ID_RE.test(uploadId)) {
+      return res.status(404).json({ error: "上传任务不存在", code: "UPLOAD_NOT_FOUND" });
+    }
+    const row = fileTransferRowForUser(uploadId, userId);
+    if (!row) return res.status(404).json({ error: "上传任务不存在", code: "UPLOAD_NOT_FOUND" });
+    const size = Number(row.size);
+    const storedName = String(row.stored_name || "");
+    if (!FILE_TRANSFER_ID_RE.test(storedName)) {
+      return res.status(500).json({ error: "记录异常", code: "BAD_RECORD" });
+    }
+    let finalPath: string;
+    try {
+      finalPath = fileTransferStoredPath(userId, storedName, true);
+    } catch {
+      return res.status(500).json({ error: "记录异常", code: "BAD_RECORD" });
+    }
+    if (row.status === "ready") {
+      // 幂等：响应丢了客户端重发 complete 时直接回当前状态（文件真在才算成功）
+      try {
+        const st = await fs.stat(finalPath);
+        if (st.isFile() && st.size === size) {
+          return res.json({ ok: true, alreadyReady: true, transfer: publicFileTransfer(row) });
+        }
+      } catch { /* 文件不在了，走下面 410 */ }
+      return res.status(410).json({ error: "文件已不存在", code: "FILE_GONE" });
+    }
+    if (fileTransferCompleting.has(uploadId)) {
+      return res.status(409).json({ error: "文件正在合并，请稍候", code: "COMPLETE_IN_PROGRESS" });
+    }
+    if ((fileTransferActiveChunks.get(uploadId) || 0) > 0) {
+      return res.status(409).json({ error: "还有分片正在上传，请稍候再完成", code: "UPLOAD_IN_PROGRESS" });
+    }
+    fileTransferCompleting.add(uploadId);
+    try {
+      const st = await fileTransferReceivedChunks(row);
+      if (st.missing.length > 0) {
+        return res.status(409).json({
+          error: `分片不完整，还缺 ${st.missing.length} 片`,
+          code: "INCOMPLETE_UPLOAD",
+          missingChunks: st.missing,
+          corruptChunks: st.corrupt,
+          totalChunks: fileTransferChunkCount(size),
+        });
+      }
+      // 合并需要额外一份与文件等大的临时空间（分片本身还占着）
+      if (!(await fileTransferHasDiskSpace(fileTransferUserDir(userId, true), size + 64 * 1024 * 1024))) {
+        return res.status(507).json({ error: "服务器磁盘空间不足", code: "INSUFFICIENT_STORAGE" });
+      }
+      const assembling = `${finalPath}.assembling`;
+      try {
+        const merged = await assembleFileTransfer(row, assembling);
+        const expectedSha = row.sha256 ? String(row.sha256).toLowerCase() : null;
+        if (expectedSha && merged.sha256 !== expectedSha) {
+          // 合并产物删掉；分片保留，客户端重传损坏分片后可再次 complete
+          await fs.unlink(assembling).catch(() => {});
+          return res.status(422).json({
+            error: "sha256 校验失败，文件内容不一致",
+            code: "SHA256_MISMATCH",
+            expectedSha256: expectedSha,
+            actualSha256: merged.sha256,
+          });
+        }
+        await fs.rename(assembling, finalPath);
+        const uploadedAt = Date.now();
+        getDb()
+          .prepare(
+            "UPDATE file_transfers SET status = 'ready', uploaded_at = ?, sha256 = ? WHERE id = ? AND user_id = ? AND status = 'uploading'",
+          )
+          .run(uploadedAt, merged.sha256, uploadId, userId);
+        // 临时分片目录清掉（失败不影响结果，孤儿扫描会兜底）
+        await fs.rm(fileTransferTmpDir(uploadId), { recursive: true, force: true }).catch(() => {});
+        const updated = fileTransferRowForUser(uploadId, userId);
+        console.log(
+          `[FileTransfer] ${userId} 完成上传 ${uploadId} 《${row.file_name}》 ${size} B sha256=${merged.sha256.slice(0, 12)}…`,
+        );
+        notifyTransfersUpdated(userId, { action: "completed", transferId: uploadId, status: "ready" });
+        return res.json({
+          ok: true,
+          transfer: publicFileTransfer(
+            updated || { ...row, status: "ready", uploaded_at: uploadedAt, sha256: merged.sha256 },
+          ),
+        });
+      } catch (err: any) {
+        await fs.unlink(assembling).catch(() => {});
+        if (err?.code === "SIZE_MISMATCH") {
+          return res.status(400).json({ error: "合并后总大小与记录不一致", code: "SIZE_MISMATCH" });
+        }
+        throw err;
+      }
+    } catch (err: any) {
+      console.error("[FileTransfer] 完成上传失败:", err?.message ?? err);
+      return res.status(500).json({ error: "完成上传失败", code: "COMPLETE_FAILED" });
+    } finally {
+      fileTransferCompleting.delete(uploadId);
+    }
+  });
+
+  // ── 列表（按 created_at DESC, id DESC；limit 默认 50 最大 200；before 传上一页 nextBefore）──
+  app.get("/api/files/transfers", async (req: any, res: any) => {
+    const userId = claimedUserIdOf(req);
+    if (!(await verifyUserIdentity(req, res, userId, "读取文件互传列表"))) return;
+    const limitRaw = Number(req.query?.limit);
+    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 200) : 50;
+    const beforeRaw = String(req.query?.before ?? "").trim();
+    let beforeCreated: number | null = null;
+    let beforeId: string | null = null;
+    if (beforeRaw) {
+      const m = /^(\d{1,16})_([0-9a-f]{32})$/.exec(beforeRaw);
+      if (!m) return res.status(400).json({ error: "before 游标格式无效", code: "BAD_CURSOR" });
+      beforeCreated = Number(m[1]);
+      beforeId = m[2];
+    }
+    try {
+      const db = getDb();
+      const rows = beforeRaw
+        ? (db
+            .prepare(
+              `SELECT * FROM file_transfers
+               WHERE user_id = ? AND (created_at < ? OR (created_at = ? AND id < ?))
+               ORDER BY created_at DESC, id DESC LIMIT ?`,
+            )
+            .all(userId, beforeCreated, beforeCreated, beforeId, limit + 1) as any[])
+        : (db
+            .prepare(
+              `SELECT * FROM file_transfers WHERE user_id = ?
+               ORDER BY created_at DESC, id DESC LIMIT ?`,
+            )
+            .all(userId, limit + 1) as any[]);
+      const hasMore = rows.length > limit;
+      const page = rows.slice(0, limit);
+      const last = page[page.length - 1];
+      return res.json({
+        ok: true,
+        transfers: page.map(publicFileTransfer),
+        hasMore,
+        nextBefore: hasMore && last ? `${Number(last.created_at)}_${last.id}` : null,
+        retentionDays: Number.isFinite(FILE_TRANSFER_RETENTION_DAYS) ? FILE_TRANSFER_RETENTION_DAYS : 90,
+        maxFileSize: FILE_TRANSFER_MAX_BYTES,
+        chunkSize: FILE_TRANSFER_CHUNK_SIZE,
+      });
+    } catch (err: any) {
+      console.error("[FileTransfer] 列表读取失败:", err?.message ?? err);
+      return res.status(500).json({ error: "读取文件互传列表失败", code: "LIST_FAILED" });
+    }
+  });
+
+  // ── 流式下载（Range 断点续传；上传中的记录不能下载）──
+  app.get("/api/files/transfers/:id/download", async (req: any, res: any) => {
+    const userId = claimedUserIdOf(req);
+    if (!(await verifyUserIdentity(req, res, userId, "下载文件互传文件"))) return;
+    const id = String(req.params.id || "").trim();
+    const row = fileTransferRowForUser(id, userId);
+    if (!row) return res.status(404).json({ error: "文件不存在", code: "NOT_FOUND" });
+    if (row.status !== "ready") {
+      return res.status(409).json({ error: "文件尚未上传完成", code: "NOT_READY" });
+    }
+    let full: string;
+    try {
+      full = fileTransferStoredPath(userId, String(row.stored_name || ""), false);
+    } catch {
+      return res.status(500).json({ error: "文件记录异常", code: "BAD_RECORD" });
+    }
+    let stat: any;
+    try {
+      stat = await fs.stat(full);
+    } catch {
+      return res.status(410).json({ error: "文件已不存在", code: "FILE_GONE" });
+    }
+    if (!stat.isFile()) return res.status(410).json({ error: "文件已不存在", code: "FILE_GONE" });
+
+    const total = Number(stat.size);
+    const etag = `"ft-${row.id}-${total}"`;
+    res.setHeader("Content-Type", row.mime || "application/octet-stream");
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("ETag", etag);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Content-Disposition", contentDispositionFor(String(row.file_name || "download")));
+    const inm = String(req.headers["if-none-match"] || "");
+    if (inm && inm === etag) return res.status(304).end();
+
+    const range = String(req.headers.range || "");
+    if (!range) {
+      res.setHeader("Content-Length", String(total));
+      if (req.method === "HEAD") return res.status(200).end();
+      const stream = fsSync.createReadStream(full);
+      stream.on("error", () => { try { res.destroy(); } catch { /* ignore */ } });
+      return stream.pipe(res);
+    }
+
+    // `bytes=start-end` / `bytes=start-` / `bytes=-suffix`（单段 Range；多段不支持 → 416）
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    if (!m || (m[1] === "" && m[2] === "")) {
+      res.setHeader("Content-Range", `bytes */${total}`);
+      return res.status(416).end();
+    }
+    let start: number;
+    let end: number;
+    if (m[1] === "") {
+      const suffix = Number(m[2]);
+      if (!Number.isFinite(suffix) || suffix <= 0) {
+        res.setHeader("Content-Range", `bytes */${total}`);
+        return res.status(416).end();
+      }
+      start = Math.max(0, total - suffix);
+      end = total - 1;
+    } else {
+      start = Number(m[1]);
+      end = m[2] === "" ? total - 1 : Math.min(Number(m[2]), total - 1);
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+      res.setHeader("Content-Range", `bytes */${total}`);
+      return res.status(416).end();
+    }
+    res.status(206);
+    res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
+    res.setHeader("Content-Length", String(end - start + 1));
+    if (req.method === "HEAD") return res.end();
+    const stream = fsSync.createReadStream(full, { start, end });
+    stream.on("error", () => { try { res.destroy(); } catch { /* ignore */ } });
+    return stream.pipe(res);
+  });
+
+  // ── 清空本人全部记录（先删物理文件、再删库行；单条失败保留该行并如实报错）──
+  app.delete("/api/files/transfers", async (req: any, res: any) => {
+    const userId = claimedUserIdOf(req);
+    if (!(await verifyUserIdentity(req, res, userId, "清空文件互传"))) return;
+    try {
+      const db = getDb();
+      const rows = db.prepare("SELECT * FROM file_transfers WHERE user_id = ?").all(userId) as any[];
+      let deleted = 0;
+      let failed = 0;
+      for (const row of rows) {
+        try {
+          await removeFileTransferData(row);
+          db.prepare("DELETE FROM file_transfers WHERE id = ? AND user_id = ?").run(row.id, userId);
+          deleted++;
+        } catch (err: any) {
+          failed++;
+          console.warn(`[FileTransfer] 清空时删除 ${row.id} 失败（保留记录待重试）:`, err?.message ?? err);
+        }
+      }
+      if (deleted > 0) notifyTransfersUpdated(userId, { action: "cleared", deleted });
+      if (failed > 0) {
+        return res.status(500).json({
+          error: "部分记录删除失败，请稍后重试",
+          code: "PARTIAL_DELETE",
+          deleted,
+          failed,
+        });
+      }
+      return res.json({ ok: true, deleted });
+    } catch (err: any) {
+      console.error("[FileTransfer] 清空失败:", err?.message ?? err);
+      return res.status(500).json({ error: "清空文件互传失败", code: "CLEAR_FAILED" });
+    }
+  });
+
+  // ── 删除单条记录（先删物理文件/临时分片，再删库行；不存在或不属于本人 404）──
+  app.delete("/api/files/transfers/:id", async (req: any, res: any) => {
+    const userId = claimedUserIdOf(req);
+    if (!(await verifyUserIdentity(req, res, userId, "删除文件互传记录"))) return;
+    const id = String(req.params.id || "").trim();
+    const row = fileTransferRowForUser(id, userId);
+    if (!row) return res.status(404).json({ error: "文件不存在", code: "NOT_FOUND" });
+    try {
+      await removeFileTransferData(row);
+      getDb().prepare("DELETE FROM file_transfers WHERE id = ? AND user_id = ?").run(id, userId);
+      notifyTransfersUpdated(userId, { action: "deleted", transferId: id });
+      return res.json({ ok: true, deleted: id });
+    } catch (err: any) {
+      console.error("[FileTransfer] 删除失败:", err?.message ?? err);
+      return res.status(500).json({ error: "删除失败，请稍后重试", code: "DELETE_FAILED" });
+    }
+  });
+}
+
+// ============================================================================
+// E2E 端到端签名（App ↔ 桥接）—— 中继只做转发/排队，不持有任何签名私钥。
+// 完整协议见 docs/security-e2e.md。中继的职责：
+//   1) 结构校验 App 的 e2e 信封（缺失 → 426 CLIENT_TOO_OLD 强制升级；验签在桥接端）。
+//   2) 把 App 的 e2e 信封原样挂到发往桥接的命令上（不改信封内容）。
+//   3) 把桥接签名的结果/事件原样带给 App（bridgeMsg / e2e 字段），供 App 用桥接公钥验签。
+//   4) 拒绝没有签名信封的旧版桥接消息（426 BRIDGE_TOO_OLD）。
+// ============================================================================
+const E2E_PROTO_VERSION = 1;
+const E2E_BKID_RE = /^[0-9a-f]{16}$/;
+const E2E_DEVICE_ID_RE = /^[A-Za-z0-9_.:-]{8,64}$/;
+const E2E_B64URL_RE = /^[A-Za-z0-9_-]+$/;
+
+function e2eB64UrlHasByteLen(value: any, bytes: number): boolean {
+  if (typeof value !== "string" || !E2E_B64URL_RE.test(value)) return false;
+  return value.length === Math.ceil((bytes * 4) / 3);
+}
+
+/** App→桥接 指令信封结构校验（不验签；验签由桥接用设备公钥完成）。返回错误码或 null。 */
+function e2eValidateCommandEnvelope(env: any): string | null {
+  if (!env || typeof env !== "object" || Array.isArray(env)) return "E2E_REQUIRED";
+  if (env.v !== E2E_PROTO_VERSION) return "E2E_VERSION";
+  if (!E2E_BKID_RE.test(String(env.bkid || ""))) return "E2E_BAD_BKID";
+  if (!E2E_DEVICE_ID_RE.test(String(env.deviceId || ""))) return "E2E_BAD_DEVICE";
+  if (!Number.isSafeInteger(env.seq) || env.seq < 1) return "E2E_BAD_SEQ";
+  if (!Number.isSafeInteger(env.ts) || env.ts <= 0) return "E2E_BAD_TS";
+  const cmd = env.cmd;
+  if (!cmd || typeof cmd !== "object" || Array.isArray(cmd)) return "E2E_BAD_CMD";
+  if (typeof cmd.type !== "string" || !cmd.type) return "E2E_BAD_CMD";
+  if (typeof cmd.cmdId !== "string" || cmd.cmdId.length < 8 || cmd.cmdId.length > 64) return "E2E_BAD_CMD_ID";
+  if (!e2eB64UrlHasByteLen(env.sig, 64)) return "E2E_BAD_SIG";
+  return null;
+}
+
+/** 桥接→App 结果/事件信封结构校验（不验签；验签由 App 用桥接公钥完成）。返回错误码或 null。 */
+function e2eValidateResultEnvelope(env: any): string | null {
+  if (!env || typeof env !== "object" || Array.isArray(env)) return "E2E_REQUIRED";
+  if (env.v !== E2E_PROTO_VERSION) return "E2E_VERSION";
+  if (!E2E_BKID_RE.test(String(env.bkid || ""))) return "E2E_BAD_BKID";
+  if (!Number.isSafeInteger(env.seq) || env.seq < 1) return "E2E_BAD_SEQ";
+  if (!Number.isSafeInteger(env.ts) || env.ts <= 0) return "E2E_BAD_TS";
+  if (!e2eB64UrlHasByteLen(env.sig, 64)) return "E2E_BAD_SIG";
+  return null;
+}
+
+/** 配对注册对象结构校验（proof 由桥接用本地 pairSecret 验，中继看不到 pairSecret）。 */
+function e2eValidatePairInfo(pair: any): string | null {
+  if (!pair || typeof pair !== "object" || Array.isArray(pair)) return "E2E_PAIR_REQUIRED";
+  if (pair.v !== E2E_PROTO_VERSION) return "E2E_PAIR_VERSION";
+  if (!E2E_BKID_RE.test(String(pair.bkid || ""))) return "E2E_PAIR_BAD_BKID";
+  if (typeof pair.pairId !== "string" || !/^[A-Za-z0-9_-]{8,64}$/.test(pair.pairId)) return "E2E_PAIR_BAD_ID";
+  if (!E2E_DEVICE_ID_RE.test(String(pair.deviceId || ""))) return "E2E_PAIR_BAD_DEVICE";
+  if (typeof pair.deviceName !== "string" || !pair.deviceName.trim() || pair.deviceName.length > 64) return "E2E_PAIR_BAD_NAME";
+  if (!e2eB64UrlHasByteLen(pair.devicePubKey, 32)) return "E2E_PAIR_BAD_PUBKEY";
+  if (!e2eB64UrlHasByteLen(pair.proof, 32)) return "E2E_PAIR_BAD_PROOF";
+  return null;
+}
+
+/** 只保留配对对象里协议规定的字段（中继不解析 proof，也永远收不到 pairSecret）。 */
+function e2eSanitizePairInfo(pair: any): any {
+  return {
+    v: pair.v,
+    pairId: String(pair.pairId),
+    bkid: String(pair.bkid),
+    deviceId: String(pair.deviceId),
+    deviceName: String(pair.deviceName).trim().slice(0, 64),
+    devicePubKey: String(pair.devicePubKey),
+    proof: String(pair.proof),
+    ...(typeof pair.ts === "number" && Number.isFinite(pair.ts) ? { ts: pair.ts } : {}),
+  };
+}
+
+/** 把 App 的命令信封原样挂到发往桥接的命令载荷上（中继只转发，不修改信封）。 */
+function e2eAttachCommand(payload: any, env: any): any {
+  if (env && typeof env === "object") payload.e2e = env;
+  return payload;
+}
+
+/** 桥接结果是否带合法结构的签名信封；旧桥接返回 BRIDGE_TOO_OLD。 */
+function e2eBridgeError(result: any): string | null {
+  // 中继自己合成的超时占位（没有 type）不算桥接消息，由调用方按普通失败处理
+  if (!result || typeof result !== "object" || typeof result.type !== "string" || !result.type) return null;
+  const err = e2eValidateResultEnvelope(result?.e2e);
+  if (!err) return null;
+  return err === "E2E_REQUIRED" ? "BRIDGE_TOO_OLD" : "BRIDGE_E2E_INVALID";
+}
+
+/** 从桥接 HTTP 事件 body 里重建「逻辑消息」：去掉 token，保留 type + 业务字段 + e2e。 */
+function e2eBridgeEventOf(body: any, typeFallback?: string): any {
+  const msg: any = {};
+  if (body && typeof body === "object") {
+    for (const k of Object.keys(body)) {
+      if (k === "token" || k === "e2e") continue;
+      msg[k] = body[k];
+    }
+  }
+  if (!msg.type && typeFallback) msg.type = typeFallback;
+  msg.e2e = body?.e2e;
+  return msg;
+}
+
 async function startServer() {
   await ensureDirs();
   // 清掉历史上 rename 失败留下的 .tmp 残骸（不影响数据，只是脏文件）
@@ -4439,6 +5572,38 @@ async function startServer() {
         if (delWeather && delWeather.changes) removed.weather = Number(delWeather.changes);
       } catch (err: any) {
         console.warn("[DeleteAccount] 清理位置天气快照失败（可能有残留）:", err?.message ?? err);
+      }
+
+      /**
+       * 2h) 文件互传（#69，2026-12-29）
+       *
+       * 与音乐曲库同理：目录按账号分（file_transfers/<userId>/），归属确定，注销必须一起清。
+       * 顺序：逐条先删物理文件/临时分片、再删库行；任何一条失败就保留该行且不整目录 rm，
+       * 留给孤儿扫描与保留期清理兜底（不阻断注销主流程，也不制造"行在文件没了"）。
+       */
+      try {
+        const db = getDb();
+        const ftRows = db.prepare("SELECT * FROM file_transfers WHERE user_id = ?").all(username) as any[];
+        let ftFailed = 0;
+        for (const row of ftRows) {
+          try {
+            await removeFileTransferData(row);
+            db.prepare("DELETE FROM file_transfers WHERE id = ? AND user_id = ?").run(row.id, username);
+          } catch (err: any) {
+            ftFailed++;
+            console.warn(`[DeleteAccount] 清理文件互传 ${row.id} 失败（后续巡检兜底）:`, err?.message ?? err);
+          }
+        }
+        if (ftRows.length > 0) removed.fileTransfers = ftRows.length - ftFailed;
+        if (ftFailed === 0) {
+          const userFtDir = path.join(FILE_TRANSFERS_DIR, fileTransferUserKey(username));
+          if (fsSync.existsSync(userFtDir)) {
+            fsSync.rmSync(userFtDir, { recursive: true, force: true });
+            removed.fileTransferFiles = ftRows.length > 0 ? ftRows.length : 1;
+          }
+        }
+      } catch (err: any) {
+        console.warn("[DeleteAccount] 清理文件互传失败（可能有残留）:", err?.message ?? err);
       }
 
       /**
@@ -5525,6 +6690,12 @@ async function startServer() {
       return res.status(401).json({ error: "缺少 userId" });
     }
     if (!(await verifyUserIdentity(req, res, claimedUserId, "服务端生成"))) return;
+    // E2E：agentMode 会向桥接下 run_agent 指令，必须带 App 的签名信封（旧版 App → 426 CLIENT_TOO_OLD）
+    let e2e: any = null;
+    if (settings?.agentMode === true) {
+      e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
+    }
     const endpointToCheck = String(settings?.apiEndpoint || "").trim();
     if (endpointToCheck) {
       const ssrfReason = await ssrfViolation(endpointToCheck);
@@ -5541,7 +6712,8 @@ async function startServer() {
       messages,
       settings: settings || {},
       images,
-      io
+      io,
+      e2e,
     }).catch(err => {
       console.error("[Background Gen Worker] Uncaught error:", err);
     });
@@ -5622,13 +6794,26 @@ async function startServer() {
 
       // 同时中止本地 Agent 那一轮（如果还在执行阶段）
       let agentCancelled = false;
+      const cancelE2e = req.body?.e2e;
+      const cancelE2eErr = e2eValidateCommandEnvelope(cancelE2e);
       for (const [taskId, pending] of pendingAgentTasks.entries()) {
         if (pending.assistantMessageId !== gen.assistantMessageId) continue;
         const targetToken = pending.token;
         const agent = targetToken ? connectedAgents.get(targetToken) : undefined;
         if (agent?.ws && agent.ws.readyState === 1) {
+          // E2E：打断本地 Agent 也是一条指令，必须带 App 的签名信封（旧版 App 强制升级）
+          if (cancelE2eErr) {
+            return res.status(426).json({
+              success: false,
+              code: cancelE2eErr === "E2E_REQUIRED" ? "CLIENT_TOO_OLD" : "E2E_INVALID",
+              e2e: cancelE2eErr,
+              error: cancelE2eErr === "E2E_REQUIRED"
+                ? "当前 App 版本过旧：已启用端到端签名校验，请升级 App 后重试"
+                : `指令签名信封无效（${cancelE2eErr}），请重新配对或升级 App`,
+            });
+          }
           try {
-            agent.ws.send(JSON.stringify({ type: "cancel_task", taskId }));
+            agent.ws.send(JSON.stringify(e2eAttachCommand({ type: "cancel_task", taskId }, cancelE2e)));
             agentCancelled = true;
           } catch {}
         }
@@ -5660,6 +6845,12 @@ async function startServer() {
       return res.status(401).json({ error: "缺少 userId" });
     }
     if (!(await verifyUserIdentity(req, res, claimedStreamUser, "流式生成"))) return;
+    // E2E：agentMode 会向桥接下 run_agent 指令，必须带 App 的签名信封（旧版 App → 426 CLIENT_TOO_OLD）
+    let e2e: any = null;
+    if (settings?.agentMode === true) {
+      e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
+    }
     const streamEndpoint = String(settings?.apiEndpoint || "").trim();
     if (streamEndpoint) {
       const ssrfReason = await ssrfViolation(streamEndpoint);
@@ -5718,6 +6909,8 @@ async function startServer() {
         tool: data.tool,
         status: data.status,
         callId: data.callId,
+        // E2E：桥接签名过的 agent_step 原始消息（App 验签用；中继只透传）
+        ...(data.bridgeMsg ? { bridgeMsg: data.bridgeMsg } : {}),
       });
     };
 
@@ -5732,7 +6925,10 @@ async function startServer() {
      */
     const contentHandler = (data: any) => {
       if (data.messageId === assistantMessageId && data.content) {
-        sendEvent("chunk", { content: String(data.content) });
+        sendEvent("chunk", {
+          content: String(data.content),
+          ...(data.bridgeMsg ? { bridgeMsg: data.bridgeMsg } : {}),
+        });
       }
     };
 
@@ -5753,6 +6949,7 @@ async function startServer() {
       sendEvent("approval", {
         taskId: data.taskId,
         approval: data.approval,
+        ...(data.bridgeMsg ? { bridgeMsg: data.bridgeMsg } : {}),
       });
     };
 
@@ -5761,12 +6958,17 @@ async function startServer() {
       sendEvent("question", {
         questionId: data.questionId,
         questions: data.questions,
+        ...(data.bridgeMsg ? { bridgeMsg: data.bridgeMsg } : {}),
       });
     };
 
     const taskFinishedHandler = (data: any) => {
       if (data.messageId === assistantMessageId) {
-        sendEvent("agent_finished", { result: data.result, taskId: data.taskId });
+        sendEvent("agent_finished", {
+          result: data.result,
+          taskId: data.taskId,
+          ...(data.bridgeMsg ? { bridgeMsg: data.bridgeMsg } : {}),
+        });
       }
     };
 
@@ -5781,6 +6983,8 @@ async function startServer() {
           answerContent: data.answerContent,
           // 被用户插话/停止打断时告知客户端：保留已生成的部分，不要当成失败
           interrupted: data.interrupted === true,
+          // E2E：桥接签名的 agent_result 原始消息（App 验签后采信 agentExecution / 正文）
+          ...(data.bridgeMsg ? { bridgeMsg: data.bridgeMsg } : {}),
         });
         cleanup();
         if (!isClosed) {
@@ -5844,6 +7048,7 @@ async function startServer() {
       settings: settings || {},
       images,
       io,
+      e2e,
     }).catch((err) => {
       sendEvent("error", { error: err.message });
       cleanup();
@@ -7935,6 +9140,14 @@ async function startServer() {
   // Agent Status & Bridge APIs (Dual-Channel: HTTP Long-Polling + WebSocket)
   app.post("/api/agent/register", async (req, res) => {
     try {
+      if (!requireBridgeEventE2e(req, res)) return;
+      if (req.body?.clientInfo?.e2e !== true) {
+        return res.status(426).json({
+          success: false,
+          code: "BRIDGE_TOO_OLD",
+          error: "电脑端桥接版本过旧：已启用端到端签名（E2E），请更新电脑端 App / 桥接脚本后重试",
+        });
+      }
       const token = ((req.body?.token as string) || "").trim();
       // 不再回退到 default_agent_token：默认值 = 公共秘密，等于没有鉴权
       if (!isPlausibleAgentToken(token)) {
@@ -8114,12 +9327,14 @@ async function startServer() {
   // Agent task step update
   app.post("/api/agent/step", (req, res) => {
     try {
+      if (!requireBridgeEventE2e(req, res)) return;
       const { taskId, step, token, kind, tool, detail, status, callId } = req.body;
+      const bridgeMsg = e2eBridgeEventOf(req.body, "agent_step");
       if (token && connectedAgents.has(token)) {
         connectedAgents.get(token)!.lastPing = Date.now();
       }
       if (taskId && step) {
-        io.emit("agent_task_step", { taskId, step, kind, tool });
+        io.emit("agent_task_step", { taskId, step, kind, tool, bridgeMsg });
         // 轮询模式也要把步骤喂给 SSE：以前只有 WS 模式的 agent_step 会发
         // generationEvents，桥接退到长轮询时 App 就完全看不到过程了。
         const pendingStep = pendingAgentTasks.get(taskId);
@@ -8133,6 +9348,7 @@ async function startServer() {
             tool,
             status,
             callId,
+            bridgeMsg,
           });
         }
       }
@@ -8145,7 +9361,9 @@ async function startServer() {
   // Agent task result report
   app.post("/api/agent/result", (req, res) => {
     try {
+      if (!requireBridgeEventE2e(req, res)) return;
       const { taskId, success, steps, output, token } = req.body;
+      const bridgeMsg = e2eBridgeEventOf(req.body, "agent_result");
       if (token && connectedAgents.has(token)) {
         connectedAgents.get(token)!.lastPing = Date.now();
       }
@@ -8156,7 +9374,8 @@ async function startServer() {
         pending.resolve({
           success: success !== false,
           output: output || "",
-          steps: steps || []
+          steps: steps || [],
+          bridgeMsg,
         });
       }
       res.json({ success: true });
@@ -8167,6 +9386,7 @@ async function startServer() {
 
   // Agent heartbeat ping
   app.post("/api/agent/heartbeat", async (req, res) => {
+    if (!requireBridgeEventE2e(req, res)) return;
     const token = ((req.body?.token as string) || "").trim() || "";
     if (!isPlausibleAgentToken(token)) {
       return res.status(401).json({ error: "无效或缺失的 Agent Token" });
@@ -8432,6 +9652,8 @@ if %errorlevel% neq 0 (
       if (!ownerId || (userId && String(userId).trim() && String(userId).trim() !== ownerId)) {
         return res.status(403).json({ error: "该 Token 不属于当前账号" });
       }
+      const e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
       const agent = connectedAgents.get(targetToken);
       if (!agent || !agent.ws || agent.ws.readyState !== WSWebSocket.OPEN) {
         return res.status(503).json({ success: false, error: "电脑端桥接未在线，无法即时切换" });
@@ -8478,15 +9700,16 @@ if %errorlevel% neq 0 (
         agent.ws?.on("message", listener);
       });
 
-      agent.ws.send(JSON.stringify({
+      agent.ws.send(JSON.stringify(e2eAttachCommand({
         type: wantType,
         taskId,
         sessionId: sid,
         harnessUrl: (req.body?.harnessUrl || "http://127.0.0.1:3080").toString(),
         ...payload,
-      }));
+      }, e2e)));
 
       const result = await resultPromise;
+      if (rejectOldBridgeResult(res, result)) return;
       console.log(
         `[Agent Hub] 即时切换 ${kind}（会话 ${sid}）→ ${result.success ? "成功" : "失败"}：${result.message ?? ""}`,
       );
@@ -8496,9 +9719,9 @@ if %errorlevel% neq 0 (
         // （例如 provider 不支持某个 reasoning effort）全丢。200 的正文不会被替换。
         // App 侧 SyncService.applyAgentSessionOption 本来就先判 success，
         // 所以 200 + false 仍按失败处理，并把 error 文案原样显示给用户。
-        return res.json({ success: false, error: result.message || "本地 Agent 宿主未接受该设置" });
+        return res.json({ success: false, error: result.message || "本地 Agent 宿主未接受该设置", bridgeMsg: result });
       }
-      return res.json({ success: true, kind, sessionId: sid, message: result.message ?? "" });
+      return res.json({ success: true, kind, sessionId: sid, message: result.message ?? "", bridgeMsg: result });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || "切换失败" });
     }
@@ -8551,6 +9774,7 @@ if %errorlevel% neq 0 (
         success: result.success === true,
         online: true,
         presets: Array.isArray(result.presets) ? result.presets : [],
+        ...(result?.e2e ? { bridgeMsg: result } : {}),
       });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || "读取权限预设失败" });
@@ -8565,6 +9789,8 @@ if %errorlevel% neq 0 (
       if (!isPlausibleAgentToken(targetToken)) {
         return res.status(401).json({ error: "无效或缺失的 Agent Token" });
       }
+      const e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
       const agent = connectedAgents.get(targetToken);
       // 不再回退到 'deepseek-agent' 这个并不存在的预设工作区：
       // 传空表示"用电脑端宿主的默认工作区"，由桥接决定。
@@ -8605,15 +9831,16 @@ if %errorlevel% neq 0 (
           agent.ws?.on("message", listener);
         });
 
-        agent.ws.send(JSON.stringify({
+        agent.ws.send(JSON.stringify(e2eAttachCommand({
           type: "create_session",
           taskId: createTaskId,
           workspace: targetWs,
           title: sessionTitle,
           model: model || "deepseek-chat"
-        }));
+        }, e2e)));
 
         const result = await createPromise;
+        if (rejectOldBridgeResult(res, result)) return;
         const createdId = result?.sessionId || result?.session?.id || result?.session?.sessionId;
         if (result?.success === false || !createdId) {
           console.warn(
@@ -8622,6 +9849,7 @@ if %errorlevel% neq 0 (
           return res.status(502).json({
             success: false,
             error: result?.error || "电脑端未能创建会话，请确认本地 Agent 宿主正常",
+            bridgeMsg: result,
           });
         }
         if (result.workspaces && Array.isArray(result.workspaces)) agent.workspaces = result.workspaces;
@@ -8660,7 +9888,8 @@ if %errorlevel% neq 0 (
           sessionId: createdId,
           session: result.session,
           sessions: agent.sessions,
-          workspaces: agent.workspaces
+          workspaces: agent.workspaces,
+          bridgeMsg: result,
         });
       }
 
@@ -8684,7 +9913,9 @@ if %errorlevel% neq 0 (
   // ⚠️ 2026-11-17：handler 加了 `async` —— 下面要 await 查 token 归属（见 #42 ④）
   app.post("/api/agent/sync-sessions", async (req, res) => {
     try {
+      if (!requireBridgeEventE2e(req, res)) return;
       const { token, workspaces, sessions, models } = req.body;
+      const bridgeMsg = e2eBridgeEventOf(req.body, "sync_sessions");
       const targetToken = (token || "").trim() || "";
       if (!isPlausibleAgentToken(targetToken)) {
         return res.status(401).json({ error: "无效或缺失的 Agent Token" });
@@ -8702,7 +9933,8 @@ if %errorlevel% neq 0 (
             token: targetToken,
             workspaces: agent.workspaces || [],
             sessions: agent.sessions || [],
-            models: agent.models || []
+            models: agent.models || [],
+            bridgeMsg,
           });
         } else {
           console.warn(`[Security] agent_sessions_updated 归属未知，已跳过广播（token=${targetToken.slice(0, 7)}…）`);
@@ -8724,6 +9956,7 @@ if %errorlevel% neq 0 (
   // 鉴权用桥接 token 反查归属用户（与 /api/agent/sync-sessions 同一套）。
   app.post("/api/agent/import-dsh", async (req, res) => {
     try {
+      if (!requireBridgeEventE2e(req, res)) return;
       const cleanToken = (req.body?.token || "").toString().trim();
       if (!isPlausibleAgentToken(cleanToken)) {
         return res.status(401).json({ error: "无效或缺失的 Agent Token" });
@@ -8848,6 +10081,7 @@ if %errorlevel% neq 0 (
   // 返回的消息 id 仍是 `dsh:<dshSessionId>:<seq>`，App 按 id + 内容去重后只落本地缓存。
   app.post(["/api/agent/dsh-live", "/api/agent/:backend/live"], async (req: any, res) => {
     try {
+      if (!requireBridgeEventE2e(req, res)) return;
       const backend = String(req.params?.backend || req.body?.backend || "dsh").trim().toLowerCase();
       if (!/^[a-z0-9_-]{1,24}$/.test(backend)) return res.status(400).json({ error: "无效的 Agent 后端" });
       const cleanToken = (req.body?.token || "").toString().trim();
@@ -8889,7 +10123,16 @@ if %errorlevel% neq 0 (
         });
       // 只做实时转发，不写任何表。App 不在线/断网时这条广播会丢，下次点开会话时按需补拉。
       if (messages.length > 0) {
-        io.to(`user_${owner}`).emit("dsh_messages", { userId: owner, sessionId: appSessionId, messages });
+        // E2E：把桥接签名过的 dsh_messages 逻辑消息（type/sessionId/messages/e2e）原样带给 App 验签
+        io.to(`user_${owner}`).emit("dsh_messages", {
+          type: "dsh_messages",
+          userId: owner,
+          sessionId: appSessionId,
+          messages,
+          e2e: req.body?.e2e,
+          // 桥接签名的原始逻辑消息（sessionId 为 DSH 原始 id，不带 dsh: 前缀）——App 验签后用 bridgeMsg.messages
+          bridgeMsg: e2eBridgeEventOf(req.body, "dsh_messages"),
+        });
       }
       res.json({ success: true, forwarded: messages.length });
     } catch (err: any) {
@@ -8902,6 +10145,7 @@ if %errorlevel% neq 0 (
   // 插话轮次）由桥接的 session/follow 旁观流转发到这里，只广播给在线设备、不落库。
   app.post(["/api/agent/dsh-stream", "/api/agent/:backend/stream"], async (req: any, res) => {
     try {
+      if (!requireBridgeEventE2e(req, res)) return;
       const backend = String(req.params?.backend || req.body?.backend || "dsh").trim().toLowerCase();
       if (!/^[a-z0-9_-]{1,24}$/.test(backend)) return res.status(400).json({ error: "无效的 Agent 后端" });
       const cleanToken = (req.body?.token || "").toString().trim();
@@ -8919,9 +10163,13 @@ if %errorlevel% neq 0 (
       }
       const appSessionId = `${backend}:${rawSid}`;
       io.to(`user_${owner}`).emit("dsh_stream", {
+        type: "dsh_stream",
         userId: owner,
         sessionId: appSessionId,
         events,
+        e2e: req.body?.e2e,
+        // 桥接签名的原始逻辑消息（sessionId 为 DSH 原始 id，不带 dsh: 前缀）——App 验签后用 bridgeMsg.events
+        bridgeMsg: e2eBridgeEventOf(req.body, "dsh_stream"),
       });
       res.json({ success: true, forwarded: events.length });
     } catch (err: any) {
@@ -8942,6 +10190,8 @@ if %errorlevel% neq 0 (
       const limit = Math.max(1, Math.min(200, Number(req.body?.limit) || 60));
       if (!userId || !rawSid) return res.status(400).json({ error: "缺少 userId 或 sessionId" });
       if (!(await verifyUserIdentity(req, res, userId, "读取 DSH 会话消息"))) return;
+      const e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
       if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
       const owner = await resolveTokenOwnerUserId(token);
       if (owner !== userId) return res.status(403).json({ error: "该桥接不属于当前账号" });
@@ -8954,7 +10204,7 @@ if %errorlevel% neq 0 (
       const msgType = isDsh ? "dsh_fetch_history" : "agent_history";
       const resultType = isDsh ? "dsh_history_result" : "agent_history_result";
       const taskId = `${backend}_history_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      ws.send(JSON.stringify({ type: msgType, taskId, backend, sessionId: rawSid, limit }));
+      ws.send(JSON.stringify(e2eAttachCommand({ type: msgType, taskId, backend, sessionId: rawSid, limit }, e2e)));
       console.log(`[DSH History] 已下发按需取历史 user=${userId} sid=${rawSid.slice(0, 20)}… task=${taskId}`);
       const result = await new Promise<any>((resolve) => {
         const timer = setTimeout(() => {
@@ -8973,9 +10223,10 @@ if %errorlevel% neq 0 (
         };
         ws.on("message", listener);
       });
+      if (rejectOldBridgeResult(res, result)) return;
       if (result?.success === false || !Array.isArray(result?.messages)) {
         console.warn(`[DSH History] 桥接未返回有效结果 task=${taskId}: ${String(JSON.stringify(result)).slice(0, 160)}`);
-        return res.status(502).json({ error: result?.error || "电脑端未能读取这条会话" });
+        return res.status(502).json({ error: result?.error || "电脑端未能读取这条会话", bridgeMsg: result });
       }
       const appSessionId = `${backend}:${rawSid}`;
       const messages = result.messages
@@ -8987,7 +10238,7 @@ if %errorlevel% neq 0 (
           content: String(m.content),
           createdAt: m.createdAt || new Date().toISOString(),
         }));
-      res.json({ success: true, messages });
+      res.json({ success: true, messages, bridgeMsg: result });
     } catch (err: any) {
       console.error("[DSH History] 失败:", err?.message ?? err);
       res.status(500).json({ error: "Failed to read DSH history" });
@@ -9007,6 +10258,8 @@ if %errorlevel% neq 0 (
       if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
       if (!userId || !rawSid) return res.status(400).json({ error: "缺少 userId 或 sessionId" });
       if (!(await verifyUserIdentity(req, res, userId, "读取 DSH 队列状态"))) return;
+      const e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
       if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
       const owner = await resolveTokenOwnerUserId(token);
       if (owner !== userId) return res.status(403).json({ error: "该桥接不属于当前账号" });
@@ -9019,7 +10272,7 @@ if %errorlevel% neq 0 (
       const msgType = isDsh ? "dsh_queue_state" : "agent_queue_state";
       const resultType = isDsh ? "dsh_queue_state_result" : "agent_queue_state_result";
       const taskId = `${backend}_queue_state_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      ws.send(JSON.stringify({ type: msgType, taskId, backend, sessionId: rawSid }));
+      ws.send(JSON.stringify(e2eAttachCommand({ type: msgType, taskId, backend, sessionId: rawSid }, e2e)));
       const result = await new Promise<any>((resolve) => {
         const timer = setTimeout(() => {
           ws.off("message", listener);
@@ -9037,10 +10290,11 @@ if %errorlevel% neq 0 (
         };
         ws.on("message", listener);
       });
+      if (rejectOldBridgeResult(res, result)) return;
       if (result?.success !== true || !result?.state) {
-        return res.status(502).json({ error: result?.error || "电脑端未能读取 DSH 队列状态" });
+        return res.status(502).json({ error: result?.error || "电脑端未能读取 DSH 队列状态", bridgeMsg: result });
       }
-      return res.json({ success: true, state: result.state });
+      return res.json({ success: true, state: result.state, bridgeMsg: result });
     } catch (err: any) {
       console.error("[DSH Queue State] 失败:", err?.message ?? err);
       return res.status(500).json({ error: "Failed to read DSH queue state" });
@@ -9068,6 +10322,8 @@ if %errorlevel% neq 0 (
         return res.status(400).json({ error: "消息不能为空（需要文字、图片或附件）" });
       }
       if (!(await verifyUserIdentity(req, res, userId, "向 DSH 会话发送消息"))) return;
+      const e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
       if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
       const owner = await resolveTokenOwnerUserId(token);
       if (owner !== userId) return res.status(403).json({ error: "该桥接不属于当前账号" });
@@ -9080,7 +10336,7 @@ if %errorlevel% neq 0 (
       const msgType = isDsh ? "dsh_prompt" : "agent_prompt";
       const resultType = isDsh ? "dsh_prompt_result" : "agent_prompt_result";
       const taskId = `${backend}_prompt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      ws.send(JSON.stringify({
+      ws.send(JSON.stringify(e2eAttachCommand({
         type: msgType,
         taskId,
         backend,
@@ -9089,7 +10345,7 @@ if %errorlevel% neq 0 (
         images: images.slice(0, 12),
         attachments: attachments.slice(0, 12),
         mode,
-      }));
+      }, e2e)));
       const result = await new Promise<any>((resolve) => {
         const timer = setTimeout(() => {
           ws.off("message", listener);
@@ -9107,15 +10363,17 @@ if %errorlevel% neq 0 (
         };
         ws.on("message", listener);
       });
+      if (rejectOldBridgeResult(res, result)) return;
       if (result?.success !== true) {
         return res.status(200).json({
           success: false,
           error: result?.error || "电脑端未能接收这条消息",
           code: result?.code || "",
           state: result?.state || null,
+          bridgeMsg: result,
         });
       }
-      return res.json({ success: true, mode, state: result?.state || null });
+      return res.json({ success: true, mode, state: result?.state || null, bridgeMsg: result });
     } catch (err: any) {
       console.error("[DSH Prompt] 失败:", err?.message ?? err);
       return res.status(500).json({ error: "Failed to send DSH prompt" });
@@ -9134,6 +10392,8 @@ if %errorlevel% neq 0 (
       if (rawSid.startsWith("dsh:")) rawSid = rawSid.slice(4);
       if (!userId || !rawSid) return res.status(400).json({ error: "缺少 userId 或 sessionId" });
       if (!(await verifyUserIdentity(req, res, userId, "终止 DSH 当前轮次"))) return;
+      const e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
       if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
       const owner = await resolveTokenOwnerUserId(token);
       if (owner !== userId) return res.status(403).json({ error: "该桥接不属于当前账号" });
@@ -9146,12 +10406,12 @@ if %errorlevel% neq 0 (
       const msgType = isDsh ? "dsh_cancel" : "agent_cancel";
       const resultType = isDsh ? "dsh_cancel_result" : "agent_cancel_result";
       const taskId = `${backend}_cancel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      ws.send(JSON.stringify({
+      ws.send(JSON.stringify(e2eAttachCommand({
         type: msgType,
         taskId,
         backend,
         sessionId: rawSid,
-      }));
+      }, e2e)));
       const result = await new Promise<any>((resolve) => {
         const timer = setTimeout(() => {
           ws.off("message", listener);
@@ -9169,14 +10429,16 @@ if %errorlevel% neq 0 (
         };
         ws.on("message", listener);
       });
+      if (rejectOldBridgeResult(res, result)) return;
       if (result?.success !== true) {
         return res.status(200).json({
           success: false,
           error: result?.error || "电脑端未能终止当前轮次",
           state: result?.state || null,
+          bridgeMsg: result,
         });
       }
-      return res.json({ success: true, state: result?.state || null });
+      return res.json({ success: true, state: result?.state || null, bridgeMsg: result });
     } catch (err: any) {
       console.error("[DSH Cancel] 失败:", err?.message ?? err);
       return res.status(500).json({ error: "Failed to cancel DSH turn" });
@@ -9211,6 +10473,8 @@ if %errorlevel% neq 0 (
         action = { kind, content: blocks };
       }
       if (!(await verifyUserIdentity(req, res, userId, "修改 DSH 排队消息"))) return;
+      const e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
       if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
       const owner = await resolveTokenOwnerUserId(token);
       if (owner !== userId) return res.status(403).json({ error: "该桥接不属于当前账号" });
@@ -9223,14 +10487,14 @@ if %errorlevel% neq 0 (
       const msgType = isDsh ? "dsh_queue_action" : "agent_queue_action";
       const resultType = isDsh ? "dsh_queue_action_result" : "agent_queue_action_result";
       const taskId = `${backend}_queue_action_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      ws.send(JSON.stringify({
+      ws.send(JSON.stringify(e2eAttachCommand({
         type: msgType,
         taskId,
         backend,
         sessionId: rawSid,
         itemId,
         action,
-      }));
+      }, e2e)));
       const result = await new Promise<any>((resolve) => {
         const timer = setTimeout(() => {
           ws.off("message", listener);
@@ -9248,15 +10512,17 @@ if %errorlevel% neq 0 (
         };
         ws.on("message", listener);
       });
+      if (rejectOldBridgeResult(res, result)) return;
       if (result?.success !== true) {
         return res.status(200).json({
           success: false,
           error: result?.error || "电脑端未能完成队列操作",
           code: result?.code || "",
           state: result?.state || null,
+          bridgeMsg: result,
         });
       }
-      return res.json({ success: true, state: result?.state || null });
+      return res.json({ success: true, state: result?.state || null, bridgeMsg: result });
     } catch (err: any) {
       console.error("[DSH Queue Action] 失败:", err?.message ?? err);
       return res.status(500).json({ error: "Failed to update DSH queue item" });
@@ -9277,6 +10543,8 @@ if %errorlevel% neq 0 (
       const archived = req.body?.archived === true;
       if (!userId || !rawSid) return res.status(400).json({ error: "缺少 userId 或 sessionId" });
       if (!(await verifyUserIdentity(req, res, userId, "归档 DSH 会话"))) return;
+      const e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
       if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
       const owner = await resolveTokenOwnerUserId(token);
       if (owner !== userId) return res.status(403).json({ error: "该桥接不属于当前账号" });
@@ -9293,7 +10561,7 @@ if %errorlevel% neq 0 (
       const commandType = isDsh
         ? (archived ? "dsh_archive_session" : "dsh_unarchive_session")
         : (archived ? "agent_archive_session" : "agent_unarchive_session");
-      ws.send(JSON.stringify({ type: commandType, taskId, backend, sessionId: rawSid }));
+      ws.send(JSON.stringify(e2eAttachCommand({ type: commandType, taskId, backend, sessionId: rawSid }, e2e)));
       const result = await new Promise<any>((resolve) => {
         const timer = setTimeout(() => {
           ws.off("message", listener);
@@ -9311,8 +10579,9 @@ if %errorlevel% neq 0 (
         };
         ws.on("message", listener);
       });
+      if (rejectOldBridgeResult(res, result)) return;
       if (result?.success !== true) {
-        return res.status(502).json({ error: result?.error || (archived ? "电脑端归档失败" : "电脑端取消归档失败") });
+        return res.status(502).json({ error: result?.error || (archived ? "电脑端归档失败" : "电脑端取消归档失败"), bridgeMsg: result });
       }
       const appId = `${backend}:${rawSid}`;
       await withFileLock(SESSIONS_FILE, async () => {
@@ -9326,7 +10595,7 @@ if %errorlevel% neq 0 (
         }
       });
       io.to(`user_${userId}`).emit("sessions_updated", { userId });
-      res.json({ success: true, archived });
+      res.json({ success: true, archived, bridgeMsg: result });
     } catch (err: any) {
       console.error("[DSH Archive] 失败:", err?.message ?? err);
       res.status(500).json({ error: "Failed to archive DSH session" });
@@ -9347,6 +10616,8 @@ if %errorlevel% neq 0 (
       const title = String(req.body?.title || "").trim().slice(0, 200);
       if (!userId || !rawSid || !title) return res.status(400).json({ error: "缺少 userId、sessionId 或标题" });
       if (!(await verifyUserIdentity(req, res, userId, "重命名 DSH 会话"))) return;
+      const e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
       if (!isPlausibleAgentToken(token)) return res.status(401).json({ error: "无效或缺失的 Agent Token" });
       const owner = await resolveTokenOwnerUserId(token);
       if (owner !== userId) return res.status(403).json({ error: "该桥接不属于当前账号" });
@@ -9359,7 +10630,7 @@ if %errorlevel% neq 0 (
       const msgType = isDsh ? "dsh_rename_session" : "agent_rename_session";
       const resultType = isDsh ? "dsh_rename_session_result" : "agent_rename_session_result";
       const taskId = `${backend}_rename_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      ws.send(JSON.stringify({ type: msgType, taskId, backend, sessionId: rawSid, title }));
+      ws.send(JSON.stringify(e2eAttachCommand({ type: msgType, taskId, backend, sessionId: rawSid, title }, e2e)));
       const result = await new Promise<any>((resolve) => {
         const timer = setTimeout(() => {
           ws.off("message", listener);
@@ -9377,8 +10648,9 @@ if %errorlevel% neq 0 (
         };
         ws.on("message", listener);
       });
+      if (rejectOldBridgeResult(res, result)) return;
       if (result?.success !== true) {
-        return res.status(502).json({ error: result?.error || "电脑端重命名失败" });
+        return res.status(502).json({ error: result?.error || "电脑端重命名失败", bridgeMsg: result });
       }
       const appId = `${backend}:${rawSid}`;
       let updated = false;
@@ -9397,7 +10669,7 @@ if %errorlevel% neq 0 (
         }
       });
       if (updated) io.to(`user_${userId}`).emit("sessions_updated", { userId });
-      res.json({ success: true, title });
+      res.json({ success: true, title, bridgeMsg: result });
     } catch (err: any) {
       console.error("[DSH Rename] 失败:", err?.message ?? err);
       res.status(500).json({ error: "Failed to rename DSH session" });
@@ -9432,17 +10704,20 @@ if %errorlevel% neq 0 (
   // Agent waiting approval notification from polling bridge
   app.post("/api/agent/waiting-approval", (req, res) => {
     try {
+      if (!requireBridgeEventE2e(req, res)) return;
       const { taskId, token, approval } = req.body;
+      const bridgeMsg = e2eBridgeEventOf(req.body, "waiting_approval");
       const pending = pendingAgentTasks.get(taskId);
       if (pending) {
         touchPendingAgentTask(taskId);
         io.to(`user_${pending.userId}`).emit("agent_waiting_approval", {
           taskId,
           messageId: pending.assistantMessageId,
-          approval
+          approval,
+          bridgeMsg,
         });
       } else {
-        io.emit("agent_waiting_approval", { taskId, approval });
+        io.emit("agent_waiting_approval", { taskId, approval, bridgeMsg });
       }
       res.json({ success: true });
     } catch (err: any) {
@@ -9469,6 +10744,8 @@ if %errorlevel% neq 0 (
     questions: any[];
     state?: 'pending' | 'waiting' | 'orphaned';
     deferred?: boolean;
+    /** 桥接签名过的原始消息（App 验签用；中继只透传） */
+    bridgeMsg?: any;
   }) => {
     prunePendingQuestions();
     const agent = connectedAgents.get(qToken);
@@ -9490,6 +10767,7 @@ if %errorlevel% neq 0 (
       state: question.state ?? (question.deferred === true ? 'orphaned' : 'pending'),
       deferred: (question.state ?? (question.deferred === true ? 'orphaned' : 'pending')) === 'orphaned',
       at: Date.now(),
+      ...(question.bridgeMsg ? { bridgeMsg: question.bridgeMsg } : {}),
     };
     pendingQuestions.set(question.questionId, { ...payload, token: qToken, userId: userId || undefined });
     savePendingDecisions();
@@ -9517,6 +10795,7 @@ if %errorlevel% neq 0 (
 
   app.post("/api/agent/waiting-question", (req, res) => {
     try {
+      if (!requireBridgeEventE2e(req, res)) return;
       const { token, questionId, sessionId, questions, deferred, state } = req.body || {};
       const qid = (questionId || "").toString().trim();
       if (!qid) return res.status(400).json({ error: "缺少 questionId" });
@@ -9527,6 +10806,7 @@ if %errorlevel% neq 0 (
         questions: Array.isArray(questions) ? questions : [],
         state,
         deferred: deferred === true,
+        bridgeMsg: e2eBridgeEventOf(req.body, "waiting_question"),
       });
       res.json({ success: true });
     } catch (err: any) {
@@ -9584,12 +10864,15 @@ if %errorlevel% neq 0 (
         return res.status(404).json({ error: "Agent not connected or offline" });
       }
 
+      const e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
       const isDecline = decline === true;
       const payload = {
         type: isDecline ? "decline_question" : "answer_question",
         questionId: qid,
         answers: Array.isArray(answers) ? answers : [],
       };
+      e2eAttachCommand(payload, e2e);
 
       if (agent.ws && agent.ws.readyState === WSWebSocket.OPEN) {
         agent.ws.send(JSON.stringify(payload));
@@ -9733,6 +11016,8 @@ if %errorlevel% neq 0 (
     reason?: string;
     state?: 'pending' | 'waiting' | 'orphaned';
     deferred?: boolean;
+    /** 桥接签名过的原始消息（App 验签用；中继只透传） */
+    bridgeMsg?: any;
   }) => {
     prunePendingApprovals();
     const agent = connectedAgents.get(aToken);
@@ -9755,6 +11040,7 @@ if %errorlevel% neq 0 (
       state: approval.state ?? (approval.deferred === true ? 'orphaned' : 'pending'),
       deferred: (approval.state ?? (approval.deferred === true ? 'orphaned' : 'pending')) === 'orphaned',
       at: Date.now(),
+      ...(approval.bridgeMsg ? { bridgeMsg: approval.bridgeMsg } : {}),
     };
     pendingApprovals.set(approval.approvalId, { ...payload, token: aToken, userId: userId || undefined });
     savePendingDecisions();
@@ -9771,17 +11057,19 @@ if %errorlevel% neq 0 (
   // 桥接轮询通道的审批事件入口（WS 通道见 agent hub 的 approval_requested 分支）
   app.post("/api/agent/approval-event", (req, res) => {
     try {
+      if (!requireBridgeEventE2e(req, res)) return;
       const { token, type, approvalId, sessionId, tool, reason, deferred, state } = req.body || {};
       const aid = (approvalId || "").toString().trim();
       if (!aid) return res.status(400).json({ error: "缺少 approvalId" });
       const aToken = (token || "").toString().trim();
+      const bridgeMsg = e2eBridgeEventOf(req.body, type === "approval_closed" ? "approval_closed" : "approval_requested");
       if (type === "approval_closed") {
         pendingApprovals.delete(aid);
         savePendingDecisions();
-        io.emit("agent_approval_resolved", { approvalId: aid, outcome: "resolved" });
+        io.emit("agent_approval_resolved", { approvalId: aid, outcome: "resolved", bridgeMsg });
         return res.json({ success: true });
       }
-      void deliverApprovalToUser(aToken, { approvalId: aid, sessionId, tool, reason, state, deferred: deferred === true });
+      void deliverApprovalToUser(aToken, { approvalId: aid, sessionId, tool, reason, state, deferred: deferred === true, bridgeMsg });
       res.json({ success: true });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -9831,12 +11119,15 @@ if %errorlevel% neq 0 (
         return res.status(404).json({ error: "Agent not connected or offline" });
       }
 
+      const e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
       const approvePayload = {
         type: "agent_approve",
         taskId,
         approvalId,
         action: action || "allow"
       };
+      e2eAttachCommand(approvePayload, e2e);
 
       if (agent.ws && agent.ws.readyState === WSWebSocket.OPEN) {
         agent.ws.send(JSON.stringify(approvePayload));
@@ -9873,9 +11164,11 @@ if %errorlevel% neq 0 (
       if (!isPlausibleAgentToken(targetToken)) {
         return res.status(401).json({ error: "无效或缺失的 Agent Token" });
       }
+      const e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
       const agent = connectedAgents.get(targetToken);
       if (agent) {
-        const renamePayload = { type: "rename_session", sessionId, title };
+        const renamePayload = e2eAttachCommand({ type: "rename_session", sessionId, title }, e2e);
         if (agent.ws && agent.ws.readyState === WSWebSocket.OPEN) {
           agent.ws.send(JSON.stringify(renamePayload));
         } else if (agent.pendingPollResolvers && agent.pendingPollResolvers.length > 0) {
@@ -9900,9 +11193,11 @@ if %errorlevel% neq 0 (
       if (!isPlausibleAgentToken(targetToken)) {
         return res.status(401).json({ error: "无效或缺失的 Agent Token" });
       }
+      const e2e = requireCommandE2e(req, res);
+      if (!e2e) return;
       const agent = connectedAgents.get(targetToken);
       if (agent) {
-        const archPayload = { type: "archive_session", sessionId };
+        const archPayload = e2eAttachCommand({ type: "archive_session", sessionId }, e2e);
         if (agent.ws && agent.ws.readyState === WSWebSocket.OPEN) {
           agent.ws.send(JSON.stringify(archPayload));
         } else if (agent.pendingPollResolvers && agent.pendingPollResolvers.length > 0) {
@@ -9943,10 +11238,12 @@ if %errorlevel% neq 0 (
         if (!isPlausibleAgentToken(targetToken)) {
           return res.status(401).json({ error: "无效或缺失的 Agent Token" });
         }
+        const e2e = requireCommandE2e(req, res);
+        if (!e2e) return;
         const agent = connectedAgents.get(targetToken);
         if (agent && agent.ws && agent.ws.readyState === 1) {
           try {
-            agent.ws.send(JSON.stringify({ type: "cancel_task", taskId }));
+            agent.ws.send(JSON.stringify(e2eAttachCommand({ type: "cancel_task", taskId }, e2e)));
           } catch {}
         }
 
@@ -10330,6 +11627,56 @@ if %errorlevel% neq 0 (
   // =========================================================================
   // Bridge 扫码动态授权握手核心接口 (OAuth 2.0 Device Flow 扫码模型)
   // =========================================================================
+  /**
+   * E2E 守卫（App→桥接 指令）：取请求体里的命令信封；缺失/结构非法直接回 426。
+   * 旧版 App 不带 e2e → code=CLIENT_TOO_OLD（强制升级）。验签由桥接端用设备公钥完成。
+   */
+  function requireCommandE2e(req: any, res: any): any | null {
+    const env = req?.body?.e2e;
+    const err = e2eValidateCommandEnvelope(env);
+    if (err) {
+      res.status(426).json({
+        success: false,
+        code: err === "E2E_REQUIRED" ? "CLIENT_TOO_OLD" : "E2E_INVALID",
+        e2e: err,
+        error: err === "E2E_REQUIRED"
+          ? "当前 App 版本过旧：已启用端到端签名校验，请升级 App 后重试"
+          : `指令签名信封无效（${err}），请重新配对或升级 App`,
+      });
+      return null;
+    }
+    return env;
+  }
+
+  /** 桥接结果必须带签名信封；旧桥接回 426 + BRIDGE_TOO_OLD（提示升级电脑端）。 */
+  function rejectOldBridgeResult(res: any, result: any, status = 426): boolean {
+    const code = e2eBridgeError(result);
+    if (!code) return false;
+    res.status(status).json({
+      success: false,
+      code,
+      error: code === "BRIDGE_TOO_OLD"
+        ? "电脑端桥接版本过旧：已启用端到端签名校验，请更新电脑端 App / 桥接脚本后重试"
+        : "电脑端桥接返回的签名信封无效，请重启电脑端 App / 桥接",
+      bridgeMsg: result ?? null,
+    });
+    return true;
+  }
+
+  /** 桥接→中继 的 HTTP 事件必须带签名信封（旧桥接一律 426 BRIDGE_TOO_OLD）。 */
+  function requireBridgeEventE2e(req: any, res: any): boolean {
+    const err = e2eValidateResultEnvelope(req?.body?.e2e);
+    if (!err) return true;
+    res.status(426).json({
+      success: false,
+      code: err === "E2E_REQUIRED" ? "BRIDGE_TOO_OLD" : "BRIDGE_E2E_INVALID",
+      error: err === "E2E_REQUIRED"
+        ? "电脑端桥接版本过旧：已启用端到端签名校验，请更新电脑端 App / 桥接脚本后重试"
+        : "电脑端桥接消息的签名信封无效",
+    });
+    return false;
+  }
+
   interface BridgeAuthSession {
     sessionCode: string;
     createdAt: number;
@@ -10339,8 +11686,38 @@ if %errorlevel% neq 0 (
     authorizedAccount?: string;
     /** 发起配对的用户 ID（扫码者身份校验通过后写入） */
     authorizedUserId?: string;
+    /** E2E 设备配对注册（App 扫码时随 auth-confirm 提交；中继只转发，不含 pairSecret） */
+    e2ePair?: any;
+    /** E2E 配对请求 id（App 生成；用于 /api/bridge/e2e-pair 轮询校验结果） */
+    pairId?: string;
   }
   const bridgeAuthSessions = new Map<string, BridgeAuthSession>();
+  /**
+   * E2E 配对请求/结果（内存，2 分钟过期）：
+   *   · --token 托管模式：App POST /api/bridge/e2e-pair 写入 pending → 桥接
+   *     POST /api/bridge/e2e-pair-poll 取走 → 验 proof 后回传 results → App GET /api/bridge/e2e-pair 取结果。
+   *   · 扫码模式：auth-confirm 时也在这里登记一条（viaAuthPoll=true，不由 e2e-pair-poll 下发），
+   *     桥接验完 proof 后走同一个 e2e-pair-poll 回传结果。
+   * 中继永远看不到 pairSecret；proof 是否有效只有桥接能判断。
+   */
+  interface E2EPairRequest {
+    pairId: string;
+    token: string;
+    ownerUserId: string;
+    e2ePair: any;
+    status: "pending" | "approved" | "rejected" | "expired";
+    createdAt: number;
+    expiresAt: number;
+    deliveredAt?: number;
+    viaAuthPoll?: boolean;
+    code?: string;
+    message?: string;
+    deviceName?: string;
+    addedAt?: string;
+    resolvedAt?: number;
+  }
+  const e2ePairRequests = new Map<string, E2EPairRequest>();
+  const E2E_PAIR_TTL_MS = 120 * 1000;
 
   /**
    * 取（必要时创建）某用户的 Agent 配对 Token，并落盘。
@@ -10405,6 +11782,11 @@ if %errorlevel% neq 0 (
     for (const [code, sess] of bridgeAuthSessions.entries()) {
       if (now > sess.expiresAt + 60000) {
         bridgeAuthSessions.delete(code);
+      }
+    }
+    for (const [pid, rec] of e2ePairRequests.entries()) {
+      if (now > rec.expiresAt + 600000) {
+        e2ePairRequests.delete(pid);
       }
     }
   }, 30000);
@@ -10518,6 +11900,25 @@ if %errorlevel% neq 0 (
         return res.status(410).json({ success: false, error: "配对码已过期，请在电脑端重新生成二维码" });
       }
 
+      // E2E 设备配对（强制）：旧版 App 的扫码请求没有 e2ePair → 426 强制升级。
+      // e2ePair 只含公开信息 + HMAC proof（用二维码里的 pairSecret 算），中继看不到 pairSecret。
+      const pairInfo = (req.body || {}).e2ePair;
+      if (!pairInfo) {
+        return res.status(426).json({
+          success: false,
+          code: "CLIENT_TOO_OLD",
+          error: "当前 App 版本过旧：扫码配对已启用端到端签名（E2E），请升级 App 后重试",
+        });
+      }
+      const pairErr = e2eValidatePairInfo(pairInfo);
+      if (pairErr) {
+        return res.status(400).json({
+          success: false,
+          code: pairErr,
+          error: `配对信息无效（${pairErr}），请升级 App 后重新扫码`,
+        });
+      }
+
       // token 由服务端产生并存储（唯一真源）；兼容旧客户端带来的 token 时予以采纳
       const issuedToken = await resolveOrCreateUserAgentToken(ownerUserId, legacyToken);
       if (!issuedToken) {
@@ -10529,6 +11930,22 @@ if %errorlevel% neq 0 (
       sess.authorizedToken = issuedToken;
       sess.authorizedAccount = ownerUserId;
       sess.authorizedUserId = ownerUserId;
+      const safePair = e2eSanitizePairInfo(pairInfo);
+      sess.e2ePair = safePair;
+      sess.pairId = safePair.pairId;
+      // 登记一条配对记录：桥接验完 proof 后经 /api/bridge/e2e-pair-poll 回传结果，
+      // App 轮询 GET /api/bridge/e2e-pair?pairId=... 取结果（viaAuthPoll=true：不由 poll 下发）
+      e2ePairRequests.set(safePair.pairId, {
+        pairId: safePair.pairId,
+        token: issuedToken,
+        ownerUserId,
+        e2ePair: safePair,
+        status: "pending",
+        createdAt: Date.now(),
+        expiresAt: Date.now() + E2E_PAIR_TTL_MS,
+        deliveredAt: Date.now(),
+        viaAuthPoll: true,
+      });
 
       console.log(`[Bridge Auth] 配对码 ${cleanCode} 已由用户 ${ownerUserId} 确认授权`);
 
@@ -10537,6 +11954,7 @@ if %errorlevel% neq 0 (
       res.json({
         success: true,
         message: "授权成功！电脑端正在自动完成握手并上线...",
+        pairId: safePair.pairId,
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -10575,6 +11993,7 @@ if %errorlevel% neq 0 (
           token,
           account,
           message: "授权成功！已下发凭证。",
+          ...(sess.e2ePair ? { e2ePair: sess.e2ePair, pairId: sess.pairId } : {}),
         });
       }
 
@@ -10583,6 +12002,164 @@ if %errorlevel% neq 0 (
         status: "pending",
         remainingSeconds: Math.max(0, Math.floor((sess.expiresAt - Date.now()) / 1000)),
       });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 4. E2E 设备配对（--token 托管模式：桥接启动时打印带 bkid/bk/ps 的二维码）
+  //    App 扫码后用 ps 算 HMAC proof，经本接口把注册信息交给中继排队；中继只转发，
+  //    看不到 pairSecret，也无法伪造/替换设备公钥（proof 只有桥接能验）。
+  app.post("/api/bridge/e2e-pair", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const userId = String(body.userId || "").trim();
+      const token = String(body.token || "").trim();
+      const pairInfo = body.e2ePair;
+      if (!userId) return res.status(400).json({ success: false, error: "缺少 userId" });
+      if (!(await verifyUserIdentity(req, res, userId, "端到端设备配对"))) return;
+      if (!isPlausibleAgentToken(token)) {
+        return res.status(401).json({ success: false, error: "无效或缺失的 Agent Token" });
+      }
+      const owner = await resolveTokenOwnerUserId(token);
+      if (!owner || owner !== userId) {
+        return res.status(403).json({ success: false, error: "该桥接 Token 不属于当前账号" });
+      }
+      if (!pairInfo) {
+        return res.status(426).json({
+          success: false,
+          code: "CLIENT_TOO_OLD",
+          error: "当前 App 版本过旧：设备配对需要端到端签名（E2E），请升级 App 后重试",
+        });
+      }
+      const pairErr = e2eValidatePairInfo(pairInfo);
+      if (pairErr) {
+        return res.status(400).json({ success: false, code: pairErr, error: `配对信息无效（${pairErr}）` });
+      }
+      const safePair = e2eSanitizePairInfo(pairInfo);
+      const now = Date.now();
+      const existing = e2ePairRequests.get(safePair.pairId);
+      if (existing && existing.token !== token) {
+        return res.status(403).json({ success: false, error: "配对请求与桥接不匹配" });
+      }
+      const keepStatus = existing && existing.status !== "expired" ? existing.status : "pending";
+      e2ePairRequests.set(safePair.pairId, {
+        pairId: safePair.pairId,
+        token,
+        ownerUserId: userId,
+        e2ePair: safePair,
+        status: keepStatus as E2EPairRequest["status"],
+        createdAt: existing?.createdAt || now,
+        expiresAt: existing && existing.status !== "expired" ? existing.expiresAt : now + E2E_PAIR_TTL_MS,
+        deliveredAt: existing?.deliveredAt,
+        viaAuthPoll: false,
+        ...(keepStatus === "approved" || keepStatus === "rejected" ? {
+          code: existing?.code,
+          message: existing?.message,
+          deviceName: existing?.deviceName,
+          addedAt: existing?.addedAt,
+          resolvedAt: existing?.resolvedAt,
+        } : {}),
+      });
+      const rec = e2ePairRequests.get(safePair.pairId)!;
+      return res.json({
+        success: true,
+        pairId: rec.pairId,
+        status: rec.status,
+        expiresIn: Math.max(0, Math.floor((rec.expiresAt - now) / 1000)),
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // App 轮询配对结果（必须带登录身份 + 只能是自己的请求）
+  app.get("/api/bridge/e2e-pair", async (req, res) => {
+    try {
+      const userId = String(req.query.userId || "").trim();
+      const pairId = String(req.query.pairId || "").trim();
+      if (!userId || !pairId) return res.status(400).json({ success: false, error: "缺少 userId 或 pairId" });
+      if (!(await verifyUserIdentity(req, res, userId, "查询端到端配对结果"))) return;
+      const rec = e2ePairRequests.get(pairId);
+      if (!rec) {
+        return res.json({ success: true, status: "pending", pairId, message: "等待电脑端校验" });
+      }
+      if (rec.ownerUserId !== userId) {
+        return res.status(403).json({ success: false, error: "无权查看该配对请求" });
+      }
+      const now = Date.now();
+      if (rec.status === "pending" && now > rec.expiresAt) {
+        rec.status = "expired";
+      }
+      return res.json({
+        success: true,
+        status: rec.status,
+        pairId,
+        code: rec.code || "",
+        message: rec.message || "",
+        deviceId: rec.e2ePair?.deviceId || "",
+        deviceName: rec.deviceName || rec.e2ePair?.deviceName || "",
+        bkid: rec.e2ePair?.bkid || "",
+        ...(rec.addedAt ? { addedAt: rec.addedAt } : {}),
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 桥接轮询：回传上一批配对校验结果 + 取走待校验的配对请求（用桥接 token 鉴权）
+  app.post("/api/bridge/e2e-pair-poll", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const token = String(body.token || "").trim();
+      if (!isPlausibleAgentToken(token)) {
+        return res.status(401).json({ success: false, error: "无效或缺失的 Agent Token" });
+      }
+      const owner = await resolveTokenOwnerUserId(token);
+      if (!owner) return res.status(403).json({ success: false, error: "Token 未绑定任何账号" });
+      const now = Date.now();
+      // 1) 回传结果（桥接用本地 pairSecret 验完 proof 的结论）
+      const results = Array.isArray(body.results) ? body.results.slice(0, 32) : [];
+      for (const r of results) {
+        if (!r || typeof r !== "object") continue;
+        const pid = String(r.pairId || "").trim();
+        if (!pid) continue;
+        let rec = e2ePairRequests.get(pid);
+        if (rec && rec.token !== token) continue; // 不能改别的桥接的配对结果
+        if (!rec) {
+          rec = {
+            pairId: pid,
+            token,
+            ownerUserId: owner,
+            e2ePair: null,
+            status: "pending",
+            createdAt: now,
+            expiresAt: now + E2E_PAIR_TTL_MS,
+            viaAuthPoll: true,
+          };
+          e2ePairRequests.set(pid, rec);
+        }
+        rec.status = r.ok === true ? "approved" : "rejected";
+        rec.code = String(r.code || (r.ok === true ? "OK" : "E2E_PAIR_REJECTED")).slice(0, 64);
+        rec.message = String(r.message || "").slice(0, 200);
+        if (r.ok === true) {
+          if (typeof r.deviceName === "string") rec.deviceName = r.deviceName.slice(0, 64);
+          if (typeof r.addedAt === "string") rec.addedAt = r.addedAt.slice(0, 40);
+        }
+        rec.resolvedAt = now;
+        console.log(`[E2E Pair] ${pid} → ${rec.status} (${rec.code}) owner=${owner}`);
+      }
+      // 2) 取走待校验请求（只下发本 token 的；已下发过的隔 5 秒重发一次防丢）
+      const requests: any[] = [];
+      for (const rec of e2ePairRequests.values()) {
+        if (rec.token !== token || rec.status !== "pending" || rec.viaAuthPoll) continue;
+        if (now > rec.expiresAt) { rec.status = "expired"; continue; }
+        if (rec.deliveredAt && now - rec.deliveredAt < 5000) continue;
+        rec.deliveredAt = now;
+        requests.push({ pairId: rec.pairId, e2ePair: rec.e2ePair });
+        if (requests.length >= 8) break;
+      }
+      return res.json({ success: true, requests });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -10917,6 +12494,29 @@ if %errorlevel% neq 0 (
       clientWs.on("message", async (raw) => {
         try {
           const msg = JSON.parse(raw.toString());
+          // ── E2E：旧版桥接（无签名信封）一律拒绝 ──────────────────────────────
+          // 桥接所有 WS 消息都带 e2e 信封（桥接私钥签名；中继只做结构校验，验签在 App 端）。
+          if (msg.type === "register") {
+            const envErr = e2eValidateResultEnvelope(msg.e2e);
+            if (envErr || msg.clientInfo?.e2e !== true) {
+              console.warn(`[Agent Hub] 拒绝旧版/无签名桥接注册（${envErr || "E2E_MISSING_FLAG"}），要求更新桥接脚本`);
+              try {
+                clientWs.send(JSON.stringify({
+                  type: "bridge_too_old",
+                  code: "BRIDGE_TOO_OLD",
+                  message: "电脑端桥接版本过旧：已启用端到端签名（E2E），请更新电脑端 App / 桥接脚本后重试",
+                }));
+              } catch {}
+              setTimeout(() => { try { clientWs.close(4004, "bridge too old"); } catch {} }, 300);
+              return;
+            }
+          } else if (msg.type !== "pong" && msg.type !== "app_pong") {
+            const envErr = e2eValidateResultEnvelope(msg.e2e);
+            if (envErr) {
+              console.warn(`[Agent Hub] 丢弃无签名/信封非法的桥接消息 type=${msg.type} (${envErr})`);
+              return;
+            }
+          }
           if (msg.type === "register") {
             const updatedToken = (msg.token || token).trim();
             agentInfo.token = updatedToken;
@@ -10930,6 +12530,7 @@ if %errorlevel% neq 0 (
             io.emit("agent_task_step", {
               taskId: msg.taskId,
               step: msg.step,
+              bridgeMsg: msg,
             });
             const pending = pendingAgentTasks.get(msg.taskId);
             if (pending) {
@@ -10941,6 +12542,7 @@ if %errorlevel% neq 0 (
                 tool: msg.tool,
                 status: msg.status,
                 callId: msg.callId,
+                bridgeMsg: msg,
               });
             }
           } else if (msg.type === "agent_content") {
@@ -10952,6 +12554,7 @@ if %errorlevel% neq 0 (
               generationEvents.emit(`content_${pending.assistantMessageId}`, {
                 messageId: pending.assistantMessageId,
                 content: String(msg.content),
+                bridgeMsg: msg,
               });
             }
           } else if (msg.type === "agent_heartbeat") {
@@ -10967,6 +12570,7 @@ if %errorlevel% neq 0 (
                 success: msg.success !== false,
                 output: msg.output || "",
                 steps: msg.steps || [],
+                bridgeMsg: msg,
               });
             }
           } else if (msg.type === "waiting_approval") {
@@ -10977,7 +12581,8 @@ if %errorlevel% neq 0 (
               io.to(`user_${pending.userId}`).emit("agent_waiting_approval", {
                 taskId: msg.taskId,
                 messageId: pending.assistantMessageId,
-                approval: msg.approval
+                approval: msg.approval,
+                bridgeMsg: msg,
               });
               // App 没有 socket.io 客户端，只有 SSE 通道 —— 必须在这里也推一份，
               // 否则"宿主弹选项等用户点"这件事 App 永远看不到。
@@ -10985,18 +12590,20 @@ if %errorlevel% neq 0 (
                 messageId: pending.assistantMessageId,
                 taskId: msg.taskId,
                 approval: msg.approval,
+                bridgeMsg: msg,
               });
             } else {
               io.emit("agent_waiting_approval", {
                 taskId: msg.taskId,
-                approval: msg.approval
+                approval: msg.approval,
+                bridgeMsg: msg,
               });
             }
           } else if (msg.type === "approval_resolved") {
             // 宿主侧已给出结论（用户点了/超时），同步给所有在等的界面
             const resolved = msg.approvalId ? { approvalId: msg.approvalId, outcome: msg.outcome } : msg;
-            io.emit("agent_approval_resolved", resolved);
-            generationEvents.emit('approval_resolved_broadcast', resolved);
+            io.emit("agent_approval_resolved", { ...resolved, bridgeMsg: msg });
+            generationEvents.emit('approval_resolved_broadcast', { ...resolved, bridgeMsg: msg });
           } else if (msg.type === "waiting_question") {
             // 宿主的 ask_user_question 挂起了：桥接轮询到就推上来，转给 App 弹卡片。
             // 注意这里**不依赖 taskId**：用户在电脑网页里发起的一轮同样可能有提问。
@@ -11009,13 +12616,14 @@ if %errorlevel% neq 0 (
               questions: Array.isArray(msg.questions) ? msg.questions : [],
               state: msg.state,
               deferred: msg.deferred === true,
+              bridgeMsg: msg,
             });
           } else if (msg.type === "question_resolved") {
             // 问题已经被答复（在 App 上或在电脑端网页上）→ 让各端把卡片收起来
             const qid = String(msg.questionId || "");
             if (qid) pendingQuestions.delete(qid);
             savePendingDecisions();
-            io.emit("agent_question_resolved", { questionId: qid, reason: msg.reason || "closed" });
+            io.emit("agent_question_resolved", { questionId: qid, reason: msg.reason || "closed", bridgeMsg: msg });
           } else if (msg.type === "approval_requested") {
             // 宿主挂起了授权请求（工具审批 / 文件沙箱越权升级）→ 转给 App 卡片。
             // 同样**不依赖 taskId**：网页端发起的一轮、或后台升级产生的审批都会走到这里。
@@ -11028,13 +12636,14 @@ if %errorlevel% neq 0 (
               reason: msg.reason,
               state: msg.state,
               deferred: msg.deferred === true,
+              bridgeMsg: msg,
             });
           } else if (msg.type === "approval_closed") {
             // 审批已被裁决（App 上、或电脑端网页上）→ 各端收起卡片
             const aid = String(msg.approvalId || "");
             if (aid) pendingApprovals.delete(aid);
             savePendingDecisions();
-            io.emit("agent_approval_resolved", { approvalId: aid, outcome: "resolved" });
+            io.emit("agent_approval_resolved", { approvalId: aid, outcome: "resolved", bridgeMsg: msg });
           } else if (msg.type === "sync_sessions" || msg.type === "sessions_result") {
             agentInfo.workspaces = msg.workspaces || [];
             agentInfo.sessions = msg.sessions || [];
@@ -11047,7 +12656,8 @@ if %errorlevel% neq 0 (
                 token,
                 workspaces: agentInfo.workspaces,
                 sessions: agentInfo.sessions,
-                models: agentInfo.models || []
+                models: agentInfo.models || [],
+                bridgeMsg: msg,
               });
             } else {
               console.warn(`[Security] agent_sessions_updated 归属未知，已跳过广播（token=${String(token).slice(0, 7)}…）`);
@@ -12409,6 +14019,9 @@ if %errorlevel% neq 0 (
   // 天气 / 定位（#78/#66）：接口挂载在 Vite 之前，并启动后台天气刷新定时器。
   registerWeatherRoutes(app);
   startWeatherBackgroundRefresh();
+
+  // 文件互传（#69）：接口挂载在 Vite 之前；广播走 io.to(user_<id>)，由上面的包装层镜像到 /ws/app。
+  registerFileTransferRoutes(app, io);
 
   // Vite integration
   if (process.env.NODE_ENV !== "production") {

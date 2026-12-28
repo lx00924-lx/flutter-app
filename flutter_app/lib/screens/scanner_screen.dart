@@ -4,8 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:provider/provider.dart';
+import '../config/app_config.dart';
 import '../providers/settings_provider.dart';
-import '../services/sync_service.dart';
+import '../services/e2e_service.dart';
 import '../utils/app_colors.dart';
 
 class ScannerScreen extends StatefulWidget {
@@ -22,6 +23,7 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
 
   bool _isProcessing = false;
   bool _torchEnabled = false;
+  String _statusText = '正在验证并握手连接...';
 
   @override
   void initState() {
@@ -61,34 +63,25 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
   }
 
   Future<void> _processAuthCode(String code) async {
-    setState(() => _isProcessing = true);
+    setState(() {
+      _isProcessing = true;
+      _statusText = '正在验证并握手连接...';
+    });
     _controller.stop();
 
-    String authCode = code;
-    // 解析支持三种格式：
-    //   1) 电脑端 bridge 生成的二维码：URL 形如 https://host?authSession=AUTH_XXXXXX
-    //   2) 自定义协议前缀：lx_auth:AUTH_XXXXXX
-    //   3) JSON：{"authCode": "..."} / {"code": "..."} / {"sessionCode": "..."}
-    if (code.startsWith('lx_auth:')) {
-      authCode = code.substring('lx_auth:'.length).trim();
-    } else if (code.startsWith('{') && code.endsWith('}')) {
-      try {
-        final json = jsonDecode(code);
-        authCode = (json['sessionCode'] ?? json['authCode'] ?? json['code'] ?? authCode)
-            .toString()
-            .trim();
-      } catch (_) {}
-    } else if (code.contains('authSession=') || code.contains('authCode=')) {
-      // 关键修复：bridge 的二维码内容是 URL，此前未解析参数，
-      // 导致把整条 URL 当成配对码提交，服务端必然查不到该会话。
-      try {
-        final uri = Uri.parse(code);
-        authCode = (uri.queryParameters['authSession'] ??
-                uri.queryParameters['authCode'] ??
-                uri.queryParameters['sessionCode'] ??
-                authCode)
-            .trim();
-      } catch (_) {}
+    // E2E（docs/security-e2e.md §5.1 / §10.2）：新版二维码统一为
+    //   {server_base}?e2e=1&bkid=&bk=&ps=[&authSession=|&agentToken=]
+    // 旧格式（只有 authSession / lx_auth: / JSON / 6 位配对码）没有桥接公钥与
+    // pairSecret，无法完成端到端签名配对 —— parsePairQr 会给出明确的升级提示。
+    E2ePairQr qr;
+    try {
+      qr = E2eService.instance.parsePairQr(code);
+    } on E2eException catch (e) {
+      if (mounted) _showErrorAndResume(e.message);
+      return;
+    } catch (e) {
+      if (mounted) _showErrorAndResume('二维码无法识别：$e');
+      return;
     }
 
     // 扫码者身份：服务端据此校验账号真实性并把 token 绑定到该账号
@@ -107,42 +100,95 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
     }
 
     try {
-      final serverUrl = SyncService.instance.serverBaseUrl;
+      // 配对请求必须走本 App 当前登录的中继：电脑端桥接常以 --server http://127.0.0.1:3000
+      // 启动，它打印的二维码 server_base 对手机是回环地址、根本连不上；两端只要在同一个
+      // 中继上即可（proof/公钥绑定由二维码里的 bkid/bk/ps 保证，不依赖这个地址）。
+      final serverUrl = AppConfig.normalizedServerBaseUrl.isNotEmpty
+          ? AppConfig.normalizedServerBaseUrl
+          : qr.serverBase;
+      // 生成/加载设备密钥并计算 e2ePair（含 HMAC proof，ps 不上传中继）。
+      final e2ePair = await E2eService.instance.buildE2ePair(qr);
 
-      final uri = Uri.parse('$serverUrl/api/bridge/auth-confirm');
-      final res = await http.post(
-        uri,
-        headers: {
-          'Content-Type': 'application/json',
-          // 身份校验用（见上方注释）
-          'x-user-id': userId,
-          'x-client-session-id': scanSessionId,
-        },
-        body: jsonEncode({
-          // 服务端字段名为 sessionCode（旧字段 authCode 服务端也兼容）
-          'sessionCode': authCode,
-          // 扫码者身份：服务端校验通过后把 token 绑定到该账号
-          'userId': userId,
-          'device': 'mobile',
-        }),
-      ).timeout(const Duration(seconds: 60));
+      late http.Response res;
+      if (qr.isAuthSessionMode) {
+        // 流程 A：扫码模式（桥接无 --token 启动）。在原 auth-confirm 字段上加 e2ePair。
+        res = await _postJson(
+          '$serverUrl/api/bridge/auth-confirm',
+          {
+            // 服务端字段名为 sessionCode（旧字段 authCode 服务端也兼容）
+            'sessionCode': qr.authSession,
+            // 扫码者身份：服务端校验通过后把 token 绑定到该账号
+            'userId': userId,
+            'device': 'mobile',
+            'e2ePair': e2ePair,
+          },
+          userId,
+          scanSessionId,
+        );
+      } else {
+        // 流程 B：--token 托管模式（App 拉起桥接）：二维码里带 agentToken。
+        res = await _postJson(
+          '$serverUrl/api/bridge/e2e-pair',
+          {
+            'userId': userId,
+            'token': qr.agentToken,
+            'e2ePair': e2ePair,
+          },
+          userId,
+          scanSessionId,
+        );
+      }
 
       if (!mounted) return;
 
-      if (res.statusCode == 200) {
+      if (res.statusCode != 200) {
+        final message = _pairHttpError(res);
+        _showErrorAndResume(message);
+        return;
+      }
+
+      Map<String, dynamic> data = const {};
+      try {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map) data = Map<String, dynamic>.from(decoded);
+      } catch (_) {}
+      final pairId = (data['pairId'] ?? e2ePair['pairId'] ?? '').toString().trim();
+      if (pairId.isEmpty) {
+        _showErrorAndResume('配对请求已被中继接受，但没有返回 pairId，请重试');
+        return;
+      }
+
+      // 中继只转发注册信息；**必须等桥接验完 proof 回传 approved 才算配对成功**，
+      // 此时才保存可信桥接公钥（§5.5）。轮询 1.5 秒一次，最多 120 秒。
+      if (mounted) {
+        setState(() => _statusText = '已确认，正在等待电脑端校验配对...');
+      }
+      final poll = await E2eService.instance.pollPairStatus(
+        serverBaseUrl: serverUrl,
+        userId: userId,
+        clientSessionId: scanSessionId,
+        pairId: pairId,
+      );
+      if (!mounted) return;
+
+      if (poll.approved) {
         ScaffoldMessenger.of(context)..clearSnackBars()..showSnackBar(
           const SnackBar(
-            content: Text('🎉 电脑 Agent 配对成功！已建立长连接'),
+            content: Text('🎉 电脑 Agent 配对成功！已建立端到端签名连接'),
             backgroundColor: Color(0xFF10B981),
             behavior: SnackBarBehavior.floating,
           ),
         );
         Navigator.of(context).pop(true);
       } else {
-        final data = jsonDecode(res.body);
-        final err = data['error'] ?? '授权失败或已过期';
-        _showErrorAndResume(err);
+        final msg = poll.message.isNotEmpty
+            ? poll.message
+            : E2eService.describePairFailure(poll.code);
+        _showErrorAndResume(msg);
       }
+    } on E2eException catch (e) {
+      if (!mounted) return;
+      _showErrorAndResume(e.message);
     } on TimeoutException {
       // 服务端处理是**瞬时**的（校验账号 → 标记 confirmed → 立即返回，不等桥接上线），
       // 所以超时只说明"响应没传回来"，不说明配对失败。实测公网隧道下同类请求
@@ -157,6 +203,50 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
       if (!mounted) return;
       _showErrorAndResume('网络连接异常: $e');
     }
+  }
+
+  /// 带登录身份头发 POST JSON（`/api/bridge/auth-confirm`、`/api/bridge/e2e-pair` 都要过
+  /// `verifyUserIdentity`：缺 `x-client-session-id` 会被当成旧版/未登录打回）。
+  Future<http.Response> _postJson(
+    String url,
+    Map<String, dynamic> body,
+    String userId,
+    String clientSessionId,
+  ) {
+    return http.post(
+      Uri.parse(url),
+      headers: {
+        'Content-Type': 'application/json',
+        'x-user-id': userId,
+        'x-client-session-id': clientSessionId,
+      },
+      body: jsonEncode(body),
+    ).timeout(const Duration(seconds: 60));
+  }
+
+  /// 配对接口非 200 的中文错误文案（§5.6、§7.1）。
+  String _pairHttpError(http.Response res) {
+    dynamic data;
+    try {
+      data = jsonDecode(res.body);
+    } catch (_) {}
+    final code = data is Map ? (data['code'] ?? '').toString() : '';
+    final error = data is Map ? (data['error'] ?? '').toString() : '';
+    if (res.statusCode == 426 || code == 'CLIENT_TOO_OLD') {
+      return E2eService.describeE2eCode('CLIENT_TOO_OLD', error);
+    }
+    if (code.startsWith('E2E_PAIR_')) {
+      return E2eService.describePairFailure(code, error);
+    }
+    if (res.statusCode == 403) {
+      return error.isNotEmpty
+          ? error
+          : '配对请求被拒绝（403）：请确认 App 登录的账号与电脑端桥接所属账号一致';
+    }
+    if (error.isNotEmpty) return error;
+    if (res.statusCode == 404) return '配对码不存在或已失效，请在电脑端重新生成二维码';
+    if (res.statusCode == 410) return '配对码已过期，请在电脑端重新生成二维码';
+    return '配对失败（HTTP ${res.statusCode}）';
   }
 
   void _showErrorAndResume(String message) {
@@ -192,7 +282,8 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              '请输入电脑终端上显示的 6 位配对授权码：',
+              '新版配对已启用端到端签名，需直接扫描电脑端生成的完整二维码；'
+              '旧的 6 位配对码已停用（请更新电脑端桥接后重新生成二维码）。',
               style: TextStyle(fontSize: 13, color: AppColors.secondary(context)),
             ),
             const SizedBox(height: 12),
@@ -385,15 +476,15 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
           if (_isProcessing)
             Container(
               color: Colors.black54,
-              child: const Center(
+              child: Center(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    CircularProgressIndicator(color: Color(0xFF0284C7)),
-                    SizedBox(height: 16),
+                    const CircularProgressIndicator(color: Color(0xFF0284C7)),
+                    const SizedBox(height: 16),
                     Text(
-                      '正在验证并握手连接...',
-                      style: TextStyle(color: Colors.white, fontSize: 15),
+                      _statusText,
+                      style: const TextStyle(color: Colors.white, fontSize: 15),
                     ),
                   ],
                 ),

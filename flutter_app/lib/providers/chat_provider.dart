@@ -10,6 +10,7 @@ import '../models/chat_message.dart';
 import '../models/chat_session.dart';
 import '../services/api_service.dart';
 import '../services/asr_service.dart';
+import '../services/e2e_service.dart';
 import '../services/media_sync_service.dart';
 import '../services/notification_service.dart';
 import '../services/storage_service.dart';
@@ -929,11 +930,87 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         if (!_isGenerating) _silentSyncFromServer();
         return;
       case 'dsh_messages':
+      case 'dsh_stream':
+      case 'agent_waiting_approval':
+      case 'agent_approval_resolved':
+      case 'agent_question':
+      case 'agent_question_resolved':
+        // E2E（§10.4）：桥接推送的事件必须先验签 `data.bridgeMsg`（或
+        // `data.approval.bridgeMsg`）再消费；dsh_stream / dsh_messages 用
+        // bridgeMsg 里的原始 sessionId（自行拼 dsh: 前缀）与 events / messages。
+        // 验签是异步的：串行进队列，保证 dsh_stream 帧按到达顺序应用。
+        _enqueueBridgePush(() => _handleBridgePushEvent(event, data));
+        return;
+      case 'push_connected':
+        // 推送通道刚连上（含断线重连）：断线期间挂起的选择框/审批要补出来
+        unawaited(refreshPendingQuestions());
+        unawaited(refreshPendingApprovals());
+        return;
+      default:
+    }
+  }
+
+  /// 桥接推送事件的串行队列：验签是异步的，串行执行保证 dsh_stream 等帧按到达顺序应用。
+  Future<void> _bridgePushChain = Future<void>.value();
+
+  void _enqueueBridgePush(Future<void> Function() task) {
+    _bridgePushChain = _bridgePushChain.then((_) => task()).catchError((Object e) {
+      debugPrint('[ChatProvider] 桥接推送事件处理异常: $e');
+    });
+  }
+
+  /// 取推送事件里的桥接签名消息：`data.bridgeMsg` 或 `data.approval.bridgeMsg`（§7.4）。
+  dynamic _extractBridgeMsg(Map<String, dynamic> data) {
+    final top = data['bridgeMsg'];
+    if (top is Map) return top;
+    final approval = data['approval'];
+    if (approval is Map && approval['bridgeMsg'] is Map) return approval['bridgeMsg'];
+    return null;
+  }
+
+  /// 把验签通过的审批消息（waiting_approval 或 approval_requested）规整成卡片数据。
+  Map<String, dynamic>? _approvalFromVerified(Map<String, dynamic> body) {
+    final approval = body['approval'];
+    if (approval is Map) {
+      final m = Map<String, dynamic>.from(approval);
+      if (body['taskId'] != null) m['taskId'] = body['taskId'];
+      return m;
+    }
+    if (body['approvalId'] != null) {
+      return <String, dynamic>{
+        'approvalId': body['approvalId'],
+        'sessionId': body['sessionId'],
+        'tool': body['tool'],
+        'reason': body['reason'],
+        'state': body['state'] ?? (body['deferred'] == true ? 'orphaned' : 'pending'),
+        'deferred': body['deferred'] == true,
+        if (body['taskId'] != null) 'taskId': body['taskId'],
+      };
+    }
+    return null;
+  }
+
+  /// 处理需要验签的桥接推送事件（§10.4）：验签失败/缺签名一律丢弃并打日志，不应用数据。
+  Future<void> _handleBridgePushEvent(String event, Map<String, dynamic> data) async {
+    switch (event) {
+      case 'dsh_messages':
         // 2026-12-23：电脑端 DSH 的新消息由中继实时转发过来（中继不存，直接带消息体）。
         // 目录变化走 sessions_updated；这个事件专带消息，收到就落本地缓存。
-        final rawList = data['messages'];
-        final sid = data['sessionId']?.toString() ?? '';
-        if (AgentBackends.isAgentSession(sid) && rawList is List) {
+        // E2E：只采信 bridgeMsg 里的 sessionId（DSH 原始 id）与 messages。
+        final verified = await E2eService.instance.verifyBridgeMessage(
+          _extractBridgeMsg(data),
+          allowExactDuplicate: false,
+        );
+        if (!verified.ok) {
+          debugPrint('[E2E] 丢弃未通过验签的 dsh_messages: ${verified.code} ${verified.error}');
+          return;
+        }
+        final body = verified.body!;
+        var rawSid = body['sessionId']?.toString() ?? '';
+        if (rawSid.startsWith('dsh:')) rawSid = rawSid.substring(4);
+        final sid = 'dsh:$rawSid';
+        final rawList = body['messages'];
+        if (rawSid.isNotEmpty && rawList is List) {
           final incoming = <ChatMessage>[];
           for (final item in rawList) {
             if (item is Map) {
@@ -948,58 +1025,90 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
               } catch (_) {}
             }
           }
-          if (incoming.isNotEmpty) unawaited(_applyLiveDshMessages(sid, incoming));
+          if (incoming.isNotEmpty) await _applyLiveDshMessages(sid, incoming);
         }
         return;
       case 'dsh_stream':
         // 2026-12-25：电脑端 DSH 自己发起的轮次（以及 App 发进队列后被 DSH
         // 接管的轮次）的实时过程帧：占位 / 思考 / 工具步骤 / 正文增量。
-        final sid = data['sessionId']?.toString() ?? '';
-        final rawEvents = data['events'];
-        if (AgentBackends.isAgentSession(sid) && rawEvents is List) {
+        // E2E：只采信 bridgeMsg 里的 sessionId（DSH 原始 id）与 events。
+        final verified = await E2eService.instance.verifyBridgeMessage(
+          _extractBridgeMsg(data),
+          allowExactDuplicate: false,
+        );
+        if (!verified.ok) {
+          debugPrint('[E2E] 丢弃未通过验签的 dsh_stream: ${verified.code} ${verified.error}');
+          return;
+        }
+        final body = verified.body!;
+        var rawSid = body['sessionId']?.toString() ?? '';
+        if (rawSid.startsWith('dsh:')) rawSid = rawSid.substring(4);
+        final sid = 'dsh:$rawSid';
+        final rawEvents = body['events'];
+        if (rawSid.isNotEmpty && rawEvents is List) {
           final events = <Map<String, dynamic>>[];
           for (final e in rawEvents) {
             if (e is Map) events.add(Map<String, dynamic>.from(e));
           }
           if (events.isNotEmpty) {
-            unawaited(_applyDshLiveEvents(sid, events));
+            await _applyDshLiveEvents(sid, events);
           }
         }
         return;
-      case 'agent_waiting_approval':
-        final approval = data['approval'];
-        if (approval is Map) {
-          _setPendingApproval({
-            ...Map<String, dynamic>.from(approval),
-            if (data['taskId'] != null) 'taskId': data['taskId'],
-            if (data['messageId'] != null) 'messageId': data['messageId'],
-          });
-        }
-        return;
-      case 'agent_approval_resolved':
-        dismissApproval();
-        return;
       case 'agent_question':
-        final rawQuestions = data['questions'];
-        final questionId = data['questionId']?.toString() ?? '';
+        final verified = await E2eService.instance.verifyBridgeMessage(_extractBridgeMsg(data));
+        if (!verified.ok) {
+          debugPrint('[E2E] 丢弃未通过验签的 agent_question: ${verified.code} ${verified.error}');
+          return;
+        }
+        final body = verified.body!;
+        final rawQuestions = body['questions'];
+        final questionId = body['questionId']?.toString() ?? '';
         if (questionId.isNotEmpty && rawQuestions is List) {
           _setPendingQuestion({
             'questionId': questionId,
-            'sessionId': data['sessionId'],
+            'sessionId': body['sessionId'],
             'questions': rawQuestions,
             // pending / waiting（仍在等，本轮不会交给模型）/ orphaned（本轮已中止 → 续跑）
-            'state': data['state']?.toString() ?? (data['deferred'] == true ? 'orphaned' : 'pending'),
-            'deferred': data['deferred'] == true,
+            'state': body['state']?.toString() ?? (body['deferred'] == true ? 'orphaned' : 'pending'),
+            'deferred': body['deferred'] == true,
           });
         }
         return;
-      case 'agent_question_resolved':
-        dismissQuestion();
+      case 'agent_waiting_approval':
+        final verified = await E2eService.instance.verifyBridgeMessage(_extractBridgeMsg(data));
+        if (!verified.ok) {
+          debugPrint('[E2E] 丢弃未通过验签的 agent_waiting_approval: ${verified.code} ${verified.error}');
+          return;
+        }
+        final normalized = _approvalFromVerified(verified.body!);
+        if (normalized == null) return;
+        _setPendingApproval({
+          ...normalized,
+          if (data['messageId'] != null) 'messageId': data['messageId'],
+        });
         return;
-      case 'push_connected':
-        // 推送通道刚连上（含断线重连）：断线期间挂起的选择框/审批要补出来
-        unawaited(refreshPendingQuestions());
-        unawaited(refreshPendingApprovals());
+      case 'agent_approval_resolved':
+        final msg = _extractBridgeMsg(data);
+        if (msg is Map) {
+          final verified = await E2eService.instance.verifyBridgeMessage(msg);
+          if (!verified.ok) {
+            debugPrint('[E2E] 丢弃未通过验签的 agent_approval_resolved: ${verified.code} ${verified.error}');
+            return;
+          }
+        }
+        dismissApproval();
+        return;
+      case 'agent_question_resolved':
+        final msg = _extractBridgeMsg(data);
+        if (msg is Map) {
+          final verified = await E2eService.instance.verifyBridgeMessage(msg);
+          if (!verified.ok) {
+            debugPrint('[E2E] 丢弃未通过验签的 agent_question_resolved: ${verified.code} ${verified.error}');
+            return;
+          }
+        }
+        dismissQuestion();
         return;
       default:
     }
@@ -1885,11 +1994,30 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> refreshPendingApprovals() async {
     if (_pendingApproval != null) return;
     try {
-      final items = await SyncService.instance.fetchPendingApprovals(
+      final rawItems = await SyncService.instance.fetchPendingApprovals(
         token: settingsProvider.settings.harnessToken,
         userId: settingsProvider.syncUserId,
         clientSessionId: settingsProvider.clientSessionId,
       );
+      // E2E（§10.4）：补拉条目里的 bridgeMsg 同样要验签后再展示；缺签名/验签失败一律丢弃。
+      final items = <Map<String, dynamic>>[];
+      for (final item in rawItems) {
+        final bridgeMsg = item['bridgeMsg'];
+        if (bridgeMsg is! Map) {
+          debugPrint('[E2E] 丢弃缺少签名（bridgeMsg）的待审批条目: ${item['approvalId']}');
+          continue;
+        }
+        final verified = await E2eService.instance.verifyBridgeMessage(
+          bridgeMsg,
+          allowStickyDuplicate: true,
+        );
+        if (!verified.ok) {
+          debugPrint('[E2E] 丢弃未通过验签的待审批条目: ${verified.code} ${verified.error}');
+          continue;
+        }
+        final normalized = _approvalFromVerified(verified.body!);
+        if (normalized != null) items.add(normalized);
+      }
       if (items.isEmpty || _pendingApproval != null) return;
       final first = items.first;
       _setPendingApproval({
@@ -1909,11 +2037,29 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// 否则断线期间挂起的问题在端上永远看不到（服务端 10 分钟后才过期）。
   Future<void> refreshPendingQuestions() async {
     try {
-      final items = await SyncService.instance.fetchPendingQuestions(
+      final rawItems = await SyncService.instance.fetchPendingQuestions(
         token: settingsProvider.settings.harnessToken,
         userId: settingsProvider.syncUserId,
         clientSessionId: settingsProvider.clientSessionId,
       );
+      // E2E（§10.4）：补拉条目里的 bridgeMsg 同样要验签后再展示；缺签名/验签失败一律丢弃。
+      final items = <Map<String, dynamic>>[];
+      for (final item in rawItems) {
+        final bridgeMsg = item['bridgeMsg'];
+        if (bridgeMsg is! Map) {
+          debugPrint('[E2E] 丢弃缺少签名（bridgeMsg）的待答选择框: ${item['questionId']}');
+          continue;
+        }
+        final verified = await E2eService.instance.verifyBridgeMessage(
+          bridgeMsg,
+          allowStickyDuplicate: true,
+        );
+        if (!verified.ok) {
+          debugPrint('[E2E] 丢弃未通过验签的待答选择框: ${verified.code} ${verified.error}');
+          continue;
+        }
+        items.add({...item, ...verified.body!});
+      }
 
       if (items.isEmpty) {
         // 服务端已经没有待答的问题了 —— 说明它被**另一台设备**答掉、或者宿主那边

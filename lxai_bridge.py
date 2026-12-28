@@ -29,6 +29,7 @@
 import argparse
 import asyncio
 import base64
+import contextvars
 import hashlib
 import hmac
 from datetime import datetime
@@ -83,6 +84,861 @@ def _b64url_decode(text: str):
         return base64.urlsafe_b64decode(text.replace("-", "+").replace("_", "/") + padding)
     except Exception:
         return None
+
+
+# ============================================================================
+# E2E 端到端签名（App ↔ 桥接）—— 完整协议见 docs/security-e2e.md
+# ----------------------------------------------------------------------------
+# 只依赖 Python 标准库：
+#   · Ed25519：按 RFC 8032 自行实现（扩展坐标，纯整数运算，不引第三方包）。
+#   · 规范化 JSON（CJSON）：键按 Unicode 码点升序、无空白、只允许整数、UTF-8 原文。
+#   · App→桥接指令：设备私钥签名，桥接用可信设备公钥验签 + 每设备 seq/时间窗防重放。
+#   · 桥接→App 结果/事件：桥接私钥签名（私钥只存本机 ~/.lxai_bridge/bridge_key.json）。
+#   · 配对：二维码带 bkid/bk/ps（pairSecret 只在终端/本机日志出现，绝不发给中继），
+#           App 用 ps 算 HMAC proof，桥接验过才把设备公钥写进 devices.json。
+#   · 测试可用环境变量 LXAI_BRIDGE_HOME 指向临时目录，绝不碰真实密钥。
+# ============================================================================
+
+E2E_PROTO_VERSION = 1
+E2E_CMD_DOMAIN = "lxai-e2e/cmd/v1"
+E2E_RES_DOMAIN = "lxai-e2e/res/v1"
+E2E_TS_WINDOW_MS = 300_000          # 指令时间戳允许偏差 ±5 分钟
+E2E_SEQ_WINDOW = 64                 # App→桥接：允许并发 HTTP 请求乱序到达的 seq 窗口
+E2E_SEQ_MAX_AHEAD = 1000            # seq 相对 lastSeq 的最大前跳（超过判为异常/伪造）
+E2E_RES_SEQ_BLOCK = 1_000_000       # 每次启动为结果 seq 预留的段（跨重启保持严格递增）
+E2E_RES_SEQ_FLUSH_EVERY = 256       # 结果 seq 高水位落盘间隔（条）
+E2E_MAX_DEVICES = 32                # 单台桥接最多信任的设备数
+E2E_BKID_RE = re.compile(r"^[0-9a-f]{16}$")
+E2E_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{8,64}$")
+E2E_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+# 必须带签名（App→桥接）的指令类型。不在这张表、也不在 E2E_CONTROL_TYPES 里的一律拒绝。
+E2E_SIGNED_COMMANDS = frozenset({
+    "run_agent", "cancel_task", "abort_task", "agent_approve",
+    "answer_question", "decline_question",
+    "rename_session", "archive_session",
+    "dsh_prompt", "dsh_cancel", "dsh_queue_action", "dsh_queue_state",
+    "dsh_fetch_history", "dsh_rename_session", "dsh_archive_session", "dsh_unarchive_session",
+    "agent_history", "agent_queue_state", "agent_prompt", "agent_cancel",
+    "agent_queue_action", "agent_rename_session", "agent_archive_session", "agent_unarchive_session",
+    "create_session", "apply_session_permission", "apply_session_model",
+    "e2e_list_devices", "e2e_revoke_device",
+})
+# 中继控制消息（连接管理 / 只读刷新，不能驱动/修改 DSH）：允许不带签名。
+E2E_CONTROL_TYPES = frozenset({
+    "ping", "app_ping", "auth_error", "token_revoked", "bridge_too_old", "noop",
+    "get_sessions", "get_models", "get_permission_presets",
+})
+
+
+# ---- Ed25519 (RFC 8032) 纯标准库实现 ----
+_ED_Q = 2 ** 255 - 19
+_ED_L = 2 ** 252 + 27742317777372353535851937790883648493
+
+
+def _ed_inv(x):
+    return pow(x, _ED_Q - 2, _ED_Q)
+
+
+_ED_D = -121665 * _ed_inv(121666) % _ED_Q
+_ED_I = pow(2, (_ED_Q - 1) // 4, _ED_Q)
+
+
+def _ed_recover_x(y, sign):
+    xx = (y * y - 1) * _ed_inv(_ED_D * y * y + 1) % _ED_Q
+    x = pow(xx, (_ED_Q + 3) // 8, _ED_Q)
+    if (x * x - xx) % _ED_Q != 0:
+        x = (x * _ED_I) % _ED_Q
+    if (x * x - xx) % _ED_Q != 0:
+        return None
+    if x == 0 and sign == 1:
+        return None
+    if x % 2 != sign:
+        x = _ED_Q - x
+    return x
+
+
+def _ed_xrecover_even(y):
+    xx = (y * y - 1) * _ed_inv(_ED_D * y * y + 1) % _ED_Q
+    x = pow(xx, (_ED_Q + 3) // 8, _ED_Q)
+    if (x * x - xx) % _ED_Q != 0:
+        x = (x * _ED_I) % _ED_Q
+    if x % 2 != 0:
+        x = _ED_Q - x
+    return x
+
+
+_ED_BY = 4 * _ed_inv(5) % _ED_Q
+_ED_BX = _ed_xrecover_even(_ED_BY)
+_ED_B = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _ED_Q)
+_ED_IDENTITY = (0, 1, 1, 0)
+
+
+def _ed_add(P, Q):
+    A = (P[1] - P[0]) * (Q[1] - Q[0]) % _ED_Q
+    B = (P[1] + P[0]) * (Q[1] + Q[0]) % _ED_Q
+    C = 2 * P[3] * Q[3] * _ED_D % _ED_Q
+    D = 2 * P[2] * Q[2] % _ED_Q
+    E = B - A
+    F = D - C
+    G = D + C
+    H = B + A
+    return (E * F % _ED_Q, G * H % _ED_Q, F * G % _ED_Q, E * H % _ED_Q)
+
+
+def _ed_mul(P, e):
+    Q = _ED_IDENTITY
+    while e > 0:
+        if e & 1:
+            Q = _ed_add(Q, P)
+        P = _ed_add(P, P)
+        e >>= 1
+    return Q
+
+
+_ED_B_POWERS = None
+
+
+def _ed_mul_base(e):
+    """[e]B：用预计算的 2^i·B 表省掉 256 次倍点（签名/验签都要用，纯 Python 提速约 40%）。"""
+    global _ED_B_POWERS
+    if _ED_B_POWERS is None:
+        table = []
+        P = _ED_B
+        for _ in range(256):
+            table.append(P)
+            P = _ed_add(P, P)
+        _ED_B_POWERS = table
+    Q = _ED_IDENTITY
+    i = 0
+    while e > 0:
+        if e & 1:
+            Q = _ed_add(Q, _ED_B_POWERS[i])
+        e >>= 1
+        i += 1
+    return Q
+
+
+def _ed_encode(P):
+    x, y, z, _t = P
+    zi = _ed_inv(z)
+    x = (x * zi) % _ED_Q
+    y = (y * zi) % _ED_Q
+    bits = [(y >> i) & 1 for i in range(255)] + [x & 1]
+    return bytes(sum(bits[i * 8 + j] << j for j in range(8)) for i in range(32))
+
+
+def _ed_decode(s):
+    if not isinstance(s, (bytes, bytearray)) or len(s) != 32:
+        return None
+    y = int.from_bytes(bytes(s), "little") & ((1 << 255) - 1)
+    sign = (s[31] >> 7) & 1
+    if y >= _ED_Q:
+        return None
+    x = _ed_recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, (x * y) % _ED_Q)
+
+
+def ed25519_public_key(seed: bytes) -> bytes:
+    """由 32 字节私钥种子派生 32 字节公钥（RFC 8032 §5.1.5）。"""
+    if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
+        raise ValueError("ed25519 seed must be 32 bytes")
+    h = hashlib.sha512(bytes(seed)).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _ed_encode(_ed_mul_base(a))
+
+
+def ed25519_sign(seed: bytes, message: bytes) -> bytes:
+    """Ed25519 签名（RFC 8032 §5.1.6），返回 64 字节 R||S。"""
+    if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
+        raise ValueError("ed25519 seed must be 32 bytes")
+    h = hashlib.sha512(bytes(seed)).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    prefix = h[32:]
+    pub = _ed_encode(_ed_mul_base(a))
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _ED_L
+    r_point = _ed_encode(_ed_mul_base(r))
+    k = int.from_bytes(hashlib.sha512(r_point + pub + message).digest(), "little") % _ED_L
+    s = (r + k * a) % _ED_L
+    return r_point + s.to_bytes(32, "little")
+
+
+def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
+    """Ed25519 验签（RFC 8032 §5.1.7）。任何格式问题一律返回 False，不抛异常。"""
+    try:
+        if not isinstance(public_key, (bytes, bytearray)) or len(public_key) != 32:
+            return False
+        if not isinstance(signature, (bytes, bytearray)) or len(signature) != 64:
+            return False
+        public_key = bytes(public_key)
+        signature = bytes(signature)
+        a_point = _ed_decode(public_key)
+        if a_point is None:
+            return False
+        r_bytes = signature[:32]
+        s = int.from_bytes(signature[32:], "little")
+        if s >= _ED_L:
+            return False
+        r_point = _ed_decode(r_bytes)
+        if r_point is None:
+            return False
+        k = int.from_bytes(hashlib.sha512(r_bytes + public_key + message).digest(), "little") % _ED_L
+        lhs = _ed_mul_base(s)
+        rhs = _ed_add(r_point, _ed_mul(a_point, k))
+        return _ed_encode(lhs) == _ed_encode(rhs)
+    except Exception:
+        return False
+
+
+# ---- 规范化 JSON / base64url / 密钥 id ----
+
+def _cjson_string(s: str) -> str:
+    out = ['"']
+    for ch in s:
+        o = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif o < 0x20:
+            out.append("\\u%04x" % o)
+        elif 0xD800 <= o <= 0xDFFF:
+            raise ValueError("lone surrogate is not allowed in canonical JSON")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def e2e_canonical_json(obj) -> str:
+    """规范化 JSON：键按 Unicode 码点升序、无空白、只允许整数（禁浮点）、UTF-8 原文。
+
+    与 docs/security-e2e.md 的定义逐字节一致；JS 侧实现必须产生同一字符串。
+    """
+    if obj is None:
+        return "null"
+    if obj is True:
+        return "true"
+    if obj is False:
+        return "false"
+    if isinstance(obj, int):
+        if obj > 9007199254740991 or obj < -9007199254740991:
+            raise ValueError("integer out of safe range")
+        return str(obj)
+    if isinstance(obj, float):
+        raise ValueError("floats are not allowed in canonical JSON")
+    if isinstance(obj, str):
+        return _cjson_string(obj)
+    if isinstance(obj, (list, tuple)):
+        return "[" + ",".join(e2e_canonical_json(x) for x in obj) + "]"
+    if isinstance(obj, dict):
+        keys = []
+        for k in obj.keys():
+            if not isinstance(k, str):
+                raise ValueError("object keys must be strings")
+            keys.append(k)
+        keys.sort()
+        return "{" + ",".join(_cjson_string(k) + ":" + e2e_canonical_json(obj[k]) for k in keys) + "}"
+    raise ValueError("unsupported type in canonical JSON: %r" % (type(obj),))
+
+
+def e2e_b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def e2e_b64url_decode(text) -> bytes:
+    """严格 base64url（无 padding、规范尾比特）；不合法返回 None。"""
+    if not isinstance(text, str) or not text or not E2E_B64URL_RE.match(text):
+        return None
+    try:
+        padding = "=" * ((4 - len(text) % 4) % 4)
+        raw = base64.b64decode(text.replace("-", "+").replace("_", "/") + padding, validate=True)
+    except Exception:
+        return None
+    if e2e_b64url_encode(raw) != text:
+        return None
+    return raw
+
+
+def e2e_key_id(public_key_raw: bytes) -> str:
+    """bkid = sha256(公钥原始 32 字节) 的前 16 位小写十六进制。"""
+    return hashlib.sha256(public_key_raw).hexdigest()[:16]
+
+
+def e2e_pair_proof(ps_b64: str, bkid: str, device_id: str, device_pub_b64: str) -> str:
+    """配对 proof = base64url(HMAC-SHA256(key=ps 原始字节, msg="bkid|deviceId|devicePubKeyB64"))。"""
+    ps = e2e_b64url_decode(ps_b64)
+    if not ps:
+        return ""
+    message = ("%s|%s|%s" % (bkid, device_id, device_pub_b64)).encode("utf-8")
+    return e2e_b64url_encode(hmac.new(ps, message, hashlib.sha256).digest())
+
+
+def e2e_home() -> str:
+    env = (os.getenv("LXAI_BRIDGE_HOME") or "").strip()
+    if env:
+        return env
+    return os.path.join(os.path.expanduser("~"), ".lxai_bridge")
+
+
+def _e2e_atomic_write_json(path: str, data) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = "%s.tmp-%d-%d" % (path, os.getpid(), int(time.time() * 1000) % 1000000)
+    text = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except Exception:
+            pass
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+
+
+# 当前正在处理的指令引用（deviceId/seq/cmdId）：由 WS 主循环在验签通过后设置，
+# SignedWS.send 会把它写进响应消息的 e2eRef（asyncio.create_task 自动继承 context）。
+_E2E_CMD_REF = contextvars.ContextVar("lxai_e2e_cmd_ref", default=None)
+
+
+class E2EManager:
+    """桥接端 E2E 状态：本机密钥、可信设备表、配对 secret、防重放、结果签名。"""
+
+    def __init__(self, home=None, now_fn=None):
+        self.home = home or e2e_home()
+        self.now_fn = now_fn or time.time
+        self.key_path = os.path.join(self.home, "bridge_key.json")
+        self.devices_path = os.path.join(self.home, "devices.json")
+        self._lock = threading.RLock()
+        self._key = None
+        self._seed = None
+        self._pub_raw = None
+        self._devices = None
+        self._res_seq = 0
+        self._res_seq_since_flush = 0
+        self.pair_secret_b64 = ""
+        self.pair_gen = ""
+        self.pair_open = False
+
+    # ---- 时间 / 密钥 ----
+    def _now_ms(self) -> int:
+        return int(self.now_fn() * 1000)
+
+    def _iso_now(self) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now_fn()))
+
+    def ensure_key(self) -> dict:
+        with self._lock:
+            if self._key is not None:
+                return self._key
+            data = None
+            if os.path.exists(self.key_path):
+                try:
+                    with open(self.key_path, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                except Exception:
+                    data = None
+            seed = None
+            if isinstance(data, dict):
+                seed = e2e_b64url_decode(data.get("privateKey"))
+                if seed is not None and len(seed) != 32:
+                    seed = None
+            if seed is None:
+                seed = os.urandom(32)
+                pub = ed25519_public_key(seed)
+                data = {
+                    "v": E2E_PROTO_VERSION,
+                    "alg": "ed25519",
+                    "bkid": e2e_key_id(pub),
+                    "publicKey": e2e_b64url_encode(pub),
+                    "privateKey": e2e_b64url_encode(seed),
+                    "createdAt": self._iso_now(),
+                    "resSeqHigh": 0,
+                }
+                _e2e_atomic_write_json(self.key_path, data)
+            else:
+                pub = ed25519_public_key(seed)
+                changed = False
+                if data.get("publicKey") != e2e_b64url_encode(pub):
+                    data["publicKey"] = e2e_b64url_encode(pub)
+                    changed = True
+                if data.get("bkid") != e2e_key_id(pub):
+                    data["bkid"] = e2e_key_id(pub)
+                    changed = True
+                if data.get("v") != E2E_PROTO_VERSION:
+                    data["v"] = E2E_PROTO_VERSION
+                    changed = True
+                if changed:
+                    _e2e_atomic_write_json(self.key_path, data)
+            self._key = data
+            self._seed = seed
+            self._pub_raw = pub
+            # 结果 seq 预留：新进程从「落盘高水位 + 100 万」起跳，保证跨重启严格递增
+            try:
+                high = int(data.get("resSeqHigh") or 0)
+            except Exception:
+                high = 0
+            self._res_seq = high + E2E_RES_SEQ_BLOCK
+            data["resSeqHigh"] = self._res_seq
+            _e2e_atomic_write_json(self.key_path, data)
+            self._res_seq_since_flush = 0
+            return self._key
+
+    @property
+    def bkid(self) -> str:
+        self.ensure_key()
+        return self._key["bkid"]
+
+    @property
+    def public_key_b64(self) -> str:
+        self.ensure_key()
+        return self._key["publicKey"]
+
+    # ---- 设备表 ----
+    def _load_devices_locked(self) -> dict:
+        if self._devices is not None:
+            return self._devices
+        self.ensure_key()
+        data = None
+        if os.path.exists(self.devices_path):
+            try:
+                with open(self.devices_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except Exception:
+                data = None
+        if not isinstance(data, dict) or not isinstance(data.get("devices"), list):
+            data = {"v": E2E_PROTO_VERSION, "bkid": self._key["bkid"], "devices": [], "revoked": {}}
+        data.setdefault("v", E2E_PROTO_VERSION)
+        data["bkid"] = self._key["bkid"]
+        data.setdefault("revoked", {})
+        self._devices = data
+        return data
+
+    def _save_devices_locked(self) -> None:
+        _e2e_atomic_write_json(self.devices_path, self._devices)
+
+    def list_devices(self) -> list:
+        with self._lock:
+            data = self._load_devices_locked()
+            out = []
+            for d in data.get("devices", []):
+                if not isinstance(d, dict):
+                    continue
+                out.append({
+                    "deviceId": d.get("deviceId"),
+                    "deviceName": d.get("deviceName"),
+                    "publicKey": d.get("publicKey"),
+                    "addedAt": d.get("addedAt"),
+                    "lastSeq": d.get("lastSeq", 0),
+                    "lastSeenAt": d.get("lastSeenAt"),
+                })
+            return out
+
+    def revoke_device(self, device_id: str) -> bool:
+        with self._lock:
+            data = self._load_devices_locked()
+            before = len(data.get("devices", []))
+            data["devices"] = [d for d in data.get("devices", []) if d.get("deviceId") != device_id]
+            removed = len(data["devices"]) != before
+            data.setdefault("revoked", {})[device_id] = {
+                "revokedAt": self._iso_now(),
+                "pairGen": self.pair_gen or "",
+            }
+            self._save_devices_locked()
+            return removed
+
+    # ---- 配对 ----
+    def rotate_pair_secret(self) -> str:
+        """生成新的 pairSecret（只留在内存 + 本机二维码；绝不发给中继）。"""
+        with self._lock:
+            self.ensure_key()
+            self.pair_secret_b64 = e2e_b64url_encode(os.urandom(32))
+            self.pair_gen = os.urandom(8).hex()
+            self.pair_open = True
+            return self.pair_secret_b64
+
+    def close_pairing(self) -> None:
+        with self._lock:
+            self.pair_open = False
+            self.pair_secret_b64 = ""
+
+    def build_pair_qr(self, server_base: str, auth_session: str = "", token: str = "") -> str:
+        self.ensure_key()
+        if not self.pair_open or not self.pair_secret_b64:
+            self.rotate_pair_secret()
+        params = [
+            ("e2e", "1"),
+            ("bkid", self._key["bkid"]),
+            ("bk", self._key["publicKey"]),
+            ("ps", self.pair_secret_b64),
+        ]
+        if auth_session:
+            params.append(("authSession", auth_session))
+        if token:
+            params.append(("agentToken", token))
+        return server_base.rstrip("/") + "?" + urllib.parse.urlencode(params)
+
+    def verify_pair(self, pair: dict):
+        """校验 App 的配对注册（HMAC proof）。返回 (ok, code, message, device_dict)。"""
+        with self._lock:
+            self.ensure_key()
+            if not isinstance(pair, dict):
+                return False, "E2E_PAIR_INVALID", "配对数据格式错误", None
+            if pair.get("v") != E2E_PROTO_VERSION:
+                return False, "E2E_PAIR_VERSION", "配对协议版本不支持，请升级 App/桥接", None
+            bkid = str(pair.get("bkid") or "")
+            if bkid != self._key["bkid"]:
+                return False, "E2E_UNKNOWN_BRIDGE_KEY", "配对二维码与当前桥接密钥不匹配，请重新扫码", None
+            device_id = str(pair.get("deviceId") or "")
+            if not E2E_DEVICE_ID_RE.match(device_id):
+                return False, "E2E_PAIR_BAD_DEVICE", "设备标识不合法", None
+            device_name = str(pair.get("deviceName") or "").strip()[:64] or "未知设备"
+            pub_b64 = str(pair.get("devicePubKey") or "")
+            pub_raw = e2e_b64url_decode(pub_b64)
+            if pub_raw is None or len(pub_raw) != 32:
+                return False, "E2E_PAIR_BAD_PUBKEY", "设备公钥格式不合法", None
+            proof_raw = e2e_b64url_decode(str(pair.get("proof") or ""))
+            if proof_raw is None or len(proof_raw) != 32:
+                return False, "E2E_PAIR_BAD_PROOF", "配对 proof 格式不合法", None
+            if not self.pair_open or not self.pair_secret_b64:
+                return False, "E2E_PAIR_CLOSED", "桥接配对窗口已关闭，请在电脑端重新生成二维码", None
+            ps_raw = e2e_b64url_decode(self.pair_secret_b64)
+            if not ps_raw:
+                return False, "E2E_PAIR_CLOSED", "桥接配对窗口已关闭，请在电脑端重新生成二维码", None
+            data = self._load_devices_locked()
+            revoked = data.get("revoked") or {}
+            tomb = revoked.get(device_id)
+            if isinstance(tomb, dict) and tomb.get("pairGen") == self.pair_gen:
+                return False, "E2E_DEVICE_REVOKED", "该设备已被撤销，需重启桥接生成新二维码后才能重新配对", None
+            expected = hmac.new(
+                ps_raw,
+                ("%s|%s|%s" % (bkid, device_id, pub_b64)).encode("utf-8"),
+                hashlib.sha256,
+            ).digest()
+            if not hmac.compare_digest(expected, proof_raw):
+                return False, "E2E_PAIR_BAD_PROOF", "配对 proof 校验失败（二维码已过期或非本机二维码）", None
+            devices = data.get("devices") or []
+            existing = None
+            for d in devices:
+                if isinstance(d, dict) and d.get("deviceId") == device_id:
+                    existing = d
+                    break
+            if existing is None and len(devices) >= E2E_MAX_DEVICES:
+                return False, "E2E_TOO_MANY_DEVICES", "可信设备数量已达上限，请先撤销不用的设备", None
+            now_iso = self._iso_now()
+            if existing is None:
+                existing = {
+                    "deviceId": device_id,
+                    "deviceName": device_name,
+                    "publicKey": pub_b64,
+                    "addedAt": now_iso,
+                    "lastSeq": 0,
+                    "seenSeqs": [],
+                    "lastSeenAt": None,
+                }
+                devices.append(existing)
+            else:
+                existing["deviceName"] = device_name
+                if existing.get("publicKey") != pub_b64:
+                    # 同一 deviceId 换了密钥（重装/轮换）：以这次扫码为准，重置防重放状态
+                    existing["publicKey"] = pub_b64
+                    existing["addedAt"] = now_iso
+                    existing["lastSeq"] = 0
+                    existing["seenSeqs"] = []
+            data["devices"] = devices
+            self._save_devices_locked()
+            return True, "OK", "设备配对成功", dict(existing)
+
+    # ---- 结果签名（桥接 → App）----
+    def _next_res_seq_locked(self) -> int:
+        self._res_seq += 1
+        self._res_seq_since_flush += 1
+        if self._res_seq_since_flush >= E2E_RES_SEQ_FLUSH_EVERY:
+            self._key["resSeqHigh"] = self._res_seq
+            try:
+                _e2e_atomic_write_json(self.key_path, self._key)
+            except Exception:
+                pass
+            self._res_seq_since_flush = 0
+        return self._res_seq
+
+    def sign_outgoing(self, msg: dict, attach_ref: bool = True) -> dict:
+        """给桥接→App 的消息挂 e2e 信封并签名（不修改入参）。"""
+        with self._lock:
+            self.ensure_key()
+            out = dict(msg)
+            out.pop("e2e", None)
+            if attach_ref:
+                ref = _E2E_CMD_REF.get()
+                mtype = out.get("type")
+                is_result = isinstance(mtype, str) and (
+                    mtype.endswith("_result")
+                    or mtype in ("agent_result", "agent_step", "agent_content", "agent_heartbeat", "waiting_approval")
+                )
+                if ref and is_result and "e2eRef" not in out:
+                    out["e2eRef"] = dict(ref)
+            seq = self._next_res_seq_locked()
+            ts = self._now_ms()
+            header = {"v": E2E_PROTO_VERSION, "bkid": self._key["bkid"], "seq": seq, "ts": ts}
+            signing_input = (E2E_RES_DOMAIN + "\n" + e2e_canonical_json({"h": header, "m": out})).encode("utf-8")
+            sig = ed25519_sign(self._seed, signing_input)
+            out["e2e"] = {**header, "sig": e2e_b64url_encode(sig)}
+            return out
+
+    # ---- 指令验签 + 防重放（App → 桥接）----
+    def verify_command(self, msg: dict):
+        """校验 App 指令信封。返回 (ok, code, message, cmd, ref)。"""
+        with self._lock:
+            self.ensure_key()
+            if not isinstance(msg, dict):
+                return False, "E2E_REQUIRED", "缺少端到端签名信封（旧版 App 已停用，请升级 App）", None, None
+            env = msg.get("e2e")
+            if not isinstance(env, dict):
+                return False, "E2E_REQUIRED", "缺少端到端签名信封（旧版 App 已停用，请升级 App）", None, None
+            if env.get("v") != E2E_PROTO_VERSION:
+                return False, "E2E_VERSION", "端到端签名协议版本不支持，请升级 App/桥接", None, None
+            bkid = str(env.get("bkid") or "")
+            if bkid != self._key["bkid"]:
+                return False, "E2E_UNKNOWN_BRIDGE_KEY", "指令不是签给当前桥接密钥的（桥接密钥已更换？请重新扫码配对）", None, None
+            device_id = str(env.get("deviceId") or "")
+            if not E2E_DEVICE_ID_RE.match(device_id):
+                return False, "E2E_BAD_DEVICE", "指令的设备标识不合法", None, None
+            data = self._load_devices_locked()
+            device = None
+            for d in data.get("devices", []):
+                if isinstance(d, dict) and d.get("deviceId") == device_id:
+                    device = d
+                    break
+            if device is None:
+                tomb = (data.get("revoked") or {}).get(device_id)
+                if tomb:
+                    return False, "E2E_DEVICE_REVOKED", "该设备已被撤销，请在电脑端重新配对", None, None
+                return False, "E2E_DEVICE_NOT_PAIRED", "设备未配对：请先在电脑端扫码配对后再操作", None, None
+            pub_raw = e2e_b64url_decode(device.get("publicKey"))
+            if pub_raw is None or len(pub_raw) != 32:
+                return False, "E2E_DEVICE_NOT_PAIRED", "设备公钥记录损坏，请重新配对", None, None
+            seq = env.get("seq")
+            ts = env.get("ts")
+            if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+                return False, "E2E_BAD_SEQ", "指令序号 seq 不合法", None, None
+            if isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
+                return False, "E2E_BAD_TS", "指令时间戳不合法", None, None
+            now = self._now_ms()
+            if ts > now + E2E_TS_WINDOW_MS:
+                return False, "E2E_TS_FUTURE", "指令时间戳超前过多（请校准本机时间后重试）", None, None
+            if ts < now - E2E_TS_WINDOW_MS:
+                return False, "E2E_TS_STALE", "指令已过期（时间窗 ±5 分钟），请重试", None, None
+            cmd = env.get("cmd")
+            if not isinstance(cmd, dict):
+                return False, "E2E_BAD_CMD", "指令内容缺失", None, None
+            cmd_type = cmd.get("type")
+            if not isinstance(cmd_type, str) or cmd_type not in E2E_SIGNED_COMMANDS:
+                return False, "E2E_UNSUPPORTED_CMD", "不支持的签名指令类型", None, None
+            cmd_id = cmd.get("cmdId")
+            if not isinstance(cmd_id, str) or not (8 <= len(cmd_id) <= 64):
+                return False, "E2E_BAD_CMD_ID", "指令缺少合法 cmdId", None, None
+            sig_raw = e2e_b64url_decode(env.get("sig"))
+            if sig_raw is None or len(sig_raw) != 64:
+                return False, "E2E_BAD_SIG", "指令签名格式不合法", None, None
+            header = {
+                "v": E2E_PROTO_VERSION,
+                "bkid": bkid,
+                "deviceId": device_id,
+                "seq": seq,
+                "ts": ts,
+            }
+            try:
+                canonical = e2e_canonical_json({"h": header, "m": cmd})
+            except Exception:
+                return False, "E2E_BAD_CMD", "指令内容无法规范化（含浮点/非法字符）", None, None
+            if not ed25519_verify(pub_raw, (E2E_CMD_DOMAIN + "\n" + canonical).encode("utf-8"), sig_raw):
+                return False, "E2E_BAD_SIG", "指令签名校验失败（伪造或被篡改）", None, None
+            # 验签通过后才检查/推进防重放状态
+            last_seq = int(device.get("lastSeq") or 0)
+            seen = device.get("seenSeqs") if isinstance(device.get("seenSeqs"), list) else []
+            seen = [int(x) for x in seen if isinstance(x, int) and not isinstance(x, bool)]
+            if seq > last_seq:
+                if seq - last_seq > E2E_SEQ_MAX_AHEAD:
+                    return False, "E2E_SEQ_AHEAD", "指令序号前跳过大（疑似异常），请重新配对或升级 App", None, None
+                if last_seq >= 1:
+                    seen.append(last_seq)
+                last_seq = seq
+                seen = [x for x in seen if x > last_seq - E2E_SEQ_WINDOW]
+            else:
+                if seq == last_seq or seq in seen or seq <= last_seq - E2E_SEQ_WINDOW:
+                    return False, "E2E_REPLAY", "重复或过旧的指令（防重放已拒绝）", None, None
+                seen.append(seq)
+            device["lastSeq"] = last_seq
+            device["seenSeqs"] = seen[-E2E_SEQ_WINDOW * 2:]
+            device["lastSeenAt"] = self._iso_now()
+            self._save_devices_locked()
+            ref = {"deviceId": device_id, "seq": seq, "cmdId": cmd_id}
+            return True, "OK", "", dict(cmd), ref
+
+
+_E2E_SINGLETON = None
+
+
+def get_e2e() -> E2EManager:
+    global _E2E_SINGLETON
+    if _E2E_SINGLETON is None:
+        _E2E_SINGLETON = E2EManager()
+    return _E2E_SINGLETON
+
+
+def e2e_result_type_for(mtype) -> str:
+    if mtype == "run_agent":
+        return "agent_result"
+    if isinstance(mtype, str) and mtype:
+        if mtype.endswith("_result"):
+            return mtype
+        return mtype + "_result"
+    return "e2e_error"
+
+
+async def send_e2e_reject(ws, msg, code: str, message: str) -> None:
+    """指令验签失败时回一条带桥接签名的错误结果（ws.send 由 SignedWS 自动签名）。"""
+    mtype = msg.get("type") if isinstance(msg, dict) else ""
+    task_id = msg.get("taskId") if isinstance(msg, dict) else None
+    rtype = e2e_result_type_for(mtype)
+    if rtype == "agent_result":
+        payload = {
+            "type": "agent_result",
+            "taskId": task_id,
+            "success": False,
+            "steps": [],
+            "output": "⛔ " + message + f"（{code}）",
+            "code": code,
+            "error": message,
+            "timestamp": int(time.time() * 1000),
+        }
+    else:
+        payload = {
+            "type": rtype,
+            "taskId": task_id,
+            "success": False,
+            "error": message,
+            "code": code,
+        }
+    try:
+        await ws.send(json.dumps(payload, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+class SignedWS:
+    """包装 websockets 连接：所有 send(json) 自动挂 e2e 签名，且保证 seq 与线上顺序一致。"""
+
+    def __init__(self, ws, e2e: E2EManager):
+        self._ws = ws
+        self._e2e = e2e
+        self._send_lock = asyncio.Lock()
+
+    async def send(self, data):
+        async with self._send_lock:
+            if isinstance(data, str):
+                try:
+                    obj = json.loads(data)
+                    if isinstance(obj, dict):
+                        obj = self._e2e.sign_outgoing(obj)
+                        data = json.dumps(obj, ensure_ascii=False)
+                except Exception:
+                    pass
+            return await self._ws.send(data)
+
+    def __aiter__(self):
+        return self._ws.__aiter__()
+
+    def __getattr__(self, name):
+        return getattr(self._ws, name)
+
+
+async def e2e_post_pair_results(server_base: str, token: str, results: list):
+    """把配对校验结果报给中继（App 轮询 /api/bridge/e2e-pair 取）。"""
+    if not results:
+        return
+    url = f"{server_base}/api/bridge/e2e-pair-poll"
+    loop = asyncio.get_running_loop()
+    try:
+        await loop.run_in_executor(
+            None,
+            lambda: http_post_json(url, {"token": token, "results": results}, timeout=10),
+        )
+    except Exception as e:
+        print(f"\033[93m[E2E配对] 回传配对结果失败（不影响本地已登记的设备）: {e!r}\033[0m")
+
+
+async def e2e_pair_loop(server_base: str, token: str):
+    """--token 托管模式：轮询中继取配对请求 → 用本地 pairSecret 验 proof → 回传结果。"""
+    e2e = get_e2e()
+    loop = asyncio.get_running_loop()
+    outbox = []
+    done = {}
+    while True:
+        try:
+            body = {"token": token}
+            if outbox:
+                body["results"] = outbox[:]
+            raw = await loop.run_in_executor(
+                None,
+                lambda: http_post_json(f"{server_base}/api/bridge/e2e-pair-poll", body, timeout=10),
+            )
+            if outbox:
+                outbox = []
+            if isinstance(raw, dict):
+                for req in (raw.get("requests") or []):
+                    if not isinstance(req, dict):
+                        continue
+                    pair = req.get("e2ePair")
+                    pair_id = str(req.get("pairId") or (pair or {}).get("pairId") or "")
+                    if not pair_id or not isinstance(pair, dict):
+                        continue
+                    if pair_id in done:
+                        outbox.append(done[pair_id])
+                        continue
+                    ok, code, msg, dev = e2e.verify_pair(pair)
+                    result = {
+                        "pairId": pair_id,
+                        "ok": bool(ok),
+                        "code": code,
+                        "message": msg,
+                        "deviceId": str(pair.get("deviceId") or ""),
+                    }
+                    if ok and isinstance(dev, dict):
+                        result["deviceName"] = dev.get("deviceName") or ""
+                        result["addedAt"] = dev.get("addedAt") or ""
+                        print(f"\033[92m[E2E配对] 已登记可信设备: {dev.get('deviceName')} ({dev.get('deviceId')})\033[0m")
+                    else:
+                        print(f"\033[91m[E2E配对] 拒绝配对请求 {pair_id}: {code} {msg}\033[0m")
+                    done[pair_id] = result
+                    if len(done) > 256:
+                        for k in list(done.keys())[:128]:
+                            done.pop(k, None)
+                    outbox.append(result)
+            if outbox:
+                continue
+        except Exception:
+            pass
+        await asyncio.sleep(2.0)
 
 
 def _dsh_home() -> str:
@@ -203,6 +1059,41 @@ def _build_dsh_cookie_header(url: str, explicit_authority: str = ""):
     return header
 
 
+_LOCAL_API_KEY_PATH = os.path.join(os.path.expanduser("~"), ".lxai_bridge", "local_api_key")
+_local_api_key_cache = ""
+
+
+def get_local_api_key() -> str:
+    """读取/创建本机共享密钥（与 dsh-app-bridge 插件共用，防止本机其他进程直接调 /v1/*）。"""
+    global _local_api_key_cache
+    if _local_api_key_cache:
+        return _local_api_key_cache
+    try:
+        if os.path.exists(_LOCAL_API_KEY_PATH):
+            with open(_LOCAL_API_KEY_PATH, "r", encoding="utf-8") as fh:
+                value = fh.read().strip()
+            if len(value) >= 32:
+                _local_api_key_cache = value
+                return value
+        os.makedirs(os.path.dirname(_LOCAL_API_KEY_PATH), exist_ok=True)
+        key = os.urandom(32).hex()
+        try:
+            fd = os.open(_LOCAL_API_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, key.encode("utf-8"))
+            finally:
+                os.close(fd)
+            _local_api_key_cache = key
+            return key
+        except FileExistsError:
+            with open(_LOCAL_API_KEY_PATH, "r", encoding="utf-8") as fh:
+                value = fh.read().strip()
+            _local_api_key_cache = value
+            return value
+    except Exception:
+        return ""
+
+
 def dsh_headers(url: str, extra=None):
     """
     构造发往宿主的请求头：在业务头基础上附加会话 Cookie。
@@ -213,6 +1104,16 @@ def dsh_headers(url: str, extra=None):
     headers = {"Content-Type": "application/json; charset=utf-8", "Accept": "application/json"}
     if extra:
         headers.update(extra)
+    # 插件的 /v1/* 路由要求本地共享密钥（防止本机其他进程直接驱动 DSH）；
+    # 密钥只在用户目录，不经中继。仅对 /v1 路径附带，避免外泄到别的端点。
+    try:
+        _path = urllib.parse.urlparse(url).path or ""
+        if _path == "/v1" or _path.startswith("/v1/"):
+            _local_key = get_local_api_key()
+            if _local_key:
+                headers["x-lxai-local-key"] = _local_key
+    except Exception:
+        pass
     cookie = _build_dsh_cookie_header(url)
     if cookie:
         headers.update(cookie)
@@ -451,6 +1352,8 @@ def parse_args():
         default=os.getenv("LXAI_INSECURE_TLS", "").strip().lower() in ("1", "true", "yes", "on"),
         help="不校验对端 TLS 证书（自签名中继 / 企业 MITM 代理时才用；存在中间人风险，默认关闭）",
     )
+    parser.add_argument("--list-e2e-devices", action="store_true", help="列出已配对的 E2E 可信设备后退出（本机管理用）")
+    parser.add_argument("--revoke-e2e-device", type=str, default="", help="撤销某个已配对的 E2E 设备（传 deviceId）后退出")
     return parser.parse_args()
 
 class _TeeSink:
@@ -3058,6 +3961,8 @@ async def execute_local_harness(
     return False, error_tip
 
 running_tasks = {}
+# assistantMessageId -> 中继 taskId（run_agent 时登记；signed cancel_task 靠它找回要中止的任务）
+TASK_BY_ASSISTANT = {}
 
 async def run_polling_bridge(args, token: str, server_base: str, concurrency_limit: int):
     """
@@ -3083,8 +3988,9 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
         init_models = await query_dsh_models(args.harness_url)
 
         def _register(tk: str):
-            return http_post_json_ex(register_url, {
-                "token": tk,
+            _e2e = get_e2e()
+            _msg = _e2e.sign_outgoing({
+                "type": "register",
                 "clientInfo": {
                     "name": "LxAI-Bridge-Local",
                     "version": "3.7.0",
@@ -3094,9 +4000,13 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
                     "pid": os.getpid(),
                     "concurrency": concurrency_limit,
                     "mode": "polling",
-                    "models": init_models
-                }
-            }, timeout=15)
+                    "models": init_models,
+                    "e2e": True,
+                    "e2eVersion": E2E_PROTO_VERSION,
+                },
+            }, attach_ref=False)
+            _msg["token"] = tk
+            return http_post_json_ex(register_url, _msg, timeout=15)
 
         status, reg_body = await loop.run_in_executor(None, lambda: _register(token))
 
@@ -3131,14 +4041,16 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
                 print(f"\033[93m  💡 中继/网关暂时不可用（HTTP {status}），{wait_s} 秒后自动重试，Token 无需重新配对。\033[0m")
 
         try:
+            _sync_msg = get_e2e().sign_outgoing({
+                "type": "sync_sessions",
+                "workspaces": init_workspaces,
+                "sessions": init_sessions,
+                "models": init_models,
+            }, attach_ref=False)
+            _sync_msg["token"] = token
             await loop.run_in_executor(
                 None,
-                lambda: http_post_json(f"{server_base}/api/agent/sync-sessions", {
-                    "token": token,
-                    "workspaces": init_workspaces,
-                    "sessions": init_sessions,
-                    "models": init_models
-                }, timeout=5)
+                lambda: http_post_json(f"{server_base}/api/agent/sync-sessions", _sync_msg, timeout=5)
             )
         except Exception:
             pass
@@ -3149,7 +4061,9 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
     def heartbeat_worker():
         while not stop_heartbeat:
             try:
-                http_post_json(heartbeat_url, {"token": token}, timeout=10)
+                _hb = get_e2e().sign_outgoing({"type": "agent_heartbeat", "timestamp": int(time.time() * 1000)}, attach_ref=False)
+                _hb["token"] = token
+                http_post_json(heartbeat_url, _hb, timeout=10)
             except Exception:
                 pass
             time.sleep(15)
@@ -3161,6 +4075,9 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
 
     async def handle_task(task_data):
         task_id = task_data.get("taskId")
+        assistant_mid = str(task_data.get("assistantMessageId") or "")
+        if assistant_mid:
+            TASK_BY_ASSISTANT[assistant_mid] = task_id
         prompt = task_data.get("prompt", "")
         messages = task_data.get("messages", [])
         harness_url = task_data.get("harnessUrl", args.harness_url)
@@ -3181,20 +4098,23 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
             steps_collected.append(step_text)
             print(f"\033[90m  └─ {step_text}\033[0m")
             try:
-                payload = {
+                _msg = {
+                    "type": "agent_step",
                     "taskId": task_id,
-                    "token": token,
                     "step": step_text,
-                    "kind": kind
+                    "kind": kind,
+                    "timestamp": int(time.time() * 1000),
                 }
                 if detail:
-                    payload["detail"] = detail
+                    _msg["detail"] = detail
                 if tool:
-                    payload["tool"] = tool
+                    _msg["tool"] = tool
                 if status:
-                    payload["status"] = status
+                    _msg["status"] = status
                 if call_id:
-                    payload["callId"] = call_id
+                    _msg["callId"] = call_id
+                payload = get_e2e().sign_outgoing(_msg, attach_ref=False)
+                payload["token"] = token
                 await loop.run_in_executor(
                     None,
                     lambda: http_post_json(step_url, payload, timeout=5)
@@ -3204,13 +4124,16 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
 
         async def on_approval(approval_data: dict):
             try:
+                _wa = get_e2e().sign_outgoing({
+                    "type": "waiting_approval",
+                    "taskId": task_id,
+                    "approval": approval_data,
+                    "timestamp": int(time.time() * 1000),
+                }, attach_ref=False)
+                _wa["token"] = token
                 await loop.run_in_executor(
                     None,
-                    lambda: http_post_json(f"{server_base}/api/agent/waiting-approval", {
-                        "taskId": task_id,
-                        "token": token,
-                        "approval": approval_data
-                    }, timeout=5)
+                    lambda: http_post_json(f"{server_base}/api/agent/waiting-approval", _wa, timeout=5)
                 )
             except Exception:
                 pass
@@ -3240,6 +4163,8 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
             await on_step(f"❌ 任务发生未捕获异常: {task_err}")
         finally:
             ACTIVE_SESSION_REGISTRY.pop(task_id, None)
+            if assistant_mid and TASK_BY_ASSISTANT.get(assistant_mid) == task_id:
+                TASK_BY_ASSISTANT.pop(assistant_mid, None)
             dsh_sync_note_dispatch(session_id, False)
 
         status_tag = "✓ 任务完成" if success else "✗ 任务异常"
@@ -3247,16 +4172,18 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
         print(f"{color}[{status_tag}] 回传结果 TaskID: {task_id}\033[0m")
 
         try:
+            _res_msg = get_e2e().sign_outgoing({
+                "type": "agent_result",
+                "taskId": task_id,
+                "success": success,
+                "steps": steps_collected,
+                "output": output,
+                "timestamp": int(time.time() * 1000),
+            }, attach_ref=False)
+            _res_msg["token"] = token
             await loop.run_in_executor(
                 None,
-                lambda: http_post_json(result_url, {
-                    "taskId": task_id,
-                    "token": token,
-                    "success": success,
-                    "steps": steps_collected,
-                    "output": output,
-                    "timestamp": int(time.time() * 1000)
-                }, timeout=10)
+                lambda: http_post_json(result_url, _res_msg, timeout=10)
             )
         except Exception as e:
             logger.error(f"回传任务结果失败: {e}")
@@ -3264,21 +4191,23 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
         try:
             cur_ws, cur_sess = await query_dsh_workspaces_and_sessions(harness_url)
             cur_mods = await query_dsh_models(harness_url)
+            _sync2 = get_e2e().sign_outgoing({
+                "type": "sync_sessions",
+                "workspaces": cur_ws,
+                "sessions": cur_sess,
+                "models": cur_mods,
+            }, attach_ref=False)
+            _sync2["token"] = token
             await loop.run_in_executor(
                 None,
-                lambda: http_post_json(f"{server_base}/api/agent/sync-sessions", {
-                    "token": token,
-                    "workspaces": cur_ws,
-                    "sessions": cur_sess,
-                    "models": cur_mods
-                }, timeout=5)
+                lambda: http_post_json(f"{server_base}/api/agent/sync-sessions", _sync2, timeout=5)
             )
         except Exception:
             pass
 
     # HTTP 轮询通道下的选择框转发：与 WS 通道同构，只是 sender 换成 POST 中继。
     async def http_question_sender(payload: dict):
-        body = dict(payload)
+        body = get_e2e().sign_outgoing(dict(payload), attach_ref=False)
         body["token"] = token
         await loop.run_in_executor(
             None,
@@ -3287,7 +4216,7 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
 
     # 审批转发：同一个通道，只是接口/事件名不同（见 poll_dsh_approvals_loop）
     async def http_approval_sender(payload: dict):
-        body = dict(payload)
+        body = get_e2e().sign_outgoing(dict(payload), attach_ref=False)
         body["token"] = token
         await loop.run_in_executor(
             None,
@@ -3366,12 +4295,46 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
                         approval_task.cancel()
                     return True
             mtype = resp.get("type")
+            if mtype == "bridge_too_old":
+                print(f"\033[91m[❌ 桥接版本过旧] 中继要求端到端签名（E2E），请更新电脑端 App / 桥接脚本: {resp.get('message', '')}\033[0m")
+                return
+            if mtype and mtype not in E2E_CONTROL_TYPES:
+                # 轮询通道同样必须先过 E2E 验签（旧版 App 的未签名指令一律拒绝）
+                _p_ok, _p_code, _p_msg, _p_cmd, _p_ref = get_e2e().verify_command(resp)
+                if not _p_ok:
+                    print(f"\033[91m[E2E 拒绝] 轮询指令 {mtype} 验签失败: {_p_code} {_p_msg}\033[0m")
+                    if mtype == "run_agent":
+                        _rej = get_e2e().sign_outgoing({
+                            "type": "agent_result",
+                            "taskId": resp.get("taskId"),
+                            "success": False,
+                            "steps": [],
+                            "output": "⛔ " + _p_msg + f"（{_p_code}）",
+                            "code": _p_code,
+                            "error": _p_msg,
+                            "timestamp": int(time.time() * 1000),
+                        }, attach_ref=False)
+                        _rej["token"] = token
+                        try:
+                            await loop.run_in_executor(None, lambda: http_post_json(result_url, _rej, timeout=10))
+                        except Exception:
+                            pass
+                    await asyncio.sleep(1)
+                    continue
+                _p_outer = resp.get("taskId")
+                _p_outer_sid = resp.get("sessionId")
+                resp = dict(_p_cmd)
+                if _p_outer and not resp.get("taskId"):
+                    resp["taskId"] = _p_outer
+                if resp.get("type") == "run_agent" and not str(resp.get("sessionId") or "").strip() and _p_outer_sid:
+                    resp["sessionId"] = _p_outer_sid
+                mtype = resp.get("type")
             if mtype == "run_agent":
                 t_id = resp.get("taskId", f"task_{int(time.time()*1000)}")
                 t_coro = asyncio.create_task(handle_task(resp))
                 running_tasks[t_id] = t_coro
             elif mtype in ("cancel_task", "abort_task"):
-                c_task_id = resp.get("taskId")
+                c_task_id = resp.get("taskId") or TASK_BY_ASSISTANT.get(str(resp.get("assistantMessageId") or ""))
                 reg_info = ACTIVE_SESSION_REGISTRY.get(c_task_id)
                 if reg_info:
                     await abort_dsh_session(reg_info["harness_url"], reg_info["session_id"])
@@ -3393,6 +4356,13 @@ async def run_polling_bridge(args, token: str, server_base: str, concurrency_lim
                 if reg_info:
                     await approve_dsh_session(reg_info["harness_url"], reg_info["session_id"], a_appr_id, a_act)
                     print(f"\033[92m[审批裁决] 已提交审批 {a_appr_id} -> {a_act}\033[0m")
+                elif a_appr_id:
+                    # 签名指令里通常只有 approvalId（App 不知道中继 taskId）：走独立审批通道
+                    ap_ok, ap_raw = await approve_dsh_approval(args.harness_url, a_appr_id, a_act)
+                    if ap_ok:
+                        print(f"\033[92m[审批裁决] 已提交审批(独立通道) {a_appr_id} -> {a_act}\033[0m")
+                    else:
+                        print(f"\033[91m[审批裁决] 提交失败: {ap_raw}\033[0m")
             elif mtype == "rename_session":
                 s_id = resp.get("sessionId")
                 s_title = resp.get("title")
@@ -3456,13 +4426,14 @@ async def poll_device_auth_token(server_base: str, session_code: str, timeout_se
             if status == "confirmed":
                 token = data.get("token")
                 account = data.get("account")
-                return token, account
+                # E2E 配对注册信息（中继只转发，不含 pairSecret；proof 由本地 pairSecret 验）
+                return token, account, data.get("e2ePair")
             elif status == "expired":
-                return None, "expired"
+                return None, "expired", None
         except Exception:
             pass
         await asyncio.sleep(1.8)
-    return None, "timeout"
+    return None, "timeout", None
 
 # ==================== #7 电脑端 DSH 对话同步到 App ====================
 #
@@ -3905,11 +4876,18 @@ async def dsh_live_post_stream(server_base: str, token: str, session_id: str, ev
     url = f"{server_base.rstrip('/')}/api/agent/dsh-stream"
     loop = asyncio.get_running_loop()
     try:
+        # E2E：对逻辑消息 {type:"dsh_stream", sessionId, events} 签名，中继原样转发给 App 验签
+        signed = get_e2e().sign_outgoing({
+            "type": "dsh_stream",
+            "sessionId": session_id,
+            "events": events,
+        }, attach_ref=False)
+        signed["token"] = token
         status, _body = await loop.run_in_executor(
             None,
             lambda: http_post_json_ex(
                 url,
-                {"token": token, "sessionId": session_id, "events": events},
+                signed,
                 timeout=12,
             ),
         )
@@ -4610,9 +5588,17 @@ async def dsh_sync_post_directory(server_base: str, token: str, sessions: list, 
     url = f"{server_base}/api/agent/import-dsh"
     loop = asyncio.get_running_loop()
     try:
+        # E2E：中继要求桥接事件带签名信封（旧桥接会被 426 BRIDGE_TOO_OLD 拒绝）；
+        # 目录属于中继落库存储的数据，App 端不做逐条验签（见协议文档「范围」）。
+        signed = get_e2e().sign_outgoing({
+            "type": "dsh_directory",
+            "sessions": sessions,
+            "full": bool(full),
+        }, attach_ref=False)
+        signed["token"] = token
         status, body = await loop.run_in_executor(
             None,
-            lambda: http_post_json_ex(url, {"token": token, "sessions": sessions, "full": bool(full)}, timeout=25),
+            lambda: http_post_json_ex(url, signed, timeout=25),
         )
     except Exception as e:
         print(f"\033[93m[DSH同步] 目录同步请求失败（网络）: {e!r}\033[0m")
@@ -4631,10 +5617,16 @@ async def dsh_sync_post_live(server_base: str, token: str, session_id: str, mess
     url = f"{server_base}/api/agent/dsh-live"
     loop = asyncio.get_running_loop()
     try:
+        signed = get_e2e().sign_outgoing({
+            "type": "dsh_messages",
+            "sessionId": session_id,
+            "messages": messages,
+        }, attach_ref=False)
+        signed["token"] = token
         status, body = await loop.run_in_executor(
             None,
             lambda: http_post_json_ex(
-                url, {"token": token, "sessionId": session_id, "messages": messages}, timeout=20
+                url, signed, timeout=20
             ),
         )
     except Exception as e:
@@ -4984,6 +5976,11 @@ async def run_bridge_client(args):
     insecure_tls = bool(getattr(args, "insecure", False))
     init_global_http_client(force_no_proxy=args.no_proxy, custom_proxy=args.proxy,
                             primary_server=server_base, insecure_tls=insecure_tls)
+    # E2E 端到端签名：加载/创建本机桥接密钥（~/.lxai_bridge/bridge_key.json）。
+    # 私钥只留在本机；pairSecret 只在内存 + 本机终端二维码里出现，绝不发给中继。
+    e2e = get_e2e()
+    e2e.ensure_key()
+    pairing_via_scan = False
 
     if insecure_tls:
         print("\033[93m" + "!" * 70 + "\033[0m")
@@ -5022,15 +6019,19 @@ async def run_bridge_client(args):
             print("\033[91m❌ [申请失败] 无法连接到调度服务器申请配对码，请检查网络或使用 --token 手动指定！\033[0m")
             sys.exit(1)
 
-        # 构造手机 App 扫码识别专用的协议链接 (带 authSession 参数)
-        scan_url = f"{server_base}?authSession={session_code}"
+        # 构造手机 App 扫码识别专用的协议链接：authSession + E2E 配对字段（bkid/bk/ps）。
+        # ps（pairSecret）只在本地终端/本机日志出现，不发给中继；中继只看到 authSession 与后续转发。
+        e2e.rotate_pair_secret()
+        pairing_via_scan = True
+        scan_url = e2e.build_pair_qr(server_base, auth_session=session_code)
         print_terminal_qr(scan_url)
         print(f" • 临时配对码     : \033[93m{session_code}\033[0m (有效期约 {expires_in} 秒)")
+        print(f" • 桥接公钥 bkid  : \033[96m{e2e.bkid}\033[0m")
         print(f" • 云端调度中心   : \033[94m{server_base}\033[0m")
         print("\033[92m[⏳ 等待手机扫码] 请打开手机 App ➔ 进入【设置 ➔ 🤖 本地 Agent (Harness)】点击「扫码配对」扫描上方二维码...\033[0m")
         print("-" * 70)
 
-        auth_token, auth_info = await poll_device_auth_token(server_base, session_code, expires_in)
+        auth_token, auth_info, pair_info = await poll_device_auth_token(server_base, session_code, expires_in)
         if not auth_token:
             if auth_info == "expired" or auth_info == "timeout":
                 print("\033[91m❌ [扫码超时] 本次临时授权二维码已过期。请重新运行命令进行扫码。\033[0m")
@@ -5041,6 +6042,27 @@ async def run_bridge_client(args):
         token = auth_token
         account_tip = f" (用户: {auth_info})" if auth_info and auth_info != "expired" else ""
         print(f"\n\033[92m🎉 [授权成功!] 已成功获取手机端授权 Token{account_tip}！\033[0m")
+        # E2E 配对校验：用本地 pairSecret 验 App 的 HMAC proof，通过才把设备公钥加入可信列表。
+        if isinstance(pair_info, dict):
+            pair_ok, pair_code, pair_msg, pair_dev = e2e.verify_pair(pair_info)
+            pair_result = {
+                "pairId": str(pair_info.get("pairId") or ""),
+                "ok": bool(pair_ok),
+                "code": pair_code,
+                "message": pair_msg,
+                "deviceId": str(pair_info.get("deviceId") or ""),
+            }
+            if pair_ok and isinstance(pair_dev, dict):
+                pair_result["deviceName"] = pair_dev.get("deviceName") or ""
+                pair_result["addedAt"] = pair_dev.get("addedAt") or ""
+                print(f"\033[92m[E2E配对] 已登记可信设备: {pair_dev.get('deviceName')} ({pair_dev.get('deviceId')})\033[0m")
+            else:
+                print(f"\033[91m[E2E配对] 配对校验失败: {pair_code} {pair_msg}\033[0m")
+            await e2e_post_pair_results(server_base, token, [pair_result])
+        else:
+            print("\033[91m[E2E配对] 中继未返回 e2ePair（App 版本过旧？本次未登记可信设备，指令会被拒绝）\033[0m")
+        # 扫码配对窗口用完即关：之后中继即使重放旧的配对注册也会被 E2E_PAIR_CLOSED 拒绝
+        e2e.close_pairing()
         print("\033[90m[安全声明] 本次会话为纯内存即时连接，关闭终端即刻失效，不落盘持久化任何文件。\033[0m")
         print("")
 
@@ -5056,8 +6078,26 @@ async def run_bridge_client(args):
     print(f" • Python 运行环境: {sys.version.split()[0]} ({sys.platform})")
     print("=" * 70)
 
-    pair_url = f"{server_base}?agentToken={urllib.parse.quote(token)}"
-    print_terminal_qr(pair_url)
+    # 配对二维码：--token 托管启动（App 拉起）时没有扫码授权流程，这里打印带 E2E 字段的配对二维码；
+    # App 扫到后用 ps 算 proof，经中继 /api/bridge/e2e-pair 把注册信息送过来（pairSecret 不经过中继）。
+    e2e_pair_task = None
+    if not pairing_via_scan:
+        e2e.rotate_pair_secret()
+        pair_url = e2e.build_pair_qr(server_base, token=token)
+        # 本机留一份明文配对链接（仅用户目录、含 ps），方便无法扫码时手动复制/调试；
+        # 绝不发给中继，桥接下次启动会生成新 ps 覆盖它。
+        try:
+            _pair_file = os.path.join(os.path.dirname(_LOCAL_API_KEY_PATH), "pair_url.txt")
+            with open(_pair_file, "w", encoding="utf-8") as _pf:
+                _pf.write(pair_url)
+        except Exception:
+            pass
+        print_terminal_qr(pair_url)
+        print(f" • 桥接公钥 bkid  : \033[96m{e2e.bkid}\033[0m（App 扫码完成 E2E 设备配对；也可在电脑端运行 --list-e2e-devices 查看）")
+        try:
+            e2e_pair_task = asyncio.create_task(e2e_pair_loop(server_base, token))
+        except Exception as _e2e_pair_err:
+            print(f"\033[93m[E2E配对] 配对轮询启动失败（不影响主流程）: {_e2e_pair_err}\033[0m")
 
     # #7：电脑端 DSH 对话同步到 App（后台协程；polling / ws 两条通道都跑）
     global _DSH_SYNC_TASK
@@ -5084,7 +6124,9 @@ async def run_bridge_client(args):
                 ping_timeout=20,
                 max_size=25 * 1024 * 1024,
                 ssl=ws_ssl_ctx
-            ) as ws:
+            ) as ws_raw:
+                # 所有 ws.send(json) 自动挂 e2e 签名（桥接私钥），并保证 seq 与发送顺序一致
+                ws = SignedWS(ws_raw, e2e)
                 print(f"\033[92m[✓ 成功上线] 已与 App 服务器建立安全 WebSocket 长连接！等待任务下发...\033[0m")
                 ws_fail_count = 0
                 # 已经连上就不再算"临时失败"，下次断线回到默认 60 秒冷却
@@ -5101,7 +6143,9 @@ async def run_bridge_client(args):
                         "platform": sys.platform,
                         "pid": os.getpid(),
                         "concurrency": concurrency_limit,
-                        "mode": "ws"
+                        "mode": "ws",
+                        "e2e": True,
+                        "e2eVersion": E2E_PROTO_VERSION
                     }
                 }))
 
@@ -5122,23 +6166,25 @@ async def run_bridge_client(args):
                 # 选择框转发：把宿主里 ask_user_question 挂起的提问经中继推给 App。
                 # 这个轮询同时充当"App 侧在线"的心跳（插件据此决定是否接管问题）。
                 async def ws_question_sender(payload: dict):
-                    payload = dict(payload)
-                    payload["token"] = token
-                    await ws.send(json.dumps(payload))
+                    # 不带 token：WS 连接本身已由 token 鉴权，中继用连接归属即可；
+                    # 这样签名消息里不含凭据，中继可安全地把它（bridgeMsg）落盘/转发给 App 验签。
+                    await ws.send(json.dumps(dict(payload)))
 
                 question_task = asyncio.create_task(poll_dsh_questions_loop(ws_question_sender, args.harness_url))
 
                 # 审批转发：与选择框同构。宿主的授权请求（含文件沙箱升级）由插件
                 # 排队，这里 1s 轮询取走推给 App —— 不再依赖"某一轮任务流还连着"。
                 async def ws_approval_sender(payload: dict):
-                    payload = dict(payload)
-                    payload["token"] = token
-                    await ws.send(json.dumps(payload))
+                    await ws.send(json.dumps(dict(payload)))
 
                 approval_task = asyncio.create_task(poll_dsh_approvals_loop(ws_approval_sender, args.harness_url))
 
                 async def _run_ws_task(msg):
                     task_id = msg.get("taskId")
+                    assistant_mid = str(msg.get("assistantMessageId") or "")
+                    if assistant_mid:
+                        # 让 signed cancel_task（App 只知道 assistantMessageId，不知道中继 taskId）能找回这一轮
+                        TASK_BY_ASSISTANT[assistant_mid] = task_id
                     prompt = msg.get("prompt", "")
                     messages = msg.get("messages", [])
                     harness_url = msg.get("harnessUrl", args.harness_url)
@@ -5254,6 +6300,8 @@ async def run_bridge_client(args):
                         heartbeat_task.cancel()
                         await asyncio.gather(heartbeat_task, return_exceptions=True)
                         ACTIVE_SESSION_REGISTRY.pop(task_id, None)
+                        if assistant_mid and TASK_BY_ASSISTANT.get(assistant_mid) == task_id:
+                            TASK_BY_ASSISTANT.pop(assistant_mid, None)
                         dsh_sync_note_dispatch(session_id, False)
 
                     status_tag = "✓ 任务完成" if success else "✗ 任务异常"
@@ -5284,6 +6332,34 @@ async def run_bridge_client(args):
                     try:
                         msg = json.loads(raw_msg)
                         mtype = msg.get("type")
+
+                        if mtype == "bridge_too_old":
+                            print(f"\033[91m[❌ 桥接版本过旧] 中继要求端到端签名（E2E），请更新电脑端 App / 桥接脚本后重试: {msg.get('message', '')}\033[0m")
+                            return
+
+                        # ── E2E 指令验签门（App→桥接）──────────────────────────────
+                        # 只有中继控制消息（ping / 只读刷新 / auth_error / token_revoked）免签；
+                        # 其余一切能驱动或修改 DSH 的指令都必须带 App 设备私钥的签名信封。
+                        # 验签通过后以「签名里的 cmd」为准执行（外层字段除 taskId 外一律不信）。
+                        if mtype not in E2E_CONTROL_TYPES:
+                            _e2e_ok, _e2e_code, _e2e_msg, _e2e_cmd, _e2e_ref = e2e.verify_command(msg)
+                            if not _e2e_ok:
+                                print(f"\033[91m[E2E 拒绝] 指令 {mtype} 验签失败: {_e2e_code} {_e2e_msg}\033[0m")
+                                _E2E_CMD_REF.set(None)
+                                await send_e2e_reject(ws, msg, _e2e_code, _e2e_msg)
+                                continue
+                            _outer_task_id = msg.get("taskId")
+                            _outer_session_id = msg.get("sessionId")
+                            _E2E_CMD_REF.set(_e2e_ref)
+                            msg = dict(_e2e_cmd)
+                            if _outer_task_id and not msg.get("taskId"):
+                                msg["taskId"] = _outer_task_id
+                            # run_agent：App 的 agentSessionId 为空时，沿用中继外层的会话 id（传输提示，非安全字段）
+                            if msg.get("type") == "run_agent" and not str(msg.get("sessionId") or "").strip() and _outer_session_id:
+                                msg["sessionId"] = _outer_session_id
+                            mtype = msg.get("type")
+                        else:
+                            _E2E_CMD_REF.set(None)
 
                         if mtype in ("ping", "app_ping"):
                             await ws.send(json.dumps({
@@ -5325,7 +6401,7 @@ async def run_bridge_client(args):
                             continue
 
                         if mtype in ("cancel_task", "abort_task"):
-                            c_task_id = msg.get("taskId")
+                            c_task_id = msg.get("taskId") or TASK_BY_ASSISTANT.get(str(msg.get("assistantMessageId") or ""))
                             reg_info = ACTIVE_SESSION_REGISTRY.get(c_task_id)
                             if reg_info:
                                 await abort_dsh_session(reg_info["harness_url"], reg_info["session_id"])
@@ -5791,6 +6867,29 @@ async def run_bridge_client(args):
                             }))
                             continue
 
+                        if mtype == "e2e_list_devices":
+                            await ws.send(json.dumps({
+                                "type": "e2e_list_devices_result",
+                                "taskId": msg.get("taskId"),
+                                "success": True,
+                                "bkid": e2e.bkid,
+                                "devices": e2e.list_devices(),
+                            }, ensure_ascii=False))
+                            continue
+
+                        if mtype == "e2e_revoke_device":
+                            rev_target = str(msg.get("deviceId") or "").strip()
+                            rev_ok = bool(rev_target) and e2e.revoke_device(rev_target)
+                            print(f"\033[93m[E2E] 已通过签名指令撤销设备 {rev_target}（found={rev_ok}）\033[0m")
+                            await ws.send(json.dumps({
+                                "type": "e2e_revoke_device_result",
+                                "taskId": msg.get("taskId"),
+                                "success": True,
+                                "deviceId": rev_target,
+                                "removed": rev_ok,
+                            }, ensure_ascii=False))
+                            continue
+
                         if mtype == "run_agent":
                             # 关键：任务丢到后台协程执行，绝不在这里 await —— 否则任务一跑起来，
                             # 这个接收循环就被堵住，期间到达的「答复选择框 / 审批 / 中止 / 切权限」
@@ -5825,6 +6924,28 @@ def main():
     args = parse_args()
     # 先接日志再干别的：连"启动瞬间就崩"这种情况也要留下现场
     setup_bridge_log(args)
+    # 本机 E2E 设备管理（不连接中继）：--list-e2e-devices / --revoke-e2e-device <deviceId>
+    if getattr(args, "list_e2e_devices", False):
+        e2e = get_e2e()
+        e2e.ensure_key()
+        print(f"桥接密钥 bkid: {e2e.bkid}")
+        print(f"公钥 bk     : {e2e.public_key_b64}")
+        rows = e2e.list_devices()
+        if not rows:
+            print("（还没有已配对的设备）")
+        for d in rows:
+            print(f" - {d.get('deviceName')}  deviceId={d.get('deviceId')}  addedAt={d.get('addedAt')}  lastSeq={d.get('lastSeq')}  lastSeenAt={d.get('lastSeenAt')}")
+        return
+    if getattr(args, "revoke_e2e_device", ""):
+        e2e = get_e2e()
+        e2e.ensure_key()
+        target = str(args.revoke_e2e_device).strip()
+        removed = e2e.revoke_device(target)
+        if removed:
+            print(f"[E2E] 已撤销设备 {target}（下次启动桥接生成新二维码前，该设备无法重新配对）")
+        else:
+            print(f"[E2E] 未找到设备 {target}（已记录撤销标记）")
+        return
     try:
         asyncio.run(run_bridge_client(args))
     except KeyboardInterrupt:

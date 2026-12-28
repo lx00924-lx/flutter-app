@@ -40,6 +40,9 @@ dependencies:
   # 本地曲目算 sha256，给歌单/红心做跨端身份（同一份文件在另一台设备上能对上）。
   # 它本来就在依赖树里（transitive 3.0.7），这里只是提成直接依赖，不新增下载。
   crypto: ^3.0.7
+  # E2E 端到端签名（App ↔ 桥接，见 docs/security-e2e.md）：Ed25519 签名/验签。
+  # Apache-2.0（用户 2026-12-29 已批准并补 NOTICE）；**不要**加 cryptography_flutter。
+  cryptography: ^2.9.0
   flutter_spinkit: ^5.2.1
   flutter_animate: ^4.5.0
   path_provider: ^2.1.3
