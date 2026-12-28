@@ -844,6 +844,8 @@ class SyncService {
 
       final storage = StorageService.instance;
       final pendingDeleteIds = Set<String>.from(storage.getPendingDeleteSessionIds());
+      // #69：文件互传专用会话绝不能被普通会话删除流程波及（否则会连带丢弃它的消息）。
+      pendingDeleteIds.remove(kFileTransferSessionId);
       // 本轮会话表对齐已经处理过的会话 id（step 2 必须跳过它们）
       final touchedThisRound = <String>{};
 
@@ -862,6 +864,7 @@ class SyncService {
       pendingDeleteIds.addAll(
         await flushRemoteDeletions(userId: cleanUserId, clientSessionId: clientSessionId),
       );
+      pendingDeleteIds.remove(kFileTransferSessionId);
 
       // 0c. 先对齐会话表 —— **还没发过消息的空会话只存在于这张表里**，
       //     靠下面的消息列表永远反推不出来。所以必须发生在拉消息之前。
@@ -1021,7 +1024,9 @@ class SyncService {
                 newMessages.add(msg);
 
                 // 检查对应 session 是否存在
-                if (!storage.hasSession(msg.sessionId) && !neededSessions.containsKey(msg.sessionId)) {
+                if (!isFileTransferSessionId(msg.sessionId) &&
+                    !storage.hasSession(msg.sessionId) &&
+                    !neededSessions.containsKey(msg.sessionId)) {
                   final title = msg.content.length > 20
                       ? '${msg.content.substring(0, 20)}...'
                       : (msg.content.isNotEmpty ? msg.content : '云端同步会话');
@@ -1419,6 +1424,8 @@ class SyncService {
           // 否则每次同步都会把手机本地这份删掉，取消归档也回不来。
           // 电脑端真删了 DSH 会话时，中继目录对账会直接发 session_deleted，不走这里。
           if (AgentBackends.isAgentSession(id)) continue;
+          // #69：文件互传专用会话不受普通会话删除信号影响。
+          if (isFileTransferSessionId(id)) continue;
           // 无论本地有没有，都记进"本轮跳过的 id"：云端那份可能还在，
           // 不跳过就会被重建。
           deletedSessionIds.add(id);
@@ -1429,7 +1436,10 @@ class SyncService {
             skippedMissing++;
           }
         } else if (kind == 'message') {
-          if (storage.getMessageById(id) != null) {
+          final localMsg = storage.getMessageById(id);
+          // #69：文件互传消息也不被普通消息删除信号误删。
+          if (localMsg != null &&
+              !isFileTransferSessionId(localMsg.sessionId)) {
             await storage.deleteMessage(id);
             messagesRemoved++;
           } else {
@@ -1529,7 +1539,11 @@ class SyncService {
     String? clientSessionId,
   }) async {
     final cleanUserId = userId.trim();
-    if (cleanUserId.isEmpty || sessions.isEmpty) return false;
+    // #69：文件互传专用会话不进入普通会话表同步。
+    final pushable = sessions
+        .where((s) => !isFileTransferSessionId(s.id))
+        .toList(growable: false);
+    if (cleanUserId.isEmpty || pushable.isEmpty) return false;
 
     try {
       final url = '$serverBaseUrl/api/sync-sessions';
@@ -1537,7 +1551,7 @@ class SyncService {
         url,
         data: {
           'userId': cleanUserId,
-          'sessions': sessions.map((s) => s.toMap()).toList(),
+          'sessions': pushable.map((s) => s.toMap()).toList(),
         },
         options: _createOptions(userId: cleanUserId, clientSessionId: clientSessionId),
       );
@@ -1574,7 +1588,9 @@ class SyncService {
           if (item is Map) {
             try {
               final s = ChatSession.fromMap(item);
-              if (s.id.trim().isNotEmpty) out.add(s);
+              if (s.id.trim().isNotEmpty && !isFileTransferSessionId(s.id)) {
+                out.add(s);
+              }
             } catch (_) {}
           }
         }
@@ -1604,6 +1620,10 @@ class SyncService {
   }) async {
     final storage = StorageService.instance;
     var changed = false;
+    // #69：云端会话表里可能残留旧版客户端自动建的 file_transfer 行，一律忽略。
+    remote = remote
+        .where((s) => !isFileTransferSessionId(s.id))
+        .toList(growable: false);
 
     // ── 服务端会话表为空：这不是"用户把所有会话都删了"，而是这套机制刚上线 ──
     // 升级后第一次同步时服务端 `sessions_v2.json` 还是空的，而本地几十个老会话
@@ -1859,6 +1879,10 @@ class SyncService {
     final cleanUserId = userId.trim();
     final cleanMessageId = messageId.trim();
     if (cleanUserId.isEmpty || cleanMessageId.isEmpty) return false;
+    final localMsg = StorageService.instance.getMessageById(cleanMessageId);
+    if (localMsg != null && isFileTransferSessionId(localMsg.sessionId)) {
+      return false;
+    }
 
     try {
       final url = '$serverBaseUrl/api/delete-message';
@@ -1898,6 +1922,7 @@ class SyncService {
     final cleanUserId = userId.trim();
     final cleanSessionId = sessionId.trim();
     if (cleanUserId.isEmpty || cleanSessionId.isEmpty) return false;
+    if (isFileTransferSessionId(cleanSessionId)) return false;
 
     try {
       final url = '$serverBaseUrl/api/delete-session';
@@ -1933,6 +1958,7 @@ class SyncService {
     if (pendingIds.isEmpty) return;
 
     for (final sessionId in List<String>.from(pendingIds)) {
+      if (isFileTransferSessionId(sessionId)) continue;
       try {
         final url = '$serverBaseUrl/api/delete-session';
         final resp = await _dio.post(

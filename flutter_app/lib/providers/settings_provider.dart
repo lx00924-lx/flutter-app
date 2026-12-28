@@ -11,6 +11,7 @@ import '../services/storage_path_service.dart';
 import '../services/image_storage_service.dart';
 import '../services/sync_service.dart';
 import '../services/file_transfer_service.dart';
+import '../services/file_transfer_chat.dart';
 import '../services/settings_media_cache.dart';
 import '../services/keep_alive_service.dart';
 import '../services/bridge_process_manager.dart';
@@ -69,6 +70,9 @@ class SettingsProvider extends ChangeNotifier {
         _defaultsForCurrentAccount(authSettings);
     _updateImageCache();
     StoragePathService.instance.setCustomPath(_settings.customDataPath);
+    // 文件互传：上传完成后由这里生成文件消息并走普通消息同步链路。
+    FileTransferService.instance.onUploadCompleted =
+        handleFileTransferUploadCompleted;
     // #70：原图从旧 cache/images 一次性搬进持久目录；没有旧文件时零开销。
     unawaited(ImageStorageService.instance.startStartupMigration());
     // 上次的缓存迁移可能没跑完（App 被强杀 / 电脑断电）→ 这里接手：

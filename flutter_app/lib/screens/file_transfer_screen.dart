@@ -1,7 +1,13 @@
-// #69 文件互传页面（类 QQ「我的电脑」的独立收件箱）。
+// #69 文件互传页面（聊天式会话，专用会话 id: `file_transfer`）。
 //
-// 不经过模型、不进聊天消息列表：这里只读写 `/api/files/transfers`。
-// 列表/进度状态全在 FileTransferService（ChangeNotifier 单例），本页只负责展示与触发动作。
+// 用户 05:20 拍板：不再是独立文件列表，而是像会话一样点进去聊天：
+// - 文本 / 图片消息直接复用普通 ChatMessage + 消息同步链路（两端登录同账号即可互见）；
+// - 文件消息：上传完成后由 FileTransferService 回调生成带 fileTransfer 元数据的 ChatMessage；
+//   卡片按本机显示「已下载 / 已过期 / 未下载 · n天后过期」+ 下载按钮 / 进度 / 重试；
+// - 不经过 ChatProvider.sendMessage / 不触发 AI / 不进普通会话列表。
+//
+// 本页只负责展示与触发动作：上传/下载状态在 FileTransferService（ChangeNotifier 单例），
+// 消息本体在 StorageService 的 messages_box（`file_transfer` 会话）。
 
 import 'dart:async';
 import 'dart:io';
@@ -11,9 +17,16 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../models/chat_message.dart';
+import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
+import '../services/file_transfer_chat.dart';
 import '../services/file_transfer_service.dart';
+import '../services/storage_service.dart';
+import '../services/sync_service.dart';
 import '../utils/app_colors.dart';
+import '../utils/image_picker_helper.dart';
+import '../widgets/image_viewer_dialog.dart';
 import 'storage_settings_screen.dart';
 
 class FileTransferScreen extends StatefulWidget {
@@ -26,24 +39,60 @@ class FileTransferScreen extends StatefulWidget {
 class _FileTransferScreenState extends State<FileTransferScreen>
     with WidgetsBindingObserver {
   final FileTransferService _service = FileTransferService.instance;
-  final Set<String> _deletingIds = <String>{};
+  final TextEditingController _textCtrl = TextEditingController();
+  final ScrollController _scrollCtrl = ScrollController();
+  final FocusNode _inputFocus = FocusNode();
   final String _myDeviceName = fileTransferSourceDeviceName();
-  bool _picking = false;
+  final Map<String, ImageProvider> _imageProviderCache = {};
+
+  List<ChatMessage> _messages = const <ChatMessage>[];
+  Timer? _pollTimer;
+  Timer? _clockTimer;
+  ChatProvider? _chat;
+  SettingsProvider? _settings;
   String? _receiveDir;
+  bool _sendingText = false;
+  bool _pickingFiles = false;
+  bool _pickingImages = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _service.addListener(_onServiceChanged);
+    // 先从本地消息箱读一次（同步），避免进入页面时闪一下空白。
+    _messages = StorageService.instance.getMessagesForSession(
+      kFileTransferSessionId,
+    );
+    _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      _reloadMessages();
+    });
+    _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      unawaited(_refreshAsync());
-      unawaited(_loadReceiveDir());
+      _bindProviders();
+      unawaited(_initialLoad());
     });
+  }
+
+  void _bindProviders() {
+    _chat = context.read<ChatProvider>()..addListener(_onExternalChanged);
+    _settings = context.read<SettingsProvider>()
+      ..addListener(_onExternalChanged);
   }
 
   @override
   void dispose() {
+    _pollTimer?.cancel();
+    _clockTimer?.cancel();
+    _service.removeListener(_onServiceChanged);
+    _chat?.removeListener(_onExternalChanged);
+    _settings?.removeListener(_onExternalChanged);
+    _textCtrl.dispose();
+    _scrollCtrl.dispose();
+    _inputFocus.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -51,13 +100,28 @@ class _FileTransferScreenState extends State<FileTransferScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed || !mounted) return;
-    // 回前台刷新一次（断线期间可能错过 file_transfers_updated 广播）。
-    unawaited(_refreshAsync());
+    _reloadMessages();
     unawaited(_loadReceiveDir());
+    unawaited(_refreshAsync());
+  }
+
+  // ------------------------------------------------------------------ 数据刷新
+
+  Future<void> _initialLoad() async {
+    try {
+      await _service.ensureLocalStateLoaded();
+    } catch (e) {
+      debugPrint('[FileTransfer] 加载本机下载状态失败: $e');
+    }
+    if (!mounted) return;
+    _reloadMessages(force: true);
+    setState(() {});
+    unawaited(_loadReceiveDir());
+    unawaited(_refreshAsync());
   }
 
   Future<void> _refreshAsync() async {
-    final sp = context.read<SettingsProvider>();
+    final sp = _settings ?? context.read<SettingsProvider>();
     final userId = sp.settings.loginAccount.trim();
     final sessionId = sp.settings.clientSessionId.trim();
     if (userId.isEmpty) return;
@@ -65,6 +129,7 @@ class _FileTransferScreenState extends State<FileTransferScreen>
       userId: userId,
       clientSessionId: sessionId,
     );
+    _reloadMessages();
   }
 
   Future<void> _loadReceiveDir() async {
@@ -76,6 +141,83 @@ class _FileTransferScreenState extends State<FileTransferScreen>
       debugPrint('[FileTransfer] 读取接收目录失败: $e');
     }
   }
+
+  void _onServiceChanged() {
+    if (!mounted) return;
+    _reloadMessages();
+    // 进度 / 下载任务状态 / 自动接收错误都在 service 里，统一触发重建。
+    setState(() {});
+  }
+
+  void _onExternalChanged() {
+    _reloadMessages();
+  }
+
+  bool _sameStringList(List<String>? a, List<String>? b) {
+    final x = a ?? const <String>[];
+    final y = b ?? const <String>[];
+    if (x.length != y.length) return false;
+    for (var i = 0; i < x.length; i++) {
+      if (x[i] != y[i]) return false;
+    }
+    return true;
+  }
+
+  bool _sameMeta(Map<String, dynamic>? a, Map<String, dynamic>? b) {
+    if (a == null || b == null) return a == null && b == null;
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      if (!b.containsKey(entry.key)) return false;
+      if (b[entry.key]?.toString() != entry.value?.toString()) return false;
+    }
+    return true;
+  }
+
+  bool _sameMessageList(List<ChatMessage> a, List<ChatMessage> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final x = a[i];
+      final y = b[i];
+      if (x.id != y.id ||
+          x.content != y.content ||
+          x.status != y.status ||
+          x.role != y.role) {
+        return false;
+      }
+      if (!_sameStringList(x.attachments, y.attachments)) return false;
+      if (!_sameMeta(x.fileTransfer, y.fileTransfer)) return false;
+    }
+    return true;
+  }
+
+  void _reloadMessages({bool force = false}) {
+    if (!mounted) return;
+    final next = StorageService.instance.getMessagesForSession(
+      kFileTransferSessionId,
+    );
+    if (!force && _sameMessageList(_messages, next)) return;
+    final grew = next.length > _messages.length;
+    final firstFill = _messages.isEmpty && next.isNotEmpty;
+    setState(() => _messages = next);
+    if (grew) _scrollToBottomSoon(force: firstFill);
+  }
+
+  void _scrollToBottomSoon({bool force = false}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollCtrl.hasClients) return;
+      final pos = _scrollCtrl.position;
+      final nearBottom = pos.maxScrollExtent - pos.pixels < 120;
+      if (!force && !nearBottom) return;
+      _scrollCtrl.animateTo(
+        pos.maxScrollExtent,
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOut,
+      );
+    });
+  }
+
+  // ------------------------------------------------------------------ 发送
 
   String _errText(Object e) {
     if (e is FileTransferApiException) return e.message;
@@ -95,16 +237,87 @@ class _FileTransferScreenState extends State<FileTransferScreen>
       ));
   }
 
-  Future<void> _pickAndSend() async {
-    if (_picking) return;
-    final sp = context.read<SettingsProvider>();
+  Future<void> _persistAndPush(
+    ChatMessage message,
+    String userId,
+    String clientSessionId,
+  ) async {
+    await StorageService.instance.saveMessage(message);
+    _reloadMessages(force: true);
+    final ok = await SyncService.instance.pushMessages(
+      userId: userId,
+      messages: [message],
+      clientSessionId: clientSessionId,
+    );
+    if (!ok && mounted) {
+      _snack('消息已保存在本机，但还没同步到服务器（稍后会自动补传）');
+    }
+  }
+
+  Future<void> _sendText() async {
+    final text = _textCtrl.text.trim();
+    if (text.isEmpty || _sendingText) return;
+    final sp = _settings ?? context.read<SettingsProvider>();
     final userId = sp.settings.loginAccount.trim();
     final sessionId = sp.settings.clientSessionId.trim();
     if (userId.isEmpty) {
       _snack('请先登录账号', error: true);
       return;
     }
-    setState(() => _picking = true);
+    setState(() => _sendingText = true);
+    try {
+      final msg = buildFileTransferTextMessage(text);
+      _textCtrl.clear();
+      await _persistAndPush(msg, userId, sessionId);
+      _scrollToBottomSoon(force: true);
+    } catch (e) {
+      // 保存失败时把文字还给输入框，别让用户白打一遍。
+      if (_textCtrl.text.isEmpty) _textCtrl.text = text;
+      if (mounted) _snack('发送失败：${_errText(e)}', error: true);
+    } finally {
+      if (mounted) setState(() => _sendingText = false);
+    }
+  }
+
+  Future<void> _pickImagesAndSend() async {
+    if (_pickingImages) return;
+    final sp = _settings ?? context.read<SettingsProvider>();
+    final userId = sp.settings.loginAccount.trim();
+    final sessionId = sp.settings.clientSessionId.trim();
+    if (userId.isEmpty) {
+      _snack('请先登录账号', error: true);
+      return;
+    }
+    setState(() => _pickingImages = true);
+    try {
+      final results = await ImagePickerHelper.pickImagesFromGallery();
+      if (!mounted) return;
+      if (results.isEmpty) return;
+      final atts = results
+          .map((r) => r.toAttachmentString())
+          .where((s) => s.trim().isNotEmpty)
+          .toList();
+      if (atts.isEmpty) return;
+      final msg = buildFileTransferImageMessage(atts);
+      await _persistAndPush(msg, userId, sessionId);
+      _scrollToBottomSoon(force: true);
+    } catch (e) {
+      if (mounted) _snack('选择图片失败：${_errText(e)}', error: true);
+    } finally {
+      if (mounted) setState(() => _pickingImages = false);
+    }
+  }
+
+  Future<void> _pickFilesAndSend() async {
+    if (_pickingFiles) return;
+    final sp = _settings ?? context.read<SettingsProvider>();
+    final userId = sp.settings.loginAccount.trim();
+    final sessionId = sp.settings.clientSessionId.trim();
+    if (userId.isEmpty) {
+      _snack('请先登录账号', error: true);
+      return;
+    }
+    setState(() => _pickingFiles = true);
     try {
       final result = await FilePicker.platform.pickFiles(
         allowMultiple: true,
@@ -118,7 +331,12 @@ class _FileTransferScreenState extends State<FileTransferScreen>
           .whereType<String>()
           .where((p) => p.trim().isNotEmpty)
           .toList();
-      if (paths.isEmpty) return;
+      if (paths.isEmpty) {
+        if (files.isNotEmpty) {
+          _snack('所选文件没有可读取的本地路径', error: true);
+        }
+        return;
+      }
       final n = _service.enqueueUploads(
         paths: paths,
         fileNames: files.map((f) => f.name).toList(),
@@ -126,16 +344,21 @@ class _FileTransferScreenState extends State<FileTransferScreen>
         clientSessionId: sessionId,
       );
       _snack('已加入上传队列：$n 个文件');
+      _scrollToBottomSoon(force: true);
     } catch (e) {
-      _snack('选择文件失败：${_errText(e)}', error: true);
+      if (mounted) _snack('选择文件失败：${_errText(e)}', error: true);
     } finally {
-      if (mounted) setState(() => _picking = false);
+      if (mounted) setState(() => _pickingFiles = false);
     }
   }
 
-  Future<void> _downloadRecord(FileTransferRecord record) async {
-    if (!record.isReady) return;
-    final sp = context.read<SettingsProvider>();
+  // ------------------------------------------------------------------ 下载
+
+  Future<void> _downloadFromMessage(
+    ChatMessage message,
+    FileTransferMessageMeta meta,
+  ) async {
+    final sp = _settings ?? context.read<SettingsProvider>();
     final userId = sp.settings.loginAccount.trim();
     final sessionId = sp.settings.clientSessionId.trim();
     if (userId.isEmpty) {
@@ -149,6 +372,12 @@ class _FileTransferScreenState extends State<FileTransferScreen>
       _snack('接收目录不可写：$dir（$probeError）', error: true);
       return;
     }
+    final ts = message.createdAt.millisecondsSinceEpoch;
+    final record = fileTransferRecordFromMeta(
+      meta,
+      createdAt: ts,
+      uploadedAt: ts,
+    );
     final started = await _service.enqueueDownload(
       record: record,
       targetDir: dir,
@@ -157,59 +386,10 @@ class _FileTransferScreenState extends State<FileTransferScreen>
     );
     if (!mounted) return;
     if (!started) {
-      final task = _service.downloadTaskOf(record.id);
+      final task = _service.downloadTaskOf(meta.transferId);
       if (task?.state == FileTransferDownloadState.done) {
         _snack('文件已下载：${task?.destPath ?? ''}');
       }
-    }
-  }
-
-  Future<void> _deleteRecord(FileTransferRecord record) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogCtx) => AlertDialog(
-        title: const Text('删除文件记录'),
-        content: Text(
-          '将从服务器删除《${record.fileName}》及其文件本体（临时上传分片也会一并清理），无法恢复。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(dialogCtx).colorScheme.error,
-            ),
-            onPressed: () => Navigator.pop(dialogCtx, true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-    final sp = context.read<SettingsProvider>();
-    final userId = sp.settings.loginAccount.trim();
-    final sessionId = sp.settings.clientSessionId.trim();
-    if (userId.isEmpty) return;
-    setState(() => _deletingIds.add(record.id));
-    try {
-      final task = _service.downloadTaskOf(record.id);
-      if (task != null && task.isActive) {
-        await _service.cancelDownload(record.id);
-      }
-      await _service.deleteRecord(
-        userId: userId,
-        clientSessionId: sessionId,
-        id: record.id,
-      );
-      if (!mounted) return;
-      _snack('已删除《${record.fileName}》');
-    } catch (e) {
-      if (!mounted) return;
-      _snack('删除失败：${_errText(e)}', error: true);
-    } finally {
-      if (mounted) setState(() => _deletingIds.remove(record.id));
     }
   }
 
@@ -222,16 +402,14 @@ class _FileTransferScreenState extends State<FileTransferScreen>
     unawaited(_loadReceiveDir());
   }
 
-  String _sourceLabel(FileTransferRecord record) {
-    final src = record.sourceDevice?.trim() ?? '';
-    if (src.isEmpty) return '来源未知';
-    if (src == _myDeviceName) return '我发出的';
-    return '来自 $src';
-  }
+  // ------------------------------------------------------------------ 构建
 
   @override
   Widget build(BuildContext context) {
     final isWindows = !kIsWeb && Platform.isWindows;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final uploads = _service.uploadTasks;
+    final autoError = _service.autoReceiveError;
     return Scaffold(
       appBar: AppBar(
         title: const Text('文件互传'),
@@ -239,198 +417,141 @@ class _FileTransferScreenState extends State<FileTransferScreen>
           IconButton(
             tooltip: '刷新',
             icon: const Icon(Icons.refresh),
-            onPressed: () => unawaited(_refreshAsync()),
+            onPressed: () {
+              unawaited(_refreshAsync());
+              _reloadMessages(force: true);
+            },
           ),
         ],
       ),
-      body: AnimatedBuilder(
-        animation: _service,
-        builder: (context, _) {
-          final uploads = _service.uploadTasks;
-          final localUploadIds = uploads
-              .map((t) => t.uploadId)
-              .whereType<String>()
-              .toSet();
-          final records = _service.records
-              .where((r) => !localUploadIds.contains(r.id))
-              .toList(growable: false);
-          return RefreshIndicator(
-            onRefresh: _refreshAsync,
-            child: ListView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              padding: const EdgeInsets.fromLTRB(12, 12, 12, 28),
-              children: [
-                _buildHeaderCard(context, isWindows),
-                if (_service.autoReceiveError != null) ...[
-                  const SizedBox(height: 10),
-                  _buildWarningBanner(
-                    context,
-                    _service.autoReceiveError!,
-                    actionLabel: isWindows ? '去设置' : null,
-                    onAction: isWindows ? _openStorageSettings : null,
-                  ),
-                ],
-                if (_service.listError != null) ...[
-                  const SizedBox(height: 10),
-                  _buildWarningBanner(
-                    context,
-                    _service.listError!,
-                    actionLabel: '重试',
-                    onAction: () => unawaited(_refreshAsync()),
-                  ),
-                ],
-                if (uploads.isNotEmpty) ...[
-                  const SizedBox(height: 14),
-                  _sectionTitle(context, '上传任务'),
-                  ...uploads.map((t) => _buildUploadCard(context, t)),
-                ],
-                const SizedBox(height: 14),
-                _sectionTitle(context, '文件记录'),
-                if (records.isEmpty)
-                  _buildEmptyState(context)
-                else
-                  ...records.map((r) => _buildRecordCard(context, r)),
-                if (_service.hasMore)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Center(
-                      child: TextButton(
-                        onPressed: _service.loadingMore
-                            ? null
-                            : () => unawaited(_service.loadMore()),
-                        child: Text(_service.loadingMore ? '加载中…' : '加载更多'),
-                      ),
-                    ),
-                  ),
-              ],
+      body: Column(
+        children: [
+          _buildReceiveDirBar(context, isWindows),
+          if (autoError != null) _buildWarningBanner(context, autoError),
+          Expanded(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTap: () => FocusScope.of(context).unfocus(),
+              child: _buildMessageArea(context, nowMs, uploads),
             ),
-          );
-        },
+          ),
+          _buildInputBar(context),
+        ],
       ),
     );
   }
 
-  Widget _sectionTitle(BuildContext context, String text) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
-      child: Text(
-        text,
-        style: TextStyle(
-          fontSize: 13,
-          fontWeight: FontWeight.w700,
-          color: AppColors.secondary(context),
-        ),
+  Widget _buildReceiveDirBar(BuildContext context, bool isWindows) {
+    final scheme = Theme.of(context).colorScheme;
+    final dir = _receiveDir;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest.withValues(alpha: 0.55),
+        border: Border(bottom: BorderSide(color: AppColors.divider(context))),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.folder_outlined, size: 18, color: Color(0xFF0284C7)),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              '${isWindows ? '接收目录' : '下载目录'}：'
+              '${dir == null || dir.isEmpty ? '读取中…' : dir}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, color: AppColors.secondary(context)),
+            ),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              minimumSize: const Size(0, 30),
+            ),
+            onPressed: () => unawaited(_openStorageSettings()),
+            child: const Text('更改', style: TextStyle(fontSize: 12)),
+          ),
+        ],
       ),
     );
   }
 
-  Widget _buildHeaderCard(BuildContext context, bool isWindows) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final boxBg = isDark ? const Color(0xFF0F172A) : const Color(0xFFF1F5F9);
-    final boxBorder =
-        isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0);
-    return Card(
-      margin: EdgeInsets.zero,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+  Widget _buildWarningBanner(BuildContext context, String message) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+      decoration: BoxDecoration(
+        color: scheme.errorContainer.withValues(alpha: 0.55),
+        border: Border(bottom: BorderSide(color: scheme.error.withValues(alpha: 0.35))),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.warning_amber_rounded, size: 18, color: scheme.error),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              message,
+              style: TextStyle(fontSize: 12, color: scheme.onErrorContainer),
+            ),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              minimumSize: const Size(0, 30),
+            ),
+            onPressed: () => unawaited(_openStorageSettings()),
+            child: const Text('去设置'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMessageArea(
+    BuildContext context,
+    int nowMs,
+    List<FileTransferUploadTask> uploads,
+  ) {
+    final total = _messages.length + uploads.length;
+    if (total == 0) return _buildEmptyState(context);
+    return ListView.builder(
+      controller: _scrollCtrl,
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
+      itemCount: total,
+      itemBuilder: (context, index) {
+        if (index < _messages.length) {
+          return _buildMessageItem(context, _messages[index], nowMs);
+        }
+        return _buildUploadCard(context, uploads[index - _messages.length]);
+      },
+    );
+  }
+
+  Widget _buildEmptyState(BuildContext context) {
+    return Center(
       child: Padding(
-        padding: const EdgeInsets.all(14),
+        padding: const EdgeInsets.symmetric(horizontal: 28),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
           children: [
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF0284C7),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 13),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                ),
-                icon: _picking
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
-                      )
-                    : const Icon(Icons.upload_file),
-                label: Text(
-                  _picking ? '正在选择文件…' : '选择文件发送',
-                  style: const TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                onPressed: _picking ? null : _pickAndSend,
-              ),
-            ),
+            Icon(Icons.forum_outlined, size: 46, color: AppColors.faint(context)),
             const SizedBox(height: 10),
             Text(
-              '文件保存在服务器，保留 ${_service.retentionDays} 天（到期自动清理）· '
-              '单文件最大 ${formatFileTransferSize(_service.maxFileSize)} · '
-              '分片 ${formatFileTransferSize(_service.chunkSize)}，3 路并发、支持断点续传',
+              '还没有消息',
               style: TextStyle(
-                fontSize: 12,
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
                 color: AppColors.secondary(context),
-                height: 1.35,
               ),
             ),
-            const Divider(height: 22),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Icon(Icons.folder_outlined,
-                    size: 20, color: Color(0xFF0284C7)),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        isWindows ? 'Windows 接收目录' : '手机下载目录',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: Color(0xFF0284C7),
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(9),
-                        decoration: BoxDecoration(
-                          color: boxBg,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: boxBorder),
-                        ),
-                        child: SelectableText(
-                          _receiveDir == null || _receiveDir!.isEmpty
-                              ? '（正在读取目录…）'
-                              : _receiveDir!,
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontFamily: 'monospace',
-                            color: isDark
-                                ? const Color(0xFFE2E8F0)
-                                : const Color(0xFF1E293B),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (isWindows) ...[
-                  const SizedBox(width: 6),
-                  TextButton(
-                    onPressed: () => unawaited(_openStorageSettings()),
-                    child: const Text('更改'),
-                  ),
-                ],
-              ],
+            const SizedBox(height: 6),
+            Text(
+              '发句话、发图片或选文件发送；两台设备登录同一账号即可同步看到。',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: AppColors.faint(context)),
             ),
           ],
         ),
@@ -438,78 +559,483 @@ class _FileTransferScreenState extends State<FileTransferScreen>
     );
   }
 
-  Widget _buildWarningBanner(
+  Widget _buildMessageItem(
     BuildContext context,
-    String message, {
-    String? actionLabel,
-    VoidCallback? onAction,
-  }) {
+    ChatMessage message,
+    int nowMs,
+  ) {
+    final meta = parseFileTransferMeta(message);
+    if (meta != null) {
+      return _buildFileCard(context, message, meta, nowMs);
+    }
+    final atts = (message.attachments ?? const <String>[])
+        .where((a) => a.trim().isNotEmpty)
+        .toList(growable: false);
+    final imageAtts = atts
+        .where((a) =>
+            !a.startsWith('data:audio/') &&
+            !a.startsWith('data:application/octet-stream'))
+        .toList(growable: false);
+    final isMe = message.role == MessageRole.user;
+    final time = formatFileTransferTime(message.createdAt.millisecondsSinceEpoch);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Column(
+        crossAxisAlignment:
+            isMe ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+        children: [
+          if (imageAtts.isNotEmpty) _buildImageBubble(context, imageAtts),
+          if (message.content.trim().isNotEmpty)
+            _buildTextBubble(context, message.content),
+          Padding(
+            padding: const EdgeInsets.only(top: 2, left: 4, right: 4),
+            child: Text(
+              time,
+              style: TextStyle(fontSize: 10, color: AppColors.faint(context)),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTextBubble(BuildContext context, String text) {
     final scheme = Theme.of(context).colorScheme;
     return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
-      decoration: BoxDecoration(
-        color: scheme.errorContainer.withValues(alpha: 0.55),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: scheme.error.withValues(alpha: 0.45)),
+      constraints: BoxConstraints(
+        maxWidth: MediaQuery.of(context).size.width * 0.78,
       ),
-      child: Row(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      decoration: BoxDecoration(
+        color: scheme.primary,
+        borderRadius: const BorderRadius.only(
+          topLeft: Radius.circular(14),
+          topRight: Radius.circular(14),
+          bottomLeft: Radius.circular(14),
+          bottomRight: Radius.circular(4),
+        ),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 15,
+          height: 1.35,
+          color: scheme.onPrimary,
+        ),
+      ),
+    );
+  }
+
+  ImageProvider? _imageProviderFor(String attachment) {
+    final cached = _imageProviderCache[attachment];
+    if (cached != null) return cached;
+    final localPath =
+        ImagePickerHelper.extractResolvedLocalPathFromAttachment(attachment);
+    if (localPath != null &&
+        localPath.isNotEmpty &&
+        File(localPath).existsSync()) {
+      final provider = FileImage(File(localPath));
+      _imageProviderCache[attachment] = provider;
+      return provider;
+    }
+    final bytes = ImagePickerHelper.decodeBase64Image(attachment);
+    if (bytes != null) {
+      final provider = MemoryImage(bytes);
+      _imageProviderCache[attachment] = provider;
+      return provider;
+    }
+    return null;
+  }
+
+  Widget _buildImageBubble(BuildContext context, List<String> attachments) {
+    return Wrap(
+      alignment: WrapAlignment.end,
+      spacing: 4,
+      runSpacing: 4,
+      children: [
+        for (var i = 0; i < attachments.length; i++)
+          _buildImageThumb(context, attachments, i),
+      ],
+    );
+  }
+
+  Widget _buildImageThumb(
+    BuildContext context,
+    List<String> attachments,
+    int index,
+  ) {
+    final provider = _imageProviderFor(attachments[index]);
+    return GestureDetector(
+      onTap: () => _openImageViewer(context, attachments, index),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: Container(
+          width: 124,
+          height: 124,
+          color: Theme.of(context).colorScheme.surfaceContainerHighest,
+          child: provider == null
+              ? Icon(Icons.broken_image_outlined,
+                  color: AppColors.faint(context))
+              : Image(
+                  image: provider,
+                  fit: BoxFit.cover,
+                  gaplessPlayback: true,
+                ),
+        ),
+      ),
+    );
+  }
+
+  void _openImageViewer(
+    BuildContext context,
+    List<String> attachments,
+    int index,
+  ) {
+    final providers = <ImageProvider>[];
+    final flags = <bool>[];
+    var initialIndex = 0;
+    for (var i = 0; i < attachments.length; i++) {
+      final provider = _imageProviderFor(attachments[i]);
+      if (provider == null) continue;
+      if (i == index) initialIndex = providers.length;
+      providers.add(provider);
+      flags.add(provider is FileImage);
+    }
+    if (providers.isEmpty) return;
+    unawaited(ImageViewerDialog.show(
+      context,
+      imageProviders: providers,
+      initialIndex: initialIndex,
+      isLocalOriginalByPage: flags,
+    ));
+  }
+
+  IconData _iconForFile(String fileName, String mime) {
+    final name = fileName.toLowerCase();
+    final m = mime.toLowerCase();
+    if (m.startsWith('image/') ||
+        RegExp(r'\.(jpg|jpeg|png|gif|webp|bmp|heic|svg)$').hasMatch(name)) {
+      return Icons.image_outlined;
+    }
+    if (m.startsWith('video/') ||
+        RegExp(r'\.(mp4|mkv|mov|avi|webm|flv|wmv)$').hasMatch(name)) {
+      return Icons.video_file_outlined;
+    }
+    if (m.startsWith('audio/') ||
+        RegExp(r'\.(mp3|m4a|aac|wav|flac|ogg|opus)$').hasMatch(name)) {
+      return Icons.audio_file_outlined;
+    }
+    if (m.contains('pdf') || name.endsWith('.pdf')) {
+      return Icons.picture_as_pdf_outlined;
+    }
+    if (RegExp(r'\.(zip|rar|7z|tar|gz)$').hasMatch(name) ||
+        m.contains('zip') ||
+        m.contains('rar') ||
+        m.contains('compressed')) {
+      return Icons.folder_zip_outlined;
+    }
+    if (name.endsWith('.apk')) return Icons.android;
+    if (RegExp(r'\.(doc|docx)$').hasMatch(name)) {
+      return Icons.description_outlined;
+    }
+    if (RegExp(r'\.(xls|xlsx|csv)$').hasMatch(name)) {
+      return Icons.table_chart_outlined;
+    }
+    if (RegExp(r'\.(ppt|pptx)$').hasMatch(name)) {
+      return Icons.slideshow_outlined;
+    }
+    return Icons.insert_drive_file_outlined;
+  }
+
+  String _sourceLabel(FileTransferMessageMeta meta) {
+    final src = meta.sourceDevice?.trim() ?? '';
+    if (src.isEmpty) return '来源未知';
+    if (src == _myDeviceName) return '我发出的';
+    return '来自 $src';
+  }
+
+  Widget _buildFileCard(
+    BuildContext context,
+    ChatMessage message,
+    FileTransferMessageMeta meta,
+    int nowMs,
+  ) {
+    final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final transferId = meta.transferId;
+    final downloaded = _service.isTransferDownloaded(transferId);
+    final serverGone = _service.isTransferExpiredOnServer(transferId);
+    final cardState = resolveFileTransferCardState(
+      expiresAt: meta.expiresAt,
+      nowMs: nowMs,
+      downloaded: downloaded,
+      serverGone: serverGone,
+    );
+    final task = _service.downloadTaskOf(transferId);
+    final time = formatFileTransferTime(message.createdAt.millisecondsSinceEpoch);
+
+    Widget statusArea;
+    if (cardState == FileTransferCardState.downloaded) {
+      final path = task?.destPath;
+      statusArea = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(Icons.warning_amber_rounded, size: 20, color: scheme.error),
-          const SizedBox(width: 8),
+          const Row(
+            children: [
+              Icon(Icons.check_circle, size: 16, color: Colors.green),
+              SizedBox(width: 4),
+              Text(
+                '已下载',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.green,
+                ),
+              ),
+            ],
+          ),
+          if (path != null && path.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 3),
+              child: Text(
+                path,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  color: AppColors.faint(context),
+                ),
+              ),
+            ),
+        ],
+      );
+    } else if (cardState == FileTransferCardState.expired) {
+      statusArea = Row(
+        children: [
+          Icon(Icons.event_busy_outlined, size: 16, color: scheme.error),
+          const SizedBox(width: 4),
+          Text(
+            '已过期',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: scheme.error,
+            ),
+          ),
+        ],
+      );
+    } else if (task != null && task.isActive) {
+      final pct = (task.progress * 100).clamp(0, 100).floor();
+      statusArea = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: LinearProgressIndicator(
+              value: task.state == FileTransferDownloadState.queued
+                  ? 0
+                  : task.progress,
+              minHeight: 5,
+              backgroundColor: scheme.surfaceContainerHighest,
+              color: const Color(0xFF0284C7),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  task.state == FileTransferDownloadState.queued
+                      ? '排队等待下载…'
+                      : '下载中 $pct% · '
+                          '${formatFileTransferSize(task.received)} / ${formatFileTransferSize(task.total)}',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: Color(0xFF0284C7),
+                  ),
+                ),
+              ),
+              TextButton(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  minimumSize: const Size(0, 30),
+                ),
+                onPressed: () => unawaited(_service.cancelDownload(transferId)),
+                child: const Text('取消', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+        ],
+      );
+    } else if (task != null &&
+        task.state == FileTransferDownloadState.failed) {
+      statusArea = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '下载失败：${task.error ?? '未知错误'}',
+            style: TextStyle(fontSize: 12, color: scheme.error),
+          ),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  minimumSize: const Size(0, 30),
+                ),
+                onPressed: () => _service.retryDownload(transferId),
+                child: const Text('重试', style: TextStyle(fontSize: 12)),
+              ),
+              TextButton(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  minimumSize: const Size(0, 30),
+                ),
+                onPressed: () => unawaited(_service.cancelDownload(transferId)),
+                child: const Text('移除', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+        ],
+      );
+    } else {
+      final expiry = formatFileTransferExpiryLabel(meta.expiresAt, nowMs);
+      statusArea = Row(
+        children: [
           Expanded(
             child: Text(
-              message,
-              style: TextStyle(fontSize: 12.5, color: scheme.onErrorContainer),
+              '未下载 · $expiry',
+              style: TextStyle(
+                fontSize: 12,
+                color: AppColors.secondary(context),
+              ),
             ),
           ),
-          if (actionLabel != null && onAction != null)
-            TextButton(onPressed: onAction, child: Text(actionLabel)),
+          FilledButton.icon(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF0284C7),
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              minimumSize: const Size(0, 32),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+              ),
+            ),
+            icon: const Icon(Icons.download_outlined, size: 16),
+            label: const Text(
+              '下载',
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+            onPressed: () => unawaited(_downloadFromMessage(message, meta)),
+          ),
         ],
-      ),
-    );
-  }
+      );
+    }
 
-  Widget _buildEmptyState(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 16),
-      child: Column(
-        children: [
-          Icon(Icons.folder_shared_outlined,
-              size: 44, color: AppColors.faint(context)),
-          const SizedBox(height: 10),
-          Text(
-            _service.loading ? '正在读取文件互传记录…' : '还没有文件互传记录',
-            style: TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w600,
-              color: AppColors.secondary(context),
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: MediaQuery.of(context).size.width * 0.88,
+          ),
+          child: Card(
+            margin: EdgeInsets.zero,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(
+                color: isDark
+                    ? const Color(0xFF334155)
+                    : const Color(0xFFE2E8F0),
+              ),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Container(
+                        width: 40,
+                        height: 40,
+                        decoration: BoxDecoration(
+                          color: scheme.surfaceContainerHighest,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Icon(
+                          _iconForFile(meta.fileName, meta.mime),
+                          size: 22,
+                          color: const Color(0xFF0284C7),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              meta.fileName,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 2,
+                              children: [
+                                Text(
+                                  formatFileTransferSize(meta.size),
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: AppColors.secondary(context),
+                                  ),
+                                ),
+                                Text(
+                                  _sourceLabel(meta),
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: AppColors.secondary(context),
+                                  ),
+                                ),
+                                if (time.isNotEmpty)
+                                  Text(
+                                    time,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: AppColors.faint(context),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 18),
+                  statusArea,
+                ],
+              ),
             ),
           ),
-          const SizedBox(height: 6),
-          Text(
-            '点上方「选择文件发送」上传；另一台设备发来的文件会显示在这里。',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 12, color: AppColors.faint(context)),
-          ),
-        ],
+        ),
       ),
     );
   }
 
-  Widget _progressBar(BuildContext context, double? value) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(4),
-      child: LinearProgressIndicator(
-        value: value,
-        minHeight: 5,
-        backgroundColor: Theme.of(context).colorScheme.surfaceContainerHighest,
-        color: const Color(0xFF0284C7),
-      ),
-    );
-  }
-
-  Widget _buildUploadCard(BuildContext context, FileTransferUploadTask task) {
+  Widget _buildUploadCard(
+    BuildContext context,
+    FileTransferUploadTask task,
+  ) {
     final scheme = Theme.of(context).colorScheme;
     final pct = (task.progress * 100).clamp(0, 100).floor();
     String status;
@@ -522,7 +1048,7 @@ class _FileTransferScreenState extends State<FileTransferScreen>
         barValue = task.progress;
         break;
       case FileTransferUploadState.queued:
-        status = '排队中…';
+        status = '排队上传中…';
         barValue = 0;
         break;
       case FileTransferUploadState.uploading:
@@ -544,264 +1070,170 @@ class _FileTransferScreenState extends State<FileTransferScreen>
         isError = true;
         break;
     }
-    return Card(
-      margin: const EdgeInsets.only(bottom: 10),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                const Icon(Icons.upload_file_outlined,
-                    size: 22, color: Color(0xFF0284C7)),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    task.fileName,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: MediaQuery.of(context).size.width * 0.88,
+          ),
+          child: Card(
+            margin: EdgeInsets.zero,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.upload_file_outlined,
+                          size: 22, color: Color(0xFF0284C7)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          task.fileName,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      if (task.state == FileTransferUploadState.failed) ...[
+                        TextButton(
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            minimumSize: const Size(0, 30),
+                          ),
+                          onPressed: () => _service.retryUpload(task.taskId),
+                          child: const Text('重试', style: TextStyle(fontSize: 12)),
+                        ),
+                        TextButton(
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            minimumSize: const Size(0, 30),
+                          ),
+                          onPressed: () =>
+                              _service.removeUploadTask(task.taskId),
+                          child: const Text('移除', style: TextStyle(fontSize: 12)),
+                        ),
+                      ] else if (task.isActive)
+                        TextButton(
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            minimumSize: const Size(0, 30),
+                          ),
+                          onPressed: () => _service.cancelUpload(task.taskId),
+                          child: const Text('取消', style: TextStyle(fontSize: 12)),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      value: barValue,
+                      minHeight: 5,
+                      backgroundColor: scheme.surfaceContainerHighest,
+                      color: const Color(0xFF0284C7),
                     ),
                   ),
-                ),
-                if (task.state == FileTransferUploadState.failed) ...[
-                  TextButton(
-                    onPressed: () => _service.retryUpload(task.taskId),
-                    child: const Text('重试'),
+                  const SizedBox(height: 6),
+                  Text(
+                    status,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color:
+                          isError ? scheme.error : AppColors.secondary(context),
+                    ),
                   ),
-                  TextButton(
-                    onPressed: () => _service.removeUploadTask(task.taskId),
-                    child: const Text('移除'),
-                  ),
-                ] else if (task.isActive)
-                  TextButton(
-                    onPressed: () => _service.cancelUpload(task.taskId),
-                    child: const Text('取消'),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            _progressBar(context, barValue),
-            const SizedBox(height: 6),
-            Text(
-              status,
-              style: TextStyle(
-                fontSize: 12,
-                color: isError ? scheme.error : AppColors.secondary(context),
+                ],
               ),
             ),
-          ],
+          ),
         ),
       ),
     );
   }
 
-  IconData _iconForRecord(FileTransferRecord record) {
-    final mime = record.mime.toLowerCase();
-    final name = record.fileName.toLowerCase();
-    if (mime.startsWith('image/') ||
-        RegExp(r'\.(jpg|jpeg|png|gif|webp|bmp|heic|svg)$').hasMatch(name)) {
-      return Icons.image_outlined;
-    }
-    if (mime.startsWith('video/') ||
-        RegExp(r'\.(mp4|mkv|mov|avi|webm|flv|wmv)$').hasMatch(name)) {
-      return Icons.video_file_outlined;
-    }
-    if (mime.startsWith('audio/') ||
-        RegExp(r'\.(mp3|m4a|aac|wav|flac|ogg|opus)$').hasMatch(name)) {
-      return Icons.audio_file_outlined;
-    }
-    if (mime.contains('pdf') || name.endsWith('.pdf')) {
-      return Icons.picture_as_pdf_outlined;
-    }
-    if (RegExp(r'\.(zip|rar|7z|tar|gz)$').hasMatch(name) ||
-        mime.contains('zip') ||
-        mime.contains('rar') ||
-        mime.contains('compressed')) {
-      return Icons.folder_zip_outlined;
-    }
-    if (name.endsWith('.apk')) return Icons.android;
-    if (RegExp(r'\.(doc|docx)$').hasMatch(name)) return Icons.description_outlined;
-    if (RegExp(r'\.(xls|xlsx|csv)$').hasMatch(name)) return Icons.table_chart_outlined;
-    if (RegExp(r'\.(ppt|pptx)$').hasMatch(name)) return Icons.slideshow_outlined;
-    return Icons.insert_drive_file_outlined;
-  }
-
-  Widget _buildRecordCard(BuildContext context, FileTransferRecord record) {
+  Widget _buildInputBar(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final task = _service.downloadTaskOf(record.id);
-    final deleting = _deletingIds.contains(record.id);
-    final time = formatFileTransferTime(record.uploadedAt ?? record.createdAt);
-    final isReady = record.isReady;
-    final downloading = task != null && task.isActive;
-    final failed = task != null && task.state == FileTransferDownloadState.failed;
-    final done = task != null && task.state == FileTransferDownloadState.done;
-
-    return Card(
-      margin: const EdgeInsets.only(bottom: 10),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+    return SafeArea(
+      top: false,
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(6, 6, 6, 8),
+        decoration: BoxDecoration(
+          color: scheme.surface,
+          border: Border(top: BorderSide(color: AppColors.divider(context))),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
           children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(
-                    color: scheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Icon(
-                    _iconForRecord(record),
-                    size: 22,
-                    color: const Color(0xFF0284C7),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        record.fileName,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 2,
-                        children: [
-                          Text(
-                            formatFileTransferSize(record.size),
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: AppColors.secondary(context),
-                            ),
-                          ),
-                          Text(
-                            _sourceLabel(record),
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: AppColors.secondary(context),
-                            ),
-                          ),
-                          if (time.isNotEmpty)
-                            Text(
-                              time,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: AppColors.faint(context),
-                              ),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      if (!isReady)
-                        Text(
-                          '上传未完成（另一台设备还在上传，或已中断）· 可删除',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: scheme.tertiary,
-                          ),
-                        )
-                      else if (downloading)
-                        Text(
-                          task.state == FileTransferDownloadState.queued
-                              ? '排队等待下载…'
-                              : '下载中 ${(task.progress * 100).clamp(0, 100).floor()}% · '
-                                  '${formatFileTransferSize(task.received)} / ${formatFileTransferSize(task.total)}',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: Color(0xFF0284C7),
-                          ),
-                        )
-                      else if (failed)
-                        Text(
-                          '下载失败：${task.error ?? '未知错误'}',
-                          style: TextStyle(fontSize: 12, color: scheme.error),
-                        )
-                      else if (done)
-                        Text(
-                          '已下载到：${task.destPath ?? ''}',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: scheme.primary,
-                          ),
-                        )
-                      else
-                        Text(
-                          '可下载',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: AppColors.secondary(context),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-                IconButton(
-                  tooltip: '删除记录（同时删除服务器文件）',
-                  icon: deleting
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : Icon(Icons.delete_outline, color: scheme.error),
-                  onPressed: deleting ? null : () => unawaited(_deleteRecord(record)),
-                ),
-              ],
+            IconButton(
+              tooltip: '发送图片',
+              icon: _pickingImages
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.image_outlined),
+              onPressed:
+                  _pickingImages ? null : () => unawaited(_pickImagesAndSend()),
             ),
-            if (isReady && (downloading || failed)) ...[
-              const SizedBox(height: 8),
-              Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: _progressBar(
-                  context,
-                  task.state == FileTransferDownloadState.queued
-                      ? 0
-                      : task.progress,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  if (failed)
-                    TextButton(
-                      onPressed: () => _service.retryDownload(record.id),
-                      child: const Text('重试'),
-                    ),
-                  TextButton(
-                    onPressed: () => unawaited(_service.cancelDownload(record.id)),
-                    child: Text(failed ? '取消并删除临时文件' : '取消下载'),
+            IconButton(
+              tooltip: '发送文件',
+              icon: _pickingFiles
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.attach_file),
+              onPressed:
+                  _pickingFiles ? null : () => unawaited(_pickFilesAndSend()),
+            ),
+            Expanded(
+              child: TextField(
+                controller: _textCtrl,
+                focusNode: _inputFocus,
+                minLines: 1,
+                maxLines: 4,
+                textInputAction: TextInputAction.newline,
+                decoration: InputDecoration(
+                  hintText: '输入消息…',
+                  isDense: true,
+                  filled: true,
+                  fillColor: scheme.surfaceContainerHighest,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
                   ),
-                ],
-              ),
-            ] else if (isReady && !done) ...[
-              const SizedBox(height: 4),
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton.icon(
-                  onPressed: deleting ? null : () => unawaited(_downloadRecord(record)),
-                  icon: const Icon(Icons.download_outlined, size: 18),
-                  label: const Text('下载'),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(20),
+                    borderSide: BorderSide.none,
+                  ),
                 ),
               ),
-            ],
+            ),
+            const SizedBox(width: 4),
+            ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _textCtrl,
+              builder: (context, value, _) {
+                final canSend = value.text.trim().isNotEmpty && !_sendingText;
+                return IconButton(
+                  tooltip: '发送',
+                  icon: const Icon(Icons.send_rounded),
+                  color: const Color(0xFF0284C7),
+                  onPressed: canSend ? () => unawaited(_sendText()) : null,
+                );
+              },
+            ),
           ],
         ),
       ),

@@ -153,7 +153,9 @@ class StorageService {
           } else if (val is String) {
             s = ChatSession.fromJson(val);
           }
-          if (s != null && s.id.trim().isNotEmpty) {
+          if (s != null &&
+              s.id.trim().isNotEmpty &&
+              !isFileTransferSessionId(s.id)) {
             list.add(s);
           }
         } catch (_) {}
@@ -201,6 +203,8 @@ class StorageService {
   }
 
   Future<void> deleteSession(String sessionId) async {
+    // #69：文件互传专用会话不属于普通会话，任何普通会话清理都不许碰它（连同它的消息）。
+    if (isFileTransferSessionId(sessionId)) return;
     _messageCache.remove(sessionId);
     final sBox = _sessionsBox;
     if (sBox != null) {
@@ -221,6 +225,7 @@ class StorageService {
   }
 
   bool hasSession(String sessionId) {
+    if (isFileTransferSessionId(sessionId)) return false;
     final box = _sessionsBox;
     return box != null && box.containsKey(sessionId);
   }
@@ -327,10 +332,16 @@ class StorageService {
   }
 
   Future<void> deleteMessage(String messageId) async {
+    final box = _messagesBox;
+    if (box != null) {
+      final raw = box.get(messageId);
+      if (raw is Map && isFileTransferSessionId(raw['sessionId']?.toString())) {
+        return;
+      }
+    }
     for (final list in _messageCache.values) {
       list.removeWhere((m) => m.id == messageId);
     }
-    final box = _messagesBox;
     if (box != null) {
       try {
         await box.delete(messageId);
@@ -342,7 +353,8 @@ class StorageService {
     }
   }
 
-  List<ChatMessage> getAllMessages() {
+  /// 所有普通聊天消息。默认排除 #69 文件互传专用会话的消息（它有自己的聊天页）。
+  List<ChatMessage> getAllMessages({bool includeFileTransfer = false}) {
     final box = _messagesBox;
     if (box == null) return [];
     final List<ChatMessage> list = [];
@@ -350,7 +362,9 @@ class StorageService {
       final val = box.get(key);
       if (val != null) {
         try {
-          if (val is Map) {
+          if (val is Map &&
+              (includeFileTransfer ||
+                  !isFileTransferSessionId(val['sessionId']?.toString()))) {
             list.add(ChatMessage.fromMap(val));
           }
         } catch (_) {}
@@ -425,11 +439,26 @@ class StorageService {
   }
 
   Future<void> clearAllData() async {
+    // #69：清空普通聊天数据时保留文件互传专用会话的消息。
+    final keep = <String, dynamic>{};
+    final mBox = _messagesBox;
+    if (mBox != null) {
+      for (final key in mBox.keys) {
+        final val = mBox.get(key);
+        if (val is Map && isFileTransferSessionId(val['sessionId']?.toString())) {
+          keep[key.toString()] = val;
+        }
+      }
+    }
     _messageCache.clear();
     final sBox = _sessionsBox;
     if (sBox != null) await sBox.clear();
-    final mBox = _messagesBox;
-    if (mBox != null) await mBox.clear();
+    if (mBox != null) {
+      await mBox.clear();
+      if (keep.isNotEmpty) {
+        await mBox.putAll(keep);
+      }
+    }
   }
 
   // --- 离线待删除会话队列 (Pending Deletions Queue) ---

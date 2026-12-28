@@ -45,6 +45,7 @@ const String kFileTransferLocalBoxName = 'file_transfer_local_box';
 
 const String _kReceiveDirKey = 'receive_dir';
 const String _kDownloadedIdsKey = 'downloaded_ids';
+const String _kServerGoneIdsKey = 'expired_ids';
 const int _kMaxRememberedDownloads = 1000;
 
 // ============================================================================
@@ -384,6 +385,7 @@ class FileTransferRecord {
     required this.createdAt,
     this.uploadedAt,
     this.downloadUrl,
+    this.expiresAt,
   });
 
   final String id;
@@ -396,6 +398,9 @@ class FileTransferRecord {
   final int createdAt;
   final int? uploadedAt;
   final String? downloadUrl;
+
+  /// 过期时间（毫秒时间戳）；null = 永久有效（服务端保留天数配成 0）。
+  final int? expiresAt;
 
   bool get isReady => status == 'ready';
 
@@ -413,6 +418,7 @@ class FileTransferRecord {
       createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
       uploadedAt: (json['uploadedAt'] as num?)?.toInt(),
       downloadUrl: dl.isEmpty ? null : dl,
+      expiresAt: (json['expiresAt'] as num?)?.toInt(),
     );
   }
 }
@@ -785,9 +791,21 @@ class FileTransferService extends ChangeNotifier {
   final Set<String> _autoAttemptedIds = <String>{};
   final Set<String> _downloadedIds = <String>{};
   bool _downloadedIdsLoaded = false;
+  final Set<String> _serverGoneIds = <String>{};
+  bool _serverGoneIdsLoaded = false;
+  Future<void>? _serverGoneIdsLoading;
   String? _customReceiveDir;
   Box? _localBox;
   bool _localBoxTried = false;
+
+  /// 上传完成（服务端已 ready）后回调，供接入层生成文件消息并同步到聊天链路。
+  ///
+  /// 参数：`(record, userId, clientSessionId)`；由 SettingsProvider 在启动时挂上。
+  Future<void> Function(
+    FileTransferRecord record,
+    String userId,
+    String clientSessionId,
+  )? onUploadCompleted;
 
   // ================================================================ 只读查询
 
@@ -817,6 +835,27 @@ class FileTransferService extends ChangeNotifier {
       _downloadTasks[transferId];
 
   FileTransferUploadTask? uploadTaskOf(String taskId) => _uploadTasks[taskId];
+
+  /// 本机是否已下载过这条 transfer（下载任务 done 或已下载 ID 持久化记录里有它）。
+  bool isTransferDownloaded(String transferId) {
+    if (_downloadedIds.contains(transferId)) return true;
+    return _downloadTasks[transferId]?.state == FileTransferDownloadState.done;
+  }
+
+  /// 服务端已明确表示这条记录/文件不存在（下载 404/410 或记录已被删）。
+  bool isTransferExpiredOnServer(String transferId) =>
+      _serverGoneIds.contains(transferId);
+
+  /// 一次性加载本机持久化状态（已下载 ID + 服务端已不存在 ID）。
+  Future<void> ensureLocalStateLoaded() async {
+    await Future.wait<void>([
+      _loadDownloadedIds(),
+      _loadServerGoneIds(),
+    ]);
+  }
+
+  /// 外部写入文件互传消息后通知界面刷新（消息本体在 StorageService 里）。
+  void notifyLocalChanged() => _notifyNow();
 
   // ================================================================ 列表 / 删除
 
@@ -918,6 +957,9 @@ class FileTransferService extends ChangeNotifier {
         _uploadJobs.remove(taskId);
         _uploadOrder.remove(taskId);
         _lastUploadPct.remove(taskId);
+        if (job != null) {
+          _fireUploadCompleted(_records[idx], job);
+        }
       }
     }
   }
@@ -951,11 +993,13 @@ class FileTransferService extends ChangeNotifier {
       // 404 NOT_FOUND = 服务器上本来就没有这条。对「删除」来说目标状态已达成，算成功；
       // 但路由不存在（中继版本旧）也会 404，所以必须同时认 code == NOT_FOUND。
       if (mapped.statusCode == 404 && mapped.code == 'NOT_FOUND') {
+        _markTransferServerGone(id);
         _removeRecordLocally(id);
         return;
       }
       throw mapped;
     }
+    _markTransferServerGone(id);
     _removeRecordLocally(id);
   }
 
@@ -1295,10 +1339,26 @@ class FileTransferService extends ChangeNotifier {
     _uploadOrder.remove(taskId);
     _lastUploadPct.remove(taskId);
     _notifyNow();
-    unawaited(refreshList(
+    unawaited(_recoverReadyUpload(job));
+  }
+
+  Future<void> _recoverReadyUpload(_UploadJob job) async {
+    final uploadId = job.uploadId;
+    if (uploadId == null || uploadId.isEmpty) return;
+    await refreshList(
       userId: job.userId,
       clientSessionId: job.clientSessionId,
-    ));
+    );
+    FileTransferRecord? record;
+    for (final r in _records) {
+      if (r.id == uploadId) {
+        record = r;
+        break;
+      }
+    }
+    if (record != null && record.isReady) {
+      _fireUploadCompleted(record, job);
+    }
   }
 
   void _finishUploadDone(
@@ -1317,6 +1377,18 @@ class FileTransferService extends ChangeNotifier {
     debugPrint(
       '[FileTransfer] 上传完成 ${record.fileName}（${record.size} 字节）id=${record.id}',
     );
+    _fireUploadCompleted(record, job);
+  }
+
+  void _fireUploadCompleted(FileTransferRecord record, _UploadJob job) {
+    final cb = onUploadCompleted;
+    if (cb == null) return;
+    unawaited(Future<void>.sync(
+      () => cb(record, job.userId, job.clientSessionId),
+    ).catchError((Object e) {
+      // 回调失败不能把已经上传成功的任务倒算成失败；消息没落下来由下次重试/刷新兜底。
+      debugPrint('[FileTransfer] onUploadCompleted 回调失败: $e');
+    }));
   }
 
   void _upsertRecord(FileTransferRecord record) {
@@ -1951,7 +2023,7 @@ class FileTransferService extends ChangeNotifier {
     }
     if (status != 200 && status != 206) {
       final body = await _drain(resp);
-      throw _mapDownloadHttpError(status, body);
+      throw _mapDownloadHttpError(status, body, record.id);
     }
 
     final contentRange = h.value(HttpHeaders.contentRangeHeader);
@@ -2145,7 +2217,11 @@ class FileTransferService extends ChangeNotifier {
     debugPrint('[FileTransfer] 下载完成 $id → $path（$size 字节）');
   }
 
-  _DownloadFailure _mapDownloadHttpError(int status, String body) {
+  _DownloadFailure _mapDownloadHttpError(
+    int status,
+    String body,
+    String transferId,
+  ) {
     String? code;
     String? msg;
     if (body.trim().isNotEmpty) {
@@ -2172,11 +2248,9 @@ class FileTransferService extends ChangeNotifier {
       return _DownloadFailure(reason);
     }
     if (status == 404) {
-      return _DownloadFailure(
-        msg != null && msg.isNotEmpty
-            ? '文件不存在或已被删除：$msg'
-            : '文件不存在或已被删除（可能已过期清理）',
-      );
+      // 服务端记录/文件已不存在（到期清理或已删除）：转为「已过期」状态，不再重试。
+      _markTransferServerGone(transferId);
+      return _DownloadFailure('已过期（服务器上已不存在该文件）');
     }
     if (status == 409) {
       return _DownloadFailure(
@@ -2184,9 +2258,8 @@ class FileTransferService extends ChangeNotifier {
       );
     }
     if (status == 410) {
-      return _DownloadFailure(
-        msg != null && msg.isNotEmpty ? msg : '服务器上的文件已丢失，无法下载',
-      );
+      _markTransferServerGone(transferId);
+      return _DownloadFailure('已过期（服务器上的文件已丢失）');
     }
     if (msg != null && msg.isNotEmpty) {
       return _DownloadFailure(msg, retryable: status >= 500);
@@ -2385,6 +2458,49 @@ class FileTransferService extends ChangeNotifier {
       await box.put(_kDownloadedIdsKey, ids);
     } catch (e) {
       debugPrint('[FileTransfer] 保存已下载记录失败: $e');
+    }
+  }
+
+  Future<void> _loadServerGoneIds() {
+    if (_serverGoneIdsLoaded) return Future<void>.value();
+    return _serverGoneIdsLoading ??= _doLoadServerGoneIds();
+  }
+
+  Future<void> _doLoadServerGoneIds() async {
+    try {
+      final box = await _ensureLocalBox();
+      final raw = box?.get(_kServerGoneIdsKey);
+      if (raw is List) {
+        for (final item in raw) {
+          final id = item?.toString().trim() ?? '';
+          if (id.isNotEmpty) _serverGoneIds.add(id);
+        }
+      }
+    } catch (e) {
+      debugPrint('[FileTransfer] 读取已过期记录失败: $e');
+    }
+    _serverGoneIdsLoaded = true;
+  }
+
+  void _markTransferServerGone(String id) {
+    if (id.isEmpty || !_serverGoneIds.add(id)) return;
+    unawaited(_persistServerGoneIds());
+  }
+
+  Future<void> _persistServerGoneIds() async {
+    try {
+      final box = await _ensureLocalBox();
+      if (box == null) return;
+      var ids = _serverGoneIds.toList(growable: false);
+      if (ids.length > _kMaxRememberedDownloads) {
+        ids = ids.sublist(ids.length - _kMaxRememberedDownloads);
+        _serverGoneIds
+          ..clear()
+          ..addAll(ids);
+      }
+      await box.put(_kServerGoneIdsKey, ids);
+    } catch (e) {
+      debugPrint('[FileTransfer] 保存已过期记录失败: $e');
     }
   }
 

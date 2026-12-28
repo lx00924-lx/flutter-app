@@ -296,6 +296,7 @@ void main() {
               'createdAt': 1,
               'uploadedAt': 2,
               'downloadUrl': '/api/files/transfers/$uploadId/download',
+              'expiresAt': 999888777,
             },
           });
           return;
@@ -308,6 +309,12 @@ void main() {
         baseUrl: base,
         autoReceiveEnabled: false,
       );
+      final completed = <FileTransferRecord>[];
+      final completedCreds = <String>[];
+      service.onUploadCompleted = (record, userId, clientSessionId) async {
+        completed.add(record);
+        completedCreds.add('$userId/$clientSessionId');
+      };
       try {
         final n = service.enqueueUploads(
           paths: [file.path],
@@ -344,6 +351,14 @@ void main() {
         expect(rec.id, uploadId);
         expect(rec.isReady, isTrue);
         expect(rec.sha256, expectedSha);
+        expect(rec.expiresAt, 999888777);
+        await waitUntil(
+          () => completed.isNotEmpty,
+          reason: '上传完成应触发 onUploadCompleted 回调（用于生成文件消息）',
+        );
+        expect(completed.single.id, uploadId);
+        expect(completed.single.expiresAt, 999888777);
+        expect(completedCreds.single, 'user1/session-1');
       } finally {
         service.dispose();
         await server.close(force: true);
@@ -899,6 +914,9 @@ void main() {
         final task = service.downloadTaskOf(id)!;
         expect(task.error, isNotNull);
         expect(task.error, contains('不存在'));
+        expect(service.isTransferExpiredOnServer(id), isTrue,
+            reason: '下载 404 应标记为已过期（卡片显示「已过期」）');
+        expect(service.isTransferDownloaded(id), isFalse);
         expect(await File('${tmp.path}${Platform.pathSeparator}gone.txt').exists(), isFalse);
       } finally {
         service.dispose();

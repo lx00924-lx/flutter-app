@@ -3,6 +3,16 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import '../utils/image_picker_helper.dart';
 
+/// #69 文件互传专用会话 id。
+///
+/// 消息复用普通消息同步链路（`/api/sync-messages` ↔ `/api/messages`），但这条会话
+/// **不是普通会话**：不进聊天消息列表、不发给 agent、不经过模型；侧边栏 / 会话管理 /
+/// 会话同步 / 清空消息等入口都必须过滤或保护它。
+const String kFileTransferSessionId = 'file_transfer';
+
+bool isFileTransferSessionId(String? id) =>
+    (id ?? '').trim() == kFileTransferSessionId;
+
 enum MessageRole { user, assistant, system }
 
 class AgentExecutionRecord {
@@ -103,6 +113,12 @@ class ChatMessage {
   String status; // 'completed' | 'error' | 'sending'
   bool isAgentMode;
 
+  /// #69 文件互传的文件消息元数据（普通消息为 null）。
+  ///
+  /// 形状：`{transferId, fileName, size, mime, sha256, expiresAt, sourceDevice}`；
+  /// 原样随消息落库并同步到另一端（`/api/sync-messages` 原样保存任意字段）。
+  Map<String, dynamic>? fileTransfer;
+
   /// 中继已核对并确认这条消息没有派发到 Agent 时为 true。
   ///
   /// 本地的「SSE 未建立」或「Agent Offline」只用于触发中继查询，不能单独开放重试；
@@ -132,6 +148,7 @@ class ChatMessage {
     this.attachments,
     this.status = 'completed',
     this.isAgentMode = false,
+    this.fileTransfer,
     this.neverDispatched = false,
     this.agentExecution,
     this.dshEventSeqs = const [],
@@ -160,6 +177,7 @@ class ChatMessage {
       'attachments': attachments,
       'status': status,
       'isAgentMode': isAgentMode,
+      if (fileTransfer != null) 'fileTransfer': fileTransfer,
       // 只在 true 时本地落库；SyncService.pushMessages 会移除此键，不上传云端。
       if (neverDispatched) 'neverDispatched': true,
       'agentExecution': agentExecution?.toMap(),
@@ -257,6 +275,10 @@ class ChatMessage {
       createdAt = parsed == null ? DateTime.now() : (parsed.isUtc ? parsed.toLocal() : parsed);
     }
     final sessId = (map['sessionId'] ?? 'default_session').toString();
+    final rawFileTransfer = map['fileTransfer'];
+    final Map<String, dynamic>? fileTransfer = rawFileTransfer is Map
+        ? Map<String, dynamic>.from(rawFileTransfer)
+        : null;
 
     AgentExecutionRecord? agentExec;
     if (map['agentExecution'] is Map) {
@@ -274,6 +296,7 @@ class ChatMessage {
       attachments: (map['attachments'] as List<dynamic>?)?.map((e) => e.toString()).toList(),
       status: map['status']?.toString() ?? 'completed',
       isAgentMode: map['isAgentMode'] == true,
+      fileTransfer: fileTransfer,
       neverDispatched: map['neverDispatched'] == true,
       agentExecution: agentExec,
       dshEventSeqs: (map['dshEventSeqs'] as List<dynamic>?)

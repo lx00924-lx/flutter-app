@@ -2126,6 +2126,10 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   ///
   /// @returns 是否删除成功（失败时界面应给出提示）。
   Future<bool> deleteMessage(String messageId) async {
+    final localMsg = _storage.getMessageById(messageId);
+    if (localMsg != null && isFileTransferSessionId(localMsg.sessionId)) {
+      return false;
+    }
     // 没登录云端账号时，消息本来就没上过云，也就不存在"另一端还留着/下次同步又拉回来"
     // 的问题 —— 直接本地删即可，不必因为服务器不可达而拒绝用户。
     final cloudBound = settingsProvider.settings.isLoggedIn &&
@@ -2155,6 +2159,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// 与 [deleteSession] 的区别：那个要等服务端确认（因为它是**发起方**），
   /// 这个是在**服务端已经删完之后**才收到的，不需要再问一遍，直接跟。
   Future<void> _applyRemoteSessionDeleted(String sessionId) async {
+    if (isFileTransferSessionId(sessionId)) return;
     await _storage.deleteSession(sessionId);
     _sessions.removeWhere((s) => s.id == sessionId);
     if (_currentSession?.id == sessionId) {
@@ -2231,7 +2236,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     final known = _sessions.map((s) => s.id).toSet();
     final orphans = _storage
         .getAllSessionIdsFromMessages()
-        .where((id) => !known.contains(id))
+        .where((id) => !isFileTransferSessionId(id) && !known.contains(id))
         .toList();
     if (orphans.isEmpty) return;
     var rebuilt = 0;
@@ -3341,6 +3346,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void selectSession(ChatSession session) {
+    if (isFileTransferSessionId(session.id)) return;
     final leaving = _currentSession;
     final switchingAway = leaving != null && leaving.id != session.id;
     if (switchingAway) {
@@ -3483,6 +3489,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   Future<bool> deleteSession(String sessionId) async {
     // 2026-12-23：DSH 镜像会话在 App 里不提供删除，只提供归档（按钮经中继传给电脑端 DSH）。
     if (_isDshMirrorSession(sessionId)) return false;
+    if (isFileTransferSessionId(sessionId)) return false;
     final target = _sessions.where((s) => s.id == sessionId).firstOrNull;
     final wasSynced = target?.isSynced ?? true;
     final cloudBound = settingsProvider.settings.isLoggedIn &&
@@ -3521,7 +3528,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   Future<bool> deleteSessions(List<String> sessionIds) async {
     if (sessionIds.isEmpty) return true;
     // DSH 镜像会话不走删除（见 deleteSession）；这里把它们滤掉，只处理普通对话。
-    sessionIds = sessionIds.where((id) => !_isDshMirrorSession(id)).toList();
+    sessionIds = sessionIds
+        .where((id) => !_isDshMirrorSession(id) && !isFileTransferSessionId(id))
+        .toList();
     if (sessionIds.isEmpty) return true;
     final cloudBound = settingsProvider.settings.isLoggedIn &&
         settingsProvider.settings.loginAccount.trim().isNotEmpty &&
