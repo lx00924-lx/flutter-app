@@ -1059,41 +1059,6 @@ def _build_dsh_cookie_header(url: str, explicit_authority: str = ""):
     return header
 
 
-_LOCAL_API_KEY_PATH = os.path.join(os.path.expanduser("~"), ".lxai_bridge", "local_api_key")
-_local_api_key_cache = ""
-
-
-def get_local_api_key() -> str:
-    """读取/创建本机共享密钥（与 dsh-app-bridge 插件共用，防止本机其他进程直接调 /v1/*）。"""
-    global _local_api_key_cache
-    if _local_api_key_cache:
-        return _local_api_key_cache
-    try:
-        if os.path.exists(_LOCAL_API_KEY_PATH):
-            with open(_LOCAL_API_KEY_PATH, "r", encoding="utf-8") as fh:
-                value = fh.read().strip()
-            if len(value) >= 32:
-                _local_api_key_cache = value
-                return value
-        os.makedirs(os.path.dirname(_LOCAL_API_KEY_PATH), exist_ok=True)
-        key = os.urandom(32).hex()
-        try:
-            fd = os.open(_LOCAL_API_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                os.write(fd, key.encode("utf-8"))
-            finally:
-                os.close(fd)
-            _local_api_key_cache = key
-            return key
-        except FileExistsError:
-            with open(_LOCAL_API_KEY_PATH, "r", encoding="utf-8") as fh:
-                value = fh.read().strip()
-            _local_api_key_cache = value
-            return value
-    except Exception:
-        return ""
-
-
 def dsh_headers(url: str, extra=None):
     """
     构造发往宿主的请求头：在业务头基础上附加会话 Cookie。
@@ -1104,16 +1069,8 @@ def dsh_headers(url: str, extra=None):
     headers = {"Content-Type": "application/json; charset=utf-8", "Accept": "application/json"}
     if extra:
         headers.update(extra)
-    # 插件的 /v1/* 路由要求本地共享密钥（防止本机其他进程直接驱动 DSH）；
-    # 密钥只在用户目录，不经中继。仅对 /v1 路径附带，避免外泄到别的端点。
-    try:
-        _path = urllib.parse.urlparse(url).path or ""
-        if _path == "/v1" or _path.startswith("/v1/"):
-            _local_key = get_local_api_key()
-            if _local_key:
-                headers["x-lxai-local-key"] = _local_key
-    except Exception:
-        pass
+    # 插件的 /v1/* 与 /health 路由走 DSH 自身鉴权（WebServer auth: 'required'）；
+    # 这里附加自签的宿主会话 Cookie，不再使用额外的本地共享密钥文件。
     cookie = _build_dsh_cookie_header(url)
     if cookie:
         headers.update(cookie)
@@ -6087,7 +6044,7 @@ async def run_bridge_client(args):
         # 本机留一份明文配对链接（仅用户目录、含 ps），方便无法扫码时手动复制/调试；
         # 绝不发给中继，桥接下次启动会生成新 ps 覆盖它。
         try:
-            _pair_file = os.path.join(os.path.dirname(_LOCAL_API_KEY_PATH), "pair_url.txt")
+            _pair_file = os.path.join(os.path.expanduser("~"), ".lxai_bridge", "pair_url.txt")
             with open(_pair_file, "w", encoding="utf-8") as _pf:
                 _pf.write(pair_url)
         except Exception:

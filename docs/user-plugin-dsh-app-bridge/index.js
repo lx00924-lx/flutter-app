@@ -30,9 +30,10 @@
  *   reasoning{content} / content{content} / tool_start{id,tool,input} / tool_end{id,tool,output,status}
  *   waiting_approval{approvalId,tool} / approval_resolved{approvalId,outcome} / done{sessionId,status,title?} / error{message}
  *
- * ⚠️ 这些路由与官方 /api 通道一样位于浏览器信任栅栏之下（Host 必须回环），
- * 但它们**没有额外的鉴权**：任何能访问 3080 的本机进程都能驱动智能体。
- * 不要把宿主 web 服务绑定到 0.0.0.0 或加入 --trusted-host 后暴露到局域网。
+ * ⚠️ 这些路由注册为 DSH WebServer 的受保护路由（auth: 'required'），由 DSH 自身的
+ * 会话鉴权（签名 Cookie / API 凭据）与 Host/Origin 信任栅栏放行，并在处理器里只接受
+ * owner Peer；桥接用宿主会话密钥自签 Cookie 访问。不要把宿主 web 服务绑定到 0.0.0.0
+ * 或加入 --trusted-host 后暴露到局域网。
  *
  * License: Apache-2.0（见 LICENSE / NOTICE）
  * 可自由使用、修改、分发（含闭源与商业用途），需保留版权与许可声明；不授予任何商标权。
@@ -54,7 +55,7 @@ const CATALOG_TTL_MS = 30_000
 const HISTORY_PAGE = 500
 /** SSE 空闲心跳间隔。 */
 const HEARTBEAT_MS = 5_000
-/** 单轮默认上限（bridge 自己也有 600s 超时）。 */
+/** 短操作默认上限（follow 订阅不套总超时；bridge 侧另有 600s 读超时）。 */
 const TURN_TIMEOUT_MS = 600_000
 /**
  * 「等久了」提示阈值：App 在线时，问题/审批等了这么久还没答复，就把它标成
@@ -568,7 +569,10 @@ export function apply(ctx) {
   async function startTurn(body) {
     if (sessions() === undefined) throw new Error('sessionController 服务缺失')
     const prompt = typeof body.prompt === 'string' ? body.prompt : (typeof body.text === 'string' ? body.text : '')
-    if (prompt.trim().length === 0) throw new Error('缺少 prompt')
+    // 纯图片/附件消息允许没有文字（与 DSH session/prompt 的 hasPromptContent 一致）；
+    // 只有文字和图片都为空时才拒收。空 text 块也不再塞进 content。
+    const initialImages = readImages(body.images)
+    if (prompt.trim().length === 0 && initialImages.length === 0) throw new Error('缺少 prompt')
     const model = typeof body.model === 'string' && body.model.length > 0 ? body.model : undefined
     const effort = body.reasoningEffort ?? body.reasoning_effort
     const permission = typeof body.permission === 'string' && body.permission.length > 0 ? body.permission : undefined
@@ -653,7 +657,10 @@ export function apply(ctx) {
     //    而 `Buffer.from(undefined,'base64')` 抛的是普通 TypeError、不是 AttachmentError，
     //    于是被兜底成一句毫无信息量的 **"prompt rejected"**（错误码 session/agent-busy），
     //    排查时完全看不出跟图片有关。
-    const content = [{ type: 'text', text: prompt }, ...readImages(body.images)]
+    const content = [
+      ...(prompt.trim().length > 0 ? [{ type: 'text', text: prompt }] : []),
+      ...initialImages,
+    ]
 
     await sessions().prompt({
       requestId: randomUUID(),
@@ -679,7 +686,7 @@ export function apply(ctx) {
    * @param sessionId - 会话
    * @param sinceSeq - 只推 seq 大于它的事件
    */
-  async function pumpSse(controller, sessionId, sinceSeq) {
+  async function pumpSse(controller, sessionId, sinceSeq, followSignal) {
     const encoder = new TextEncoder()
     const send = (event, data) => {
       try {
@@ -746,8 +753,17 @@ export function apply(ctx) {
       }
     }, HEARTBEAT_MS)
 
+    // 先告诉桥接本次订阅属于哪个会话、从哪个 seq 之后算本轮：流若真断了，
+    // 桥接可以据此从 DSH 的会话事件里把本轮最终正文补回来。
+    send('started', { sessionId, sinceSeq })
+
     try {
-      const frames = sessions().follow({ address: { kind: 'session', sessionId }, maxMessages: HISTORY_PAGE }, turnSignal())
+      // ⚠️ 2026-12-25：这里以前传 `turnSignal()`（10 分钟总超时），长任务跑到
+      // 600 秒时宿主会直接 abort 订阅流 —— 即使电脑端 DSH 还在正常跑，手机也会
+      // 收不到后续正文。follow 必须活到 turn 自己结束（或客户端主动断开 / 用户停止）；
+      // 10 分钟只留给 selectModel/rename 这类短操作。
+      const frames = sessions().follow({ address: { kind: 'session', sessionId }, maxMessages: HISTORY_PAGE },
+        followSignal ?? new AbortController().signal)
       for await (const frame of frames) {
         if (frame?.type === 'snapshot') {
           if (typeof frame.cursor === 'number' && frame.cursor > sinceSeq) sinceSeq = frame.cursor
@@ -822,7 +838,10 @@ export function apply(ctx) {
         if (finished) break
       }
     } catch (error) {
-      send('error', { message: String(error?.message ?? error) })
+      // 客户端主动断开 / 同步接口到点时是我们自己 abort 的，不必再往已关闭的流写 error。
+      if (!(followSignal?.aborted === true)) {
+        send('error', { message: String(error?.message ?? error) })
+      }
     } finally {
       clearInterval(heartbeat)
       try {
@@ -1186,18 +1205,28 @@ export function apply(ctx) {
     ctx.effect(() => webServer.register({
       kind,
       path,
-      handler: async (req, res) => {
+      // 明确声明走 DSH 自身的鉴权：WebServer 在进入 handler 前校验签名 Cookie/API 凭据
+      // 与 Host/Origin 信任栅栏；不再维护插件自己的本地共享密钥文件。
+      auth: 'required',
+      handler: async (req, res, peer) => {
         try {
           if (req.method === 'OPTIONS') {
             res.writeHead(204, CORS_HEADERS)
             res.end()
             return
           }
-          // 官方同款信任栅栏：Host/Origin 不合法直接 403（防 DNS rebinding）
-          const rejection = ctx.get('connection')?.requestRejection?.(req)
-          if (rejection !== undefined) {
-            res.writeHead(rejection, CORS_HEADERS)
-            res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
+          // DSH WebServer 已校验凭据；这里再限定只有 owner Peer 能驱动宿主。
+          if (peer === undefined || peer.principal?.kind !== 'owner') {
+            const text = JSON.stringify({
+              status: 'error',
+              error: { code: 'forbidden', message: 'owner authentication required' },
+            })
+            res.writeHead(403, {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+              ...CORS_HEADERS,
+            })
+            res.end(text)
             return
           }
           const raw = req.method === 'GET' || req.method === 'HEAD' ? undefined : await readRaw(req)
@@ -1638,9 +1667,14 @@ export function apply(ctx) {
         choices: [],
       })
     }
+    const followAbort = new AbortController()
     const stream = new ReadableStream({
       start(controller) {
-        void pumpSse(controller, started.sessionId, started.sinceSeq)
+        void pumpSse(controller, started.sessionId, started.sinceSeq, followAbort.signal)
+      },
+      cancel() {
+        // 手机/桥接断开 SSE 时停掉 DSH follow，别在后台白占着订阅。
+        followAbort.abort()
       },
     })
     return new Response(stream, {
@@ -1660,9 +1694,13 @@ export function apply(ctx) {
   /** 收完一轮（同步接口用）：复用 SSE 事件流，聚合成文本。 */
   async function collectTurn(started) {
     const result = { content: '', reasoning: '', steps: [], error: undefined }
+    const followAbort = new AbortController()
     const stream = new ReadableStream({
       start(controller) {
-        void pumpSse(controller, started.sessionId, started.sinceSeq)
+        void pumpSse(controller, started.sessionId, started.sinceSeq, followAbort.signal)
+      },
+      cancel() {
+        followAbort.abort()
       },
     })
     const reader = stream.getReader()
@@ -1696,6 +1734,7 @@ export function apply(ctx) {
         }
       }
     } finally {
+      followAbort.abort()
       reader.releaseLock()
     }
     return result

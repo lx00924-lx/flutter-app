@@ -21,7 +21,7 @@
 - **不做端到端内容加密**：中继仍能看到并存储同步数据（聊天记录、设置、DSH 会话目录等），这些属于中继侧数据，不在本协议签名范围内。
 - **中继自己生成的内容不签名**：普通对话（非 Agent 模式）由中继调 LLM 生成；`/api/chat/stream` 里 `chunk`/`phase`/`agent_started`/`error` 等中继派生事件没有 `bridgeMsg`。它们不属于桥接输出。
 - **中继落库的数据不逐条验签**：`/api/agent/import-dsh` 同步的 DSH 会话目录（标题/工作区/归档状态）、消息表等仍由中继存储，中继被攻破仍可改这些数据。
-- **桥接本地 `/v1/*`**：由本地共享密钥 `x-lxai-local-key`（`~/.lxai_bridge/local_api_key`，见 lead 的改动）保护，与 E2E 无关；桥接对本地 DSH 的请求会自动带该头。
+- **桥接本地 `/v1/*`**：走 DSH 自身的 WebServer 鉴权（路由 `auth: 'required'`，校验签名 Cookie/API 凭据与 Host/Origin 信任栅栏，并在处理器内限定 owner Peer）；桥接对本地 DSH 的请求会自动附带自签的宿主会话 Cookie。与 E2E 无关。
 - **本地管理**：撤销设备可用本机 CLI（`--list-e2e-devices` / `--revoke-e2e-device <id>`），不依赖中继。
 
 ### 1.3 信任边界
@@ -600,7 +600,7 @@ bool verifyCommandResult(Map<String, dynamic> msg, Uint8List bridgePubRaw, Strin
 ### 10.5 不需要改的地方
 
 - 普通模式聊天、设置/同步/音乐/天气/文件互传等接口不加 `e2e`。
-- 本地 DSH 的 `/v1/*` 由桥接的 `x-lxai-local-key` 处理，App 不直接访问。
+- 本地 DSH 的 `/v1/*` 由 DSH 自身鉴权保护（桥接持宿主会话 Cookie 访问），App 不直接访问。
 - 现有 `/api/bridge/auth-session`、`/api/bridge/auth-poll` 调用方式不变（auth-poll 由桥接调用）。
 
 ---
@@ -707,4 +707,4 @@ node --check "C:\Users\lx\.dsh\user-plugins-group\plugins\dsh-app-bridge\lib\ind
 5. **`--token` 模式二维码含 `agentToken`**：沿用原有行为（只在本机终端/日志展示）；若认为不必要，可在后续改为不带 `agentToken`（App 用已保存的 harnessToken 调 `/api/bridge/e2e-pair`）。
 6. **时间依赖**：`ts` 窗口 ±5 分钟，App 需使用校准后的时间（已有服务器时间校准能力）；设备时钟严重偏差会被 `E2E_TS_*` 拒绝。
 7. **设备 `seq` 状态丢失**（如清除 App 数据/换机）：旧 `deviceId` 不再可用；重新配对会生成/复用设备密钥（若同 deviceId 同公钥，桥接保留 `lastSeq`，App 需重新从桥接不知道的旧值继续 → 实际做法：清除 App 数据时也换新 `deviceId` 或重新配对时换新密钥，桥接会重置该设备 `lastSeq=0`）。文档约定：**App 重新配对且无法保证 `seq` 大于桥接记录的 `lastSeq` 时，必须生成新的设备密钥（或新 `deviceId`）**，桥接会按「同 deviceId 换公钥」重置 `lastSeq`。
-8. **桥接 `devices.json` / `bridge_key.json` 未加密**：依赖本机用户目录权限（与 `local_api_key` 同一安全假设）；不随中继/仓库分发。
+8. **桥接 `devices.json` / `bridge_key.json` 未加密**：依赖本机用户目录权限（与 DSH 宿主凭据同一安全假设）；不随中继/仓库分发。

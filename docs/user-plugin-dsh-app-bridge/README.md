@@ -39,8 +39,9 @@ Copy-Item "F:\ai\flutter\123\docs\user-plugin-dsh-app-bridge\index.js" "$dst\ind
 - **插件改动只在重启宿主 web 服务后生效**（模块常驻内存）。
 - 重启宿主 web 服务会**终止正在运行的会话**，请在空闲时操作。
 - 本目录的 `index.js` 是**副本**，宿主实际加载的是安装目录那一份；改完记得同步过去。
-- 安全边界：这些路由与官方 `/api` 一样处于浏览器信任栅栏之下（Host 必须回环），但**没有额外鉴权** ——
-  任何能访问宿主端口的本机进程都能驱动智能体。不要把宿主 web 服务绑定到 `0.0.0.0`。
+- 安全边界：这些路由显式注册为宿主 WebServer 的受保护路由（`auth: 'required'`），走 DSH 自身的
+  会话鉴权（签名 Cookie / API 凭据）与 Host/Origin 信任栅栏，并且只接受 owner Peer；桥接使用宿主
+  会话密钥自签 Cookie 访问。不要把宿主 web 服务绑定到 `0.0.0.0` 或加入 `--trusted-host` 暴露到局域网。
 
 ## 许可
 

@@ -241,11 +241,13 @@ check('dsh_messages push carries type+e2e', source.includes('type: "dsh_messages
 check('bridge result responses carry bridgeMsg', (source.match(/bridgeMsg: result/g) || []).length >= 10, String((source.match(/bridgeMsg: result/g) || []).length));
 check('relay helpers defined at module scope', source.includes('function e2eValidateCommandEnvelope(env: any)') && source.includes('function e2eAttachCommand(payload: any, env: any)'));
 
-// ---------------------------------------------------------------- 插件运行目录（lead 的 /v1 本地密钥）保持完好
+// ---------------------------------------------------------------- 插件运行目录（/v1 走 DSH 自身鉴权）保持完好
 const pluginPath = 'C:/Users/lx/.dsh/user-plugins-group/plugins/dsh-app-bridge/lib/index.js';
 if (fs.existsSync(pluginPath)) {
   const plugin = fs.readFileSync(pluginPath, 'utf8');
-  check('plugin /v1 local-key gate intact', plugin.includes("x-lxai-local-key") && plugin.includes('local_api_key') && plugin.includes('timingSafeEqual'));
+  check('plugin /v1 routes use DSH auth (required + owner Peer)',
+    plugin.includes("auth: 'required'") && plugin.includes("peer.principal?.kind !== 'owner'") &&
+    !plugin.includes('x-lxai-local-key') && !plugin.includes('local_api_key'));
 } else {
   console.log('SKIP plugin file not found (non-Windows / other machine)');
 }
