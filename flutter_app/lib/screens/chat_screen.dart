@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:provider/provider.dart';
@@ -7,6 +9,8 @@ import '../models/chat_session.dart';
 import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
 import '../services/tts_service.dart';
+import '../services/file_transfer_service.dart';
+import '../services/storage_service.dart';
 import '../widgets/music_mini_player.dart';
 import '../widgets/chat_input_bar.dart';
 import '../widgets/message_bubble.dart';
@@ -79,6 +83,10 @@ class _ChatScreenState extends State<ChatScreen> {
   /// 这边管抽屉和底部面板）。
   FocusNode? _imeNodeBeforePanel;
   ChatSession? _pendingSessionSelection;
+
+  /// 侧边栏最上面的「文件互传」：它就是一个普通聊天会话的入口，
+  /// 只是当前页面由 FileTransferScreen 提供聊天内容，不向任何模型发消息。
+  bool _fileTransferMode = false;
 
   // 2026-12-23 侧边栏（抽屉）：普通对话区 + DSH 会话区（按工作区）各自可折叠；DSH 区还有归档筛选。
   bool _ordinaryCollapsed = false;
@@ -410,7 +418,15 @@ class _ChatScreenState extends State<ChatScreen> {
 
   void _selectSessionFromDrawer(BuildContext context, ChatSession session) {
     FocusManager.instance.primaryFocus?.unfocus();
+    if (_fileTransferMode) setState(() => _fileTransferMode = false);
     _pendingSessionSelection = session;
+    Navigator.pop(context);
+  }
+
+  void _selectFileTransferFromDrawer(BuildContext context) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    _pendingSessionSelection = null;
+    setState(() => _fileTransferMode = true);
     Navigator.pop(context);
   }
 
@@ -462,7 +478,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Widget _drawerSessionTile(BuildContext context, ChatProvider chat, ChatSession session, {bool indented = false}) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final isSelected = chat.currentSession?.id == session.id;
+    final isSelected = !_fileTransferMode && chat.currentSession?.id == session.id;
     final muted = isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
     return ListTile(
       dense: true,
@@ -494,6 +510,40 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
+  /// 侧边栏最上面的「文件互传」：样式和操作跟普通会话条目一致（点一下选中并进入），
+  /// 只是它没有模型后端，右侧时间取文件互传会话里最后一条消息的时间。
+  Widget _drawerFileTransferTile(BuildContext context, ChatProvider chat) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final muted = isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
+    final messages = StorageService.instance.getMessagesForSession(kFileTransferSessionId);
+    final lastAt = messages.isEmpty ? null : messages.last.createdAt;
+    return ListTile(
+      dense: true,
+      visualDensity: VisualDensity.compact,
+      contentPadding: const EdgeInsets.only(left: 18, right: 12, top: 0, bottom: 0),
+      horizontalTitleGap: 6,
+      minLeadingWidth: 0,
+      selected: _fileTransferMode,
+      selectedTileColor: isDark ? const Color(0xFF1E293B) : const Color(0xFFE0F2FE),
+      title: Text(
+        '文件互传',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: 14,
+          fontWeight: _fileTransferMode ? FontWeight.bold : FontWeight.normal,
+        ),
+      ),
+      trailing: lastAt == null
+          ? null
+          : Text(
+              _relativeTimeLabel(lastAt),
+              style: TextStyle(fontSize: 11, color: muted),
+            ),
+      onTap: () => _selectFileTransferFromDrawer(context),
+    );
+  }
+
   Widget _drawerEmptyHint(BuildContext context, String text) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Padding(
@@ -502,6 +552,143 @@ class _ChatScreenState extends State<ChatScreen> {
         text,
         style: TextStyle(fontSize: 12, color: isDark ? const Color(0xFF64748B) : const Color(0xFF94A3B8)),
       ),
+    );
+  }
+
+  void _handleDrawerChanged(bool isOpen) {
+    // 打开时记下输入法状态，关闭时按原样还回去 —— 顺手翻一下会话列表再回来，
+    // 键盘应该还在，不用重新点输入框（以前这里无条件 unfocus，等于每次都踢掉键盘）。
+    if (isOpen) {
+      _rememberImeState();
+    } else {
+      _restoreImeState();
+      final pending = _pendingSessionSelection;
+      _pendingSessionSelection = null;
+      if (pending != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) context.read<ChatProvider>().selectSession(pending);
+        });
+      }
+    }
+  }
+
+  Widget _buildDrawer(BuildContext context, ChatProvider chat) {
+    return Drawer(
+      child: SafeArea(
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                children: [
+                  const Icon(Icons.chat_bubble_outline, color: Color(0xFF0284C7)),
+                  const SizedBox(width: 12),
+                  const Text(
+                    '历史对话',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                  ),
+                  const Spacer(),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+            Expanded(
+              // 用 Builder 把抽屉内容的构建推迟到抽屉真正打开时：
+              // DrawerController 关闭时不会 build child，但以前 `_buildSessionDrawerList`
+              // 在 ChatScreen.build 里就被直接调用了 —— 每次流式刷新 / 切会话都要把
+              // 全部会话分组排序并 new 出上百个 ListTile，白白卡主线程。
+              child: Builder(
+                builder: (drawerContext) => _buildSessionDrawerList(drawerContext, chat),
+              ),
+            ),
+            const Divider(height: 1),
+            ListTile(
+              // 气泡类图标（会话）。刻意不用 `chat_bubble_outline` —— 那正是本抽屉
+              // 顶部「历史对话」用的图标，同一个抽屉里出现两个一样的不合适；
+              // 也不用原来的 `tune_outlined`（滑块），它和下面的「系统设置」齿轮观感太像，
+              // 用户反馈过"都用设置图标，有点误导"。
+              leading: const Icon(Icons.forum_outlined, size: 20),
+              title: const Text('会话管理与备份', style: TextStyle(fontSize: 13)),
+              trailing: const Icon(Icons.chevron_right, size: 18),
+              onTap: () async {
+                FocusManager.instance.primaryFocus?.unfocus();
+                Navigator.pop(context);
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const SessionManagementScreen()),
+                );
+                FocusManager.instance.primaryFocus?.unfocus();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.settings_outlined, size: 20),
+              title: const Text('系统设置', style: TextStyle(fontSize: 13)),
+              trailing: const Icon(Icons.chevron_right, size: 18),
+              onTap: () async {
+                FocusManager.instance.primaryFocus?.unfocus();
+                Navigator.pop(context);
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const SettingsScreen()),
+                );
+                FocusManager.instance.primaryFocus?.unfocus();
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _refreshFileTransfer(SettingsProvider settingsProvider) async {
+    final userId = settingsProvider.settings.loginAccount.trim();
+    final sessionId = settingsProvider.settings.clientSessionId.trim();
+    if (userId.isNotEmpty) {
+      try {
+        await FileTransferService.instance.refreshList(
+          userId: userId,
+          clientSessionId: sessionId,
+        );
+      } catch (_) {
+        // 刷新失败不阻断页面；FileTransferScreen 自己的定时轮询会继续重试。
+      }
+    }
+    FileTransferService.instance.notifyLocalChanged();
+  }
+
+  /// 「文件互传」作为普通会话选中时的页面：和普通聊天页共用抽屉/标题栏，
+  /// 内容由文件互传自己的聊天视图提供，不向任何模型发消息。
+  Widget _buildFileTransferScaffold(BuildContext context, ChatProvider chat) {
+    final isWindowsDesktop =
+        Theme.of(context).platform == TargetPlatform.windows;
+    final canPop = Navigator.canPop(context);
+    final settingsProvider = context.read<SettingsProvider>();
+    return Scaffold(
+      onDrawerChanged: _handleDrawerChanged,
+      appBar: AppBar(
+        leading: isWindowsDesktop && canPop ? const BackButton() : null,
+        title: const Text(
+          '文件互传',
+          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+        ),
+        actions: [
+          if (isWindowsDesktop)
+            Builder(
+              builder: (ctx) => IconButton(
+                icon: const Icon(Icons.menu),
+                tooltip: '会话列表',
+                onPressed: () => Scaffold.of(ctx).openDrawer(),
+              ),
+            ),
+          IconButton(
+            tooltip: '刷新',
+            icon: const Icon(Icons.refresh),
+            onPressed: () => unawaited(_refreshFileTransfer(settingsProvider)),
+          ),
+        ],
+      ),
+      drawer: _buildDrawer(context, chat),
+      body: const FileTransferScreen(embedded: true),
     );
   }
 
@@ -533,6 +720,9 @@ class _ChatScreenState extends State<ChatScreen> {
     final entries = <Widget Function()>[];
 
     // ---- 普通会话区 ----
+    // 文件互传固定排在最上面：它就是一个普通聊天会话，只是不向模型发消息。
+    entries.add(() => _drawerFileTransferTile(context, chat));
+    entries.add(() => const Divider(height: 8, indent: 12, endIndent: 12));
     entries.add(() => _drawerSectionHeader(
           context: context,
           icon: Icons.chat_bubble_outline,
@@ -737,6 +927,10 @@ class _ChatScreenState extends State<ChatScreen> {
     final settings = settingsProvider.settings;
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
+    if (_fileTransferMode) {
+      return _buildFileTransferScaffold(context, chat);
+    }
+
     // 自动滚动监测：新消息到来、会话切换时滑到底部。
     //
     // ⚠️ **生成中不再吸底**（用户 2026-10-20 决定去掉）。
@@ -843,22 +1037,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final canPop = Navigator.canPop(context);
 
     return Scaffold(
-      onDrawerChanged: (isOpen) {
-        // 打开时记下输入法状态，关闭时按原样还回去 —— 顺手翻一下会话列表再回来，
-        // 键盘应该还在，不用重新点输入框（以前这里无条件 unfocus，等于每次都踢掉键盘）。
-        if (isOpen) {
-          _rememberImeState();
-        } else {
-          _restoreImeState();
-          final pending = _pendingSessionSelection;
-          _pendingSessionSelection = null;
-          if (pending != null) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted) context.read<ChatProvider>().selectSession(pending);
-            });
-          }
-        }
-      },
+      onDrawerChanged: _handleDrawerChanged,
       appBar: AppBar(
         // 桌面：显式给返回键（画一个「←」，点了回主界面）。
         // 手机保持 null → Flutter 继续用默认的抽屉按钮（手势返回也在）。
@@ -923,85 +1102,7 @@ class _ChatScreenState extends State<ChatScreen> {
           ),
         ],
       ),
-      drawer: Drawer(
-        child: SafeArea(
-          child: Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Row(
-                  children: [
-                    const Icon(Icons.chat_bubble_outline, color: Color(0xFF0284C7)),
-                    const SizedBox(width: 12),
-                    const Text(
-                      '历史对话',
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                    ),
-                    const Spacer(),
-                  ],
-                ),
-              ),
-              const Divider(height: 1),
-              Expanded(
-                // 用 Builder 把抽屉内容的构建推迟到抽屉真正打开时：
-                // DrawerController 关闭时不会 build child，但以前 `_buildSessionDrawerList`
-                // 在 ChatScreen.build 里就被直接调用了 —— 每次流式刷新 / 切会话都要把
-                // 全部会话分组排序并 new 出上百个 ListTile，白白卡主线程。
-                child: Builder(
-                  builder: (drawerContext) => _buildSessionDrawerList(drawerContext, chat),
-                ),
-              ),
-              const Divider(height: 1),
-              ListTile(
-                leading: const Icon(Icons.swap_horiz, size: 20),
-                title: const Text('文件互传', style: TextStyle(fontSize: 13)),
-                trailing: const Icon(Icons.chevron_right, size: 18),
-                onTap: () async {
-                  FocusManager.instance.primaryFocus?.unfocus();
-                  Navigator.pop(context);
-                  await Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => const FileTransferScreen()),
-                  );
-                  FocusManager.instance.primaryFocus?.unfocus();
-                },
-              ),
-              ListTile(
-                // 气泡类图标（会话）。刻意不用 `chat_bubble_outline` —— 那正是本抽屉
-                // 顶部「历史对话」用的图标，同一个抽屉里出现两个一样的不合适；
-                // 也不用原来的 `tune_outlined`（滑块），它和下面的「系统设置」齿轮观感太像，
-                // 用户反馈过"都用设置图标，有点误导"。
-                leading: const Icon(Icons.forum_outlined, size: 20),
-                title: const Text('会话管理与备份', style: TextStyle(fontSize: 13)),
-                trailing: const Icon(Icons.chevron_right, size: 18),
-                onTap: () async {
-                  FocusManager.instance.primaryFocus?.unfocus();
-                  Navigator.pop(context);
-                  await Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => const SessionManagementScreen()),
-                  );
-                  FocusManager.instance.primaryFocus?.unfocus();
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.settings_outlined, size: 20),
-                title: const Text('系统设置', style: TextStyle(fontSize: 13)),
-                trailing: const Icon(Icons.chevron_right, size: 18),
-                onTap: () async {
-                  FocusManager.instance.primaryFocus?.unfocus();
-                  Navigator.pop(context);
-                  await Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => const SettingsScreen()),
-                  );
-                  FocusManager.instance.primaryFocus?.unfocus();
-                },
-              ),
-            ],
-          ),
-        ),
-      ),
+      drawer: _buildDrawer(context, chat),
       // 实装悬浮调试球 (根据设置项 showDebugFab 动态控制)
       floatingActionButton: settings.showDebugFab
           ? FloatingActionButton.small(

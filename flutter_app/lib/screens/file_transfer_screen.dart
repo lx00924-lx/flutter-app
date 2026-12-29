@@ -151,7 +151,11 @@ Future<List<PickerShortcut>> resolveExistingPickerShortcuts() async {
 }
 
 class FileTransferScreen extends StatefulWidget {
-  const FileTransferScreen({super.key});
+  const FileTransferScreen({super.key, this.embedded = false});
+
+  /// 嵌进 ChatScreen 作为会话内容时不再套自己的 Scaffold/AppBar，
+  /// 由 ChatScreen 提供抽屉与标题栏，让它和普通会话走同一套操作入口。
+  final bool embedded;
 
   @override
   State<FileTransferScreen> createState() => _FileTransferScreenState();
@@ -584,6 +588,21 @@ class _FileTransferScreenState extends State<FileTransferScreen>
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final uploads = _service.uploadTasks;
     final autoError = _service.autoReceiveError;
+    final body = Column(
+      children: [
+        _buildReceiveDirBar(context, isWindows),
+        if (autoError != null) _buildWarningBanner(context, autoError),
+        Expanded(
+          child: GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onTap: () => FocusScope.of(context).unfocus(),
+            child: _buildMessageArea(context, nowMs, uploads),
+          ),
+        ),
+        _buildInputBar(context),
+      ],
+    );
+    if (widget.embedded) return body;
     return Scaffold(
       appBar: AppBar(
         title: const Text('文件互传'),
@@ -598,20 +617,7 @@ class _FileTransferScreenState extends State<FileTransferScreen>
           ),
         ],
       ),
-      body: Column(
-        children: [
-          _buildReceiveDirBar(context, isWindows),
-          if (autoError != null) _buildWarningBanner(context, autoError),
-          Expanded(
-            child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onTap: () => FocusScope.of(context).unfocus(),
-              child: _buildMessageArea(context, nowMs, uploads),
-            ),
-          ),
-          _buildInputBar(context),
-        ],
-      ),
+      body: body,
     );
   }
 
