@@ -2160,6 +2160,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// 这个是在**服务端已经删完之后**才收到的，不需要再问一遍，直接跟。
   Future<void> _applyRemoteSessionDeleted(String sessionId) async {
     if (isFileTransferSessionId(sessionId)) return;
+    _clearDshHistoryState(sessionId);
     await _storage.deleteSession(sessionId);
     _sessions.removeWhere((s) => s.id == sessionId);
     if (_currentSession?.id == sessionId) {
@@ -2188,6 +2189,10 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       _currentSession = null;
       _messages = [];
       _sessions = [];
+      _dshHistoryLoading.clear();
+      _dshHistoryLoaded.clear();
+      _dshHistoryFetchedAt.clear();
+      _dshHistoryErrors.clear();
     }
     _sessions = _storage.getAllSessions();
     // 会话被误删之后，聊天记录有可能还躺在本地 messages box 里。
@@ -2432,6 +2437,15 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   String? dshHistoryErrorFor(String? sessionId) =>
       sessionId == null ? null : _dshHistoryErrors[sessionId];
+
+  /// 会话被删除 / 空草稿丢弃 / 切账号时清掉按会话记录的拉取状态，
+  /// 避免旧 sessionId 的加载态或错误提示残留（极端情况下 sessionId 复用会串状态）。
+  void _clearDshHistoryState(String sessionId) {
+    _dshHistoryLoading.remove(sessionId);
+    _dshHistoryLoaded.remove(sessionId);
+    _dshHistoryFetchedAt.remove(sessionId);
+    _dshHistoryErrors.remove(sessionId);
+  }
 
   /// 失败后由界面「重试」按钮调用：清掉该会话的节流/错误再立刻拉一次。
   Future<void> retryCurrentDshMirrorHistory() async {
@@ -3433,6 +3447,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         _freshBlankDshIds.remove(leaving.id) &&
         _storage.getMessageCountForSession(leaving.id) == 0) {
       _sessions.removeWhere((s) => s.id == leaving.id);
+      _clearDshHistoryState(leaving.id);
       unawaited(_storage.deleteSession(leaving.id));
     }
     _currentSession = session;
@@ -3465,6 +3480,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// 白删一遍。
   Future<void> _discardEmptySession(String sessionId) async {
     _sessions.removeWhere((s) => s.id == sessionId);
+    _clearDshHistoryState(sessionId);
     notifyListeners();
     await deleteSession(sessionId);
   }
@@ -3564,6 +3580,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     _storage.deleteSession(sessionId);
+    _clearDshHistoryState(sessionId);
     _sessions.removeWhere((s) => s.id == sessionId);
     if (_currentSession?.id == sessionId) {
       if (_sessions.isNotEmpty) {
@@ -3609,6 +3626,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
 
     for (final id in sessionIds) {
       _storage.deleteSession(id);
+      _clearDshHistoryState(id);
     }
     _sessions.removeWhere((s) => sessionIds.contains(s.id));
     if (_currentSession != null && sessionIds.contains(_currentSession!.id)) {
