@@ -3436,6 +3436,14 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       unawaited(_storage.deleteSession(leaving.id));
     }
     _currentSession = session;
+    // 2026-12-30：侧边栏选中的 DSH 会话才是当前操作对象。快捷栏已去掉「选择会话」，
+    // 模型 / 思考深度 / 权限下发必须指向当前 DSH 会话，否则会落空或错改到旧会话。
+    if (_isDshMirrorSession(session.id)) {
+      final rawSid = AgentBackends.rawSessionId(session.id);
+      if (settingsProvider.settings.targetSessionId.trim() != rawSid) {
+        settingsProvider.updateAgentExecutionOptions(sessionId: rawSid);
+      }
+    }
     _messages = _storage.getMessagesForSession(session.id);
     _restoreDshLiveMessageIntoList();
     notifyListeners();

@@ -47,6 +47,7 @@ ChatMessage buildFileTransferTextMessage(
   String text, {
   String? messageId,
   DateTime? createdAt,
+  String? sourceDevice,
 }) {
   return ChatMessage(
     id: messageId ?? const Uuid().v4(),
@@ -56,6 +57,11 @@ ChatMessage buildFileTransferTextMessage(
     createdAt: createdAt,
     status: 'completed',
     isAgentMode: false,
+    // 2026-12-30：文本/图片消息也记录发送设备，文件互传页按来源分左右气泡
+    // （电脑在左、手机在右）。不带 transferId，parseFileTransferMeta 仍按普通消息处理。
+    fileTransfer: (sourceDevice ?? '').trim().isNotEmpty
+        ? <String, dynamic>{'sourceDevice': sourceDevice!.trim()}
+        : null,
   );
 }
 
@@ -64,6 +70,7 @@ ChatMessage buildFileTransferImageMessage(
   List<String> attachments, {
   String? messageId,
   DateTime? createdAt,
+  String? sourceDevice,
 }) {
   return ChatMessage(
     id: messageId ?? const Uuid().v4(),
@@ -74,7 +81,27 @@ ChatMessage buildFileTransferImageMessage(
     createdAt: createdAt,
     status: 'completed',
     isAgentMode: false,
+    fileTransfer: (sourceDevice ?? '').trim().isNotEmpty
+        ? <String, dynamic>{'sourceDevice': sourceDevice!.trim()}
+        : null,
   );
+}
+
+/// 从消息里取发送设备名（文件消息在 `fileTransfer.sourceDevice`，文本/图片消息
+/// 2026-12-30 起也写在同一字段；老消息没有该字段时返回 null）。
+String? fileTransferMessageSourceDevice(ChatMessage message) {
+  final raw = message.fileTransfer;
+  if (raw == null) return null;
+  final src = raw['sourceDevice']?.toString().trim() ?? '';
+  return src.isEmpty ? null : src;
+}
+
+/// 发送来源是不是电脑端。用于文件互传页的两人对话布局：
+/// 电脑在左、手机在右；来源未知的旧文本/图片消息默认按手机侧（右）显示。
+bool isFileTransferComputerSource(String? sourceDevice) {
+  final s = (sourceDevice ?? '').trim().toLowerCase();
+  if (s.isEmpty) return false;
+  return s.startsWith('windows') || s.startsWith('macos') || s.startsWith('linux');
 }
 
 /// 解析后的文件消息元数据。

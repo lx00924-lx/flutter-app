@@ -15,6 +15,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 
@@ -166,7 +167,7 @@ class _FileTransferScreenState extends State<FileTransferScreen>
   final FileTransferService _service = FileTransferService.instance;
   final TextEditingController _textCtrl = TextEditingController();
   final ScrollController _scrollCtrl = ScrollController();
-  final FocusNode _inputFocus = FocusNode();
+  late final FocusNode _inputFocus;
   final String _myDeviceName = fileTransferSourceDeviceName();
   final Map<String, ImageProvider> _imageProviderCache = {};
 
@@ -183,6 +184,24 @@ class _FileTransferScreenState extends State<FileTransferScreen>
   @override
   void initState() {
     super.initState();
+    _inputFocus = FocusNode(
+      onKeyEvent: (node, event) {
+        if (event is! KeyDownEvent) return KeyEventResult.ignored;
+        final isDesktop = !kIsWeb &&
+            (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
+        if (!isDesktop) return KeyEventResult.ignored;
+        final isEnter = event.logicalKey == LogicalKeyboardKey.enter ||
+            event.logicalKey == LogicalKeyboardKey.numpadEnter;
+        if (!isEnter) return KeyEventResult.ignored;
+        final sendOnEnter = _settings?.settings.sendOnEnter ?? true;
+        final shift = HardwareKeyboard.instance.isShiftPressed;
+        if (sendOnEnter ? !shift : shift) {
+          unawaited(_sendText());
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+    );
     WidgetsBinding.instance.addObserver(this);
     _service.addListener(_onServiceChanged);
     // 先从本地消息箱读一次（同步），避免进入页面时闪一下空白。
@@ -391,7 +410,10 @@ class _FileTransferScreenState extends State<FileTransferScreen>
     }
     setState(() => _sendingText = true);
     try {
-      final msg = buildFileTransferTextMessage(text);
+      final msg = buildFileTransferTextMessage(
+        text,
+        sourceDevice: _myDeviceName,
+      );
       _textCtrl.clear();
       await _persistAndPush(msg, userId, sessionId);
       _scrollToBottomSoon(force: true);
@@ -423,7 +445,10 @@ class _FileTransferScreenState extends State<FileTransferScreen>
           .where((s) => s.trim().isNotEmpty)
           .toList();
       if (atts.isEmpty) return;
-      final msg = buildFileTransferImageMessage(atts);
+      final msg = buildFileTransferImageMessage(
+        atts,
+        sourceDevice: _myDeviceName,
+      );
       await _persistAndPush(msg, userId, sessionId);
       _scrollToBottomSoon(force: true);
     } catch (e) {
@@ -756,17 +781,21 @@ class _FileTransferScreenState extends State<FileTransferScreen>
             !a.startsWith('data:audio/') &&
             !a.startsWith('data:application/octet-stream'))
         .toList(growable: false);
-    final isMe = message.role == MessageRole.user;
+    // 2026-12-30：文件互传按发送来源分左右 —— 电脑在左、手机在右；
+    // 本机发出的文本/图片消息从这一版起写入 sourceDevice，老消息无来源时默认按手机侧。
+    final sourceDevice = fileTransferMessageSourceDevice(message);
+    final isComputer = isFileTransferComputerSource(sourceDevice);
     final time = formatFileTransferTime(message.createdAt.millisecondsSinceEpoch);
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Column(
         crossAxisAlignment:
-            isMe ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+            isComputer ? CrossAxisAlignment.start : CrossAxisAlignment.end,
         children: [
-          if (imageAtts.isNotEmpty) _buildImageBubble(context, imageAtts),
+          if (sourceDevice != null) _buildSourceLabel(context, isComputer),
+          if (imageAtts.isNotEmpty) _buildImageBubble(context, imageAtts, isComputer),
           if (message.content.trim().isNotEmpty)
-            _buildTextBubble(context, message.content),
+            _buildTextBubble(context, message.content, isComputer),
           Padding(
             padding: const EdgeInsets.only(top: 2, left: 4, right: 4),
             child: Text(
@@ -779,30 +808,57 @@ class _FileTransferScreenState extends State<FileTransferScreen>
     );
   }
 
-  Widget _buildTextBubble(BuildContext context, String text) {
+  bool get _isDesktopPlatform =>
+      !kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
+
+  Widget _buildSourceLabel(BuildContext context, bool isComputer) {
+    return Padding(
+      padding: const EdgeInsets.only(left: 4, right: 4, bottom: 2),
+      child: Text(
+        isComputer ? '电脑' : '手机',
+        style: TextStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+          color: AppColors.secondary(context),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTextBubble(BuildContext context, String text, bool isComputer) {
     final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final textStyle = TextStyle(
+      fontSize: 15,
+      height: 1.35,
+      color: isComputer
+          ? (isDark ? const Color(0xFFF1F5F9) : const Color(0xFF0F172A))
+          : scheme.onPrimary,
+    );
     return Container(
       constraints: BoxConstraints(
         maxWidth: MediaQuery.of(context).size.width * 0.78,
       ),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
       decoration: BoxDecoration(
-        color: scheme.primary,
-        borderRadius: const BorderRadius.only(
-          topLeft: Radius.circular(14),
-          topRight: Radius.circular(14),
-          bottomLeft: Radius.circular(14),
-          bottomRight: Radius.circular(4),
+        color: isComputer
+            ? (isDark ? const Color(0xFF1E293B) : Colors.white)
+            : scheme.primary,
+        borderRadius: BorderRadius.only(
+          topLeft: const Radius.circular(14),
+          topRight: const Radius.circular(14),
+          bottomLeft: Radius.circular(isComputer ? 4 : 14),
+          bottomRight: Radius.circular(isComputer ? 14 : 4),
         ),
+        border: isComputer
+            ? Border.all(
+                color: isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0),
+              )
+            : null,
       ),
-      child: Text(
-        text,
-        style: TextStyle(
-          fontSize: 15,
-          height: 1.35,
-          color: scheme.onPrimary,
-        ),
-      ),
+      child: _isDesktopPlatform
+          ? SelectableText(text, style: textStyle)
+          : Text(text, style: textStyle),
     );
   }
 
@@ -827,9 +883,13 @@ class _FileTransferScreenState extends State<FileTransferScreen>
     return null;
   }
 
-  Widget _buildImageBubble(BuildContext context, List<String> attachments) {
+  Widget _buildImageBubble(
+    BuildContext context,
+    List<String> attachments,
+    bool isComputer,
+  ) {
     return Wrap(
-      alignment: WrapAlignment.end,
+      alignment: isComputer ? WrapAlignment.start : WrapAlignment.end,
       spacing: 4,
       runSpacing: 4,
       children: [
@@ -1114,10 +1174,11 @@ class _FileTransferScreenState extends State<FileTransferScreen>
       );
     }
 
+    final isComputer = isFileTransferComputerSource(meta.sourceDevice);
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Align(
-        alignment: Alignment.centerRight,
+        alignment: isComputer ? Alignment.centerLeft : Alignment.centerRight,
         child: ConstrainedBox(
           constraints: BoxConstraints(
             maxWidth: MediaQuery.of(context).size.width * 0.88,
@@ -1250,10 +1311,13 @@ class _FileTransferScreenState extends State<FileTransferScreen>
         isError = true;
         break;
     }
+    final isComputer = isFileTransferComputerSource(
+      fileTransferSourceDeviceName(),
+    );
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Align(
-        alignment: Alignment.centerRight,
+        alignment: isComputer ? Alignment.centerLeft : Alignment.centerRight,
         child: ConstrainedBox(
           constraints: BoxConstraints(
             maxWidth: MediaQuery.of(context).size.width * 0.88,
@@ -1342,74 +1406,133 @@ class _FileTransferScreenState extends State<FileTransferScreen>
   }
 
   Widget _buildInputBar(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return SafeArea(
       top: false,
       child: Container(
-        padding: const EdgeInsets.fromLTRB(6, 6, 6, 8),
+        padding: EdgeInsets.only(
+          left: 12,
+          right: 12,
+          top: 8,
+          bottom: 8,
+        ),
         decoration: BoxDecoration(
-          color: scheme.surface,
-          border: Border(top: BorderSide(color: AppColors.divider(context))),
+          color: isDark ? const Color(0xFF0F172A) : Colors.white,
+          border: Border(
+            top: BorderSide(
+              color: isDark ? const Color(0xFF1E293B) : const Color(0xFFE2E8F0),
+              width: 1,
+            ),
+          ),
         ),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
-            IconButton(
-              tooltip: '发送图片',
-              icon: _pickingImages
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.image_outlined),
-              onPressed:
-                  _pickingImages ? null : () => unawaited(_pickImagesAndSend()),
-            ),
-            IconButton(
-              tooltip: '发送文件',
-              icon: _pickingFiles
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.attach_file),
-              onPressed:
-                  _pickingFiles ? null : () => unawaited(_pickFilesAndSend()),
-            ),
             Expanded(
-              child: TextField(
-                controller: _textCtrl,
-                focusNode: _inputFocus,
-                minLines: 1,
-                maxLines: 4,
-                textInputAction: TextInputAction.newline,
-                decoration: InputDecoration(
-                  hintText: '输入消息…',
-                  isDense: true,
-                  filled: true,
-                  fillColor: scheme.surfaceContainerHighest,
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
+              child: Container(
+                decoration: BoxDecoration(
+                  color: isDark ? const Color(0xFF1E293B) : const Color(0xFFF1F5F9),
+                  borderRadius: BorderRadius.circular(22),
+                  border: Border.all(
+                    color: isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0),
                   ),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(20),
-                    borderSide: BorderSide.none,
-                  ),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.all(8),
+                      constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                      tooltip: '发送图片',
+                      icon: _pickingImages
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : Icon(
+                              Icons.image_outlined,
+                              size: 20,
+                              color: isDark
+                                  ? const Color(0xFF94A3B8)
+                                  : const Color(0xFF64748B),
+                            ),
+                      onPressed: _pickingImages
+                          ? null
+                          : () => unawaited(_pickImagesAndSend()),
+                    ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.all(8),
+                      constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                      tooltip: '发送文件',
+                      icon: _pickingFiles
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : Icon(
+                              Icons.attach_file,
+                              size: 20,
+                              color: isDark
+                                  ? const Color(0xFF94A3B8)
+                                  : const Color(0xFF64748B),
+                            ),
+                      onPressed: _pickingFiles
+                          ? null
+                          : () => unawaited(_pickFilesAndSend()),
+                    ),
+                    Expanded(
+                      child: TextField(
+                        controller: _textCtrl,
+                        focusNode: _inputFocus,
+                        minLines: 1,
+                        maxLines: 4,
+                        textInputAction: TextInputAction.newline,
+                        style: TextStyle(
+                          fontSize: 14,
+                          color: isDark ? Colors.white : const Color(0xFF0F172A),
+                        ),
+                        decoration: InputDecoration(
+                          hintText: '输入消息…',
+                          hintStyle: TextStyle(
+                            color: isDark
+                                ? const Color(0xFF64748B)
+                                : const Color(0xFF94A3B8),
+                            fontSize: 13,
+                          ),
+                          border: InputBorder.none,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 10,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                  ],
                 ),
               ),
             ),
-            const SizedBox(width: 4),
+            const SizedBox(width: 8),
             ValueListenableBuilder<TextEditingValue>(
               valueListenable: _textCtrl,
               builder: (context, value, _) {
                 final canSend = value.text.trim().isNotEmpty && !_sendingText;
-                return IconButton(
+                return IconButton.filled(
                   tooltip: '发送',
-                  icon: const Icon(Icons.send_rounded),
-                  color: const Color(0xFF0284C7),
+                  icon: const Icon(Icons.arrow_upward_rounded, size: 20),
+                  style: IconButton.styleFrom(
+                    backgroundColor: const Color(0xFF0284C7),
+                    foregroundColor: Colors.white,
+                    disabledBackgroundColor:
+                        isDark ? const Color(0xFF1E293B) : const Color(0xFFE2E8F0),
+                    disabledForegroundColor:
+                        isDark ? const Color(0xFF94A3B8) : const Color(0xFF475569),
+                    padding: const EdgeInsets.all(10),
+                  ),
                   onPressed: canSend ? () => unawaited(_sendText()) : null,
                 );
               },

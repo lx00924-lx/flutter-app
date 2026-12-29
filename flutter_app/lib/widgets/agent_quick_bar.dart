@@ -3,19 +3,26 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../models/agent_backend.dart';
+import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
 import '../services/sync_service.dart';
 
-/// 聊天输入框上方的「Agent 快捷栏」。
+/// 「Agent 快捷栏」：2026-12-30 起聊天页使用 compact 模式，只把「模型 / 思考深度 / 权限」
+/// 三个下拉放进输入框内部底部；完整模式保留原布局但不再在聊天页渲染。
 ///
-/// 只在 Agent 模式打开时显示，把四个最常改的选项提到手边：
-///   工作区 / 目标会话 / 思考深度 / 执行权限
+/// 只在 Agent 模式打开时显示。完整模式保留四个选项：
+///   工作区 / 目标会话 / 思考深度 / 执行权限；聊天页用的 compact 模式只保留后三个。
 /// 关闭 Agent 模式后整条自动隐藏（由调用方判断，见 chat_input_bar）。
 ///
 /// 工作区与会话列表与「设置 → 本地 Agent 宿主」共用 `SettingsProvider` 里的
 /// 同一份缓存：都是电脑端宿主的真实目录，取不到就显示"暂无"，不编假选项。
 class AgentQuickBar extends StatefulWidget {
-  const AgentQuickBar({super.key});
+  const AgentQuickBar({super.key, this.compact = false});
+
+  /// 2026-12-30：紧凑模式只保留「模型 / 思考深度 / 权限」三个下拉，
+  /// 塞进聊天输入框底部；工作区/会话/新建会话已在侧边栏有入口，不再重复占一行。
+  final bool compact;
 
   @override
   State<AgentQuickBar> createState() => _AgentQuickBarState();
@@ -297,7 +304,12 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
     final label = what ?? (kind == 'permission' ? '权限' : '思考深度');
     final sp = context.read<SettingsProvider>();
     final s = sp.settings;
-    final sessionId = s.targetSessionId.trim();
+    // 侧边栏选中的 DSH 会话就是当前会话：优先取它，避免 targetSessionId 未同步时落空/改错。
+    final chat = context.read<ChatProvider>();
+    final curId = chat.currentSession?.id ?? '';
+    final sessionId = AgentBackends.isAgentSession(curId)
+        ? AgentBackends.rawSessionId(curId)
+        : s.targetSessionId.trim();
     if (sessionId.isEmpty) {
       _toast('$label已保存，下一条消息生效', isError: false);
       return;
@@ -340,6 +352,111 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
     final sp = context.watch<SettingsProvider>();
     final s = sp.settings;
     final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    if (widget.compact) {
+      // 只保留模型 / 思考深度 / 权限；模型目录为空时 initState 里的 _ensureCatalog 仍会自动拉一次。
+      return SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.only(left: 12, right: 12, bottom: 2),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _chip(
+              icon: Icons.memory_outlined,
+              label: _modelLabel(sp, s.agentModel),
+              tooltip: '智能体模型（电脑端真实模型目录）',
+              isDark: isDark,
+              dense: true,
+              onSelected: (v) {
+                if (v.isEmpty) return;
+                s.agentModel = v;
+                sp.markAgentModelPicked();
+                final efforts = sp.reasoningEffortsFor(v);
+                if (efforts.isNotEmpty && !efforts.contains(s.agentReasoningEffort)) {
+                  s.agentReasoningEffort = efforts.contains('high') ? 'high' : efforts.first;
+                }
+                sp.updateSettings(s);
+                setState(() {});
+                unawaited(_applyOption('model', what: '模型'));
+              },
+              entries: _modelMenuEntries(sp, s.agentModel),
+            ),
+            const SizedBox(width: 6),
+            if (sp.reasoningEffortsFor(s.agentModel).isNotEmpty)
+              _chip(
+                icon: Icons.psychology_outlined,
+                label: _reasoningLabels[s.agentReasoningEffort] ?? s.agentReasoningEffort,
+                tooltip: '思考链预算 / Reasoning Effort（档位随模型而定）',
+                isDark: isDark,
+                dense: true,
+                onSelected: (v) {
+                  s.agentReasoningEffort = v;
+                  sp.updateSettings(s);
+                  unawaited(_applyOption('model', what: '思考深度'));
+                },
+                items: {
+                  for (final e in sp.reasoningEffortsFor(s.agentModel))
+                    e: _reasoningLabels[e] ?? e,
+                },
+              )
+            else
+              _staticChip(
+                icon: Icons.psychology_outlined,
+                label: '不支持调档',
+                tooltip: '当前模型没有声明思考深度档位，这一项不会写进请求',
+                isDark: isDark,
+                dense: true,
+              ),
+            const SizedBox(width: 6),
+            _chip(
+              icon: Icons.shield_outlined,
+              label: _permissionLabels[s.agentPermission] ?? s.agentPermission,
+              tooltip: '本地执行权限（宿主权限预设）',
+              isDark: isDark,
+              dense: true,
+              onSelected: (v) {
+                s.agentPermission = v;
+                sp.updateSettings(s);
+                unawaited(_applyOption('permission', what: '权限'));
+              },
+              items: _permissionLabels,
+            ),
+            const SizedBox(width: 4),
+            // 模型目录刷新入口保留（侧边栏没有对应入口）；空目录时用户能直接补拉一次。
+            Tooltip(
+              message: '刷新电脑端模型目录',
+              child: InkWell(
+                canRequestFocus: false,
+                borderRadius: BorderRadius.circular(8),
+                onTap: sp.agentCatalogUserLoading
+                    ? null
+                    : () async {
+                        _requestedCatalog = true;
+                        final ok = await sp.refreshAgentCatalog();
+                        if (!mounted) return;
+                        if (!ok) {
+                          _toast(
+                            '没取到模型目录：${sp.lastCatalogError.isNotEmpty ? sp.lastCatalogError : '电脑端桥接不在线'}',
+                            isError: true,
+                          );
+                        }
+                      },
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: sp.agentCatalogUserLoading
+                      ? const SizedBox(
+                          width: 13,
+                          height: 13,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh, size: 16, color: Color(0xFF64748B)),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
 
     final workspaces = sp.agentWorkspaces;
     final sessions = sp.sessionsForWorkspace(s.targetWorkspace);
@@ -551,6 +668,7 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
     Map<String, String>? items,
     List<PopupMenuEntry<String>>? entries,
     required void Function(String) onSelected,
+    bool dense = false,
   }) {
     assert(items != null || entries != null, '_chip 需要 items 或 entries 其中之一');
     // Listener 只旁听指针按下（不消费事件），在菜单弹出、焦点被改掉之前先记下
@@ -576,7 +694,10 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
                 )
                 .toList(),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+          padding: EdgeInsets.symmetric(
+            horizontal: dense ? 6 : 8,
+            vertical: dense ? 3 : 5,
+          ),
           decoration: BoxDecoration(
             color: isDark ? const Color(0xFF1E293B) : Colors.white,
             borderRadius: BorderRadius.circular(8),
@@ -587,18 +708,21 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, size: 14, color: const Color(0xFF0284C7)),
-              const SizedBox(width: 4),
+              Icon(icon, size: dense ? 13 : 14, color: const Color(0xFF0284C7)),
+              SizedBox(width: dense ? 3 : 4),
               ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 108),
+                constraints: BoxConstraints(maxWidth: dense ? 96 : 108),
                 child: Text(
                   label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  style: TextStyle(
+                    fontSize: dense ? 11.5 : 12,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
-              const Icon(Icons.arrow_drop_down, size: 16),
+              Icon(Icons.arrow_drop_down, size: dense ? 15 : 16),
             ],
           ),
         ),
@@ -612,11 +736,15 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
     required String label,
     required String tooltip,
     required bool isDark,
+    bool dense = false,
   }) {
     return Tooltip(
       message: tooltip,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+        padding: EdgeInsets.symmetric(
+          horizontal: dense ? 6 : 8,
+          vertical: dense ? 3 : 5,
+        ),
         decoration: BoxDecoration(
           color: isDark ? const Color(0xFF1E293B) : Colors.white,
           borderRadius: BorderRadius.circular(8),
@@ -627,11 +755,15 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 14, color: const Color(0xFF94A3B8)),
-            const SizedBox(width: 4),
+            Icon(icon, size: dense ? 13 : 14, color: const Color(0xFF94A3B8)),
+            SizedBox(width: dense ? 3 : 4),
             Text(
               label,
-              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xFF94A3B8)),
+              style: TextStyle(
+                fontSize: dense ? 11.5 : 12,
+                fontWeight: FontWeight.w600,
+                color: const Color(0xFF94A3B8),
+              ),
             ),
           ],
         ),

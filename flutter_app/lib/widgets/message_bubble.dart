@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
@@ -586,6 +587,10 @@ class MessageBubble extends StatelessWidget {
     final isUser = message.role == MessageRole.user;
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
+    // 2026-12-30：电脑端整条气泡外层套 SelectionArea（见本方法末尾），鼠标可跨段拖动选中
+    // 用户文字 / Markdown 正文 / 表格；手机端保持原来的长按菜单，不改变手势。
+    final isDesktopPlatform =
+        !kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
     // 2026-12-30：气泡只订阅真正影响自己外观的字段。以前 watch 整个 SettingsProvider，
     // 后台刷新在线状态等任何 notify 都会把全部可见气泡重建一遍。
     final bubbleSettings = context.select<SettingsProvider,
@@ -640,7 +645,7 @@ class MessageBubble extends StatelessWidget {
 
     Offset? tapPosition;
 
-    return Padding(
+    final Widget bubbleWidget = Padding(
       // 分组间距：同一发送者的连续消息贴紧，换人时留出更明显的间隔
       padding: EdgeInsets.fromLTRB(16, groupedWithPrev ? 2 : 8, 16, 4),
       child: Column(
@@ -919,7 +924,7 @@ class MessageBubble extends StatelessWidget {
                           message.content,
                           style: TextStyle(
                             color: Colors.white,
-                          fontSize: bubbleSettings.fontSize,
+                            fontSize: bubbleSettings.fontSize,
                             height: 1.5,
                           ),
                         )
@@ -941,7 +946,10 @@ class MessageBubble extends StatelessWidget {
                         // 气泡底色：折起来时底部渐隐要盖在它上面
                         fadeColor: isDark ? const Color(0xFF1E293B) : Colors.white,
                         builders: {
-                          'pre': _CodeBlockBuilder(isDark: isDark),
+                          'pre': _CodeBlockBuilder(
+                            isDark: isDark,
+                            plainText: isDesktopPlatform,
+                          ),
                           'table': _ScrollableTableBuilder(
                             isDark: isDark,
                             fontSize: bubbleSettings.fontSize,
@@ -1029,6 +1037,10 @@ class MessageBubble extends StatelessWidget {
         ],
       ),
     );
+    // 2026-12-30：桌面端整条气泡包一层 SelectionArea，鼠标可从第一段拖到下一段，
+    // 也能选中表格里的文字（MarkdownBody 自己的 selectable 只能单段选）。
+    if (!isDesktopPlatform) return bubbleWidget;
+    return SelectionArea(child: bubbleWidget);
   }
 
   /// 头像（从原来的内联写法抽出来，好和名字并排）。
@@ -1419,21 +1431,33 @@ class _CollapsibleMarkdownBodyState extends State<_CollapsibleMarkdownBody>
 ///
 /// 以前走默认渲染：长命令会被硬换行折断，也没法直接复制。
 class _CodeBlockBuilder extends MarkdownElementBuilder {
-  _CodeBlockBuilder({required this.isDark});
+  _CodeBlockBuilder({required this.isDark, this.plainText = false});
 
   final bool isDark;
+  /// 桌面端整条气泡由 SelectionArea 接管选区；这里用普通 Text，
+  /// 避免内嵌 SelectableText 与 SelectionArea 各自维护选区。
+  final bool plainText;
 
   @override
   Widget? visitElementAfter(md.Element element, TextStyle? preferredStyle) {
-    return _CodeBlockView(code: element.textContent.trimRight(), isDark: isDark);
+    return _CodeBlockView(
+      code: element.textContent.trimRight(),
+      isDark: isDark,
+      plainText: plainText,
+    );
   }
 }
 
 class _CodeBlockView extends StatelessWidget {
-  const _CodeBlockView({required this.code, required this.isDark});
+  const _CodeBlockView({
+    required this.code,
+    required this.isDark,
+    this.plainText = false,
+  });
 
   final String code;
   final bool isDark;
+  final bool plainText;
 
   @override
   Widget build(BuildContext context) {
@@ -1480,14 +1504,18 @@ class _CodeBlockView extends StatelessWidget {
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
-            child: SelectableText(
-              code,
-              style: TextStyle(
-                fontFamily: 'monospace',
-                fontSize: 12.5,
-                height: 1.45,
-                color: isDark ? const Color(0xFFE2E8F0) : const Color(0xFF0F172A),
-              ),
+            child: Builder(
+              builder: (_) {
+                final style = TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 12.5,
+                  height: 1.45,
+                  color: isDark ? const Color(0xFFE2E8F0) : const Color(0xFF0F172A),
+                );
+                return plainText
+                    ? Text(code, style: style)
+                    : SelectableText(code, style: style);
+              },
             ),
           ),
         ],

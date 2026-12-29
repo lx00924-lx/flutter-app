@@ -297,6 +297,34 @@ void main() {
     expect(isFileTransferSessionId(null), isFalse);
   });
 
+  test('文本 / 图片消息带发送设备来源，且不被误判为文件卡片', () {
+    final t = buildFileTransferTextMessage(
+      '来自电脑',
+      messageId: 'src-text',
+      sourceDevice: 'Windows-ASUS',
+    );
+    expect(t.fileTransfer, {'sourceDevice': 'Windows-ASUS'});
+    expect(parseFileTransferMeta(t), isNull);
+    expect(fileTransferMessageSourceDevice(t), 'Windows-ASUS');
+
+    final img = buildFileTransferImageMessage(
+      ['data:image/png;base64,AAA'],
+      messageId: 'src-img',
+      sourceDevice: 'Android-V60',
+    );
+    expect(img.fileTransfer, {'sourceDevice': 'Android-V60'});
+    expect(parseFileTransferMeta(img), isNull);
+    expect(fileTransferMessageSourceDevice(img), 'Android-V60');
+
+    expect(isFileTransferComputerSource('Windows-ASUS'), isTrue);
+    expect(isFileTransferComputerSource('macOS'), isTrue);
+    expect(isFileTransferComputerSource('Linux'), isTrue);
+    expect(isFileTransferComputerSource('Android-V60'), isFalse);
+    expect(isFileTransferComputerSource('iOS'), isFalse);
+    // 来源未知的旧消息默认按手机侧（右）显示。
+    expect(isFileTransferComputerSource(null), isFalse);
+  });
+
   group('file_transfer 会话保护（源码约定）', () {
     test('普通会话列表 / 清理入口过滤或保护 file_transfer', () {
       final storage = File('lib/services/storage_service.dart').readAsStringSync();

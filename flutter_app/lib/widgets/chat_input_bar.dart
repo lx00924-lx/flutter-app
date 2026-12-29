@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import '../models/agent_backend.dart';
 import '../models/chat_message.dart';
 import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
@@ -401,7 +402,11 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
     }
     sp.updateSettings(s);
 
-    final sessionId = s.targetSessionId.trim();
+    final chat = context.read<ChatProvider>();
+    final curId = chat.currentSession?.id ?? '';
+    final sessionId = AgentBackends.isAgentSession(curId)
+        ? AgentBackends.rawSessionId(curId)
+        : s.targetSessionId.trim();
     if (sessionId.isEmpty) {
       _slashToast('已保存，下一条消息生效（当前没有选中会话）');
       return;
@@ -1228,9 +1233,8 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              // 0. Agent 模式快捷栏：工作区 / 会话 / 思考深度 / 执行权限。
-              //    只在 Agent 模式打开时出现，关掉（左下角切回普通模式）即隐藏。
-              if (isAgentMode) const AgentQuickBar(),
+              // 0. 2026-12-30：Agent 快捷栏不再占输入框上方一整条 —— 只保留模型 / 思考深度 / 权限，
+              //    并入下面主输入框内部底部；工作区 / 会话 / 新建会话已有侧边栏入口，不再重复放。
               // 0.5 排队中的消息（生成中点「排队发送」后出现在这里，可逐条撤回）
               Consumer<ChatProvider>(
                 builder: (context, chat, _) {
@@ -1887,9 +1891,13 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
                           color: isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0),
                         ),
                       ),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.center,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
                           Expanded(
                             child: TextField(
                               controller: _controller,
@@ -2003,6 +2011,16 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
                                     ),
                                   ),
                           ),
+                            ],
+                          ),
+                          // 2026-12-30：Agent 模式只把「模型 / 思考深度 / 权限」三个下拉
+                          // 收进输入框内部底部（DSH 式 composer）；工作区 / 会话 / 新建会话
+                          // 已有侧边栏入口，这里不再重复放。普通会话不显示这一行。
+                          if (isAgentMode)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 6),
+                              child: const AgentQuickBar(compact: true),
+                            ),
                         ],
                       ),
                     ),
