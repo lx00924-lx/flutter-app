@@ -5260,7 +5260,8 @@ async def dsh_sync_fetch_events(harness_url: str, session_id: str, max_messages:
     }
     if before_seq is not None:
         req["beforeSeq"] = int(before_seq)
-    ok, val = await dsh_remote_rpc(harness_url, "session/events", {"request": req}, timeout=12.0)
+    # 久不用的旧会话可能已冷归档，DSH 需要从头解压/校验整条日志；12 秒在双核机器上容易超时。
+    ok, val = await dsh_remote_rpc(harness_url, "session/events", {"request": req}, timeout=25.0)
     if not ok or not isinstance(val, dict):
         return None
     return val
@@ -6475,36 +6476,56 @@ async def run_bridge_client(args):
                         if mtype == "dsh_fetch_history":
                             # App 点开某个 DSH 会话时的按需取历史：只回最近 limit 条，App 本地缓存；
                             # 中继只转发不落库。
-                            hist_task_id = msg.get("taskId")
-                            hist_sid = str(msg.get("sessionId") or "").strip()
-                            hist_url = msg.get("harnessUrl", args.harness_url)
-                            try:
-                                hist_limit = max(1, min(200, int(msg.get("limit") or 60)))
-                            except Exception:
-                                hist_limit = 60
-                            # 多取一点事件：助手若干步骤会合成一条过程消息，窗口太窄
-                            # 可能从一轮中间截断，看不出插话前后的完整气泡。
-                            hist_fetch_limit = max(200, min(1000, hist_limit * 2))
-                            hist_page = await dsh_sync_fetch_events(hist_url, hist_sid, hist_fetch_limit) if hist_sid else None
-                            if hist_page is None:
-                                await ws.send(json.dumps({
-                                    "type": "dsh_history_result",
-                                    "taskId": hist_task_id,
-                                    "sessionId": hist_sid,
-                                    "success": False,
-                                    "error": "电脑端读取这条 DSH 会话失败",
-                                    "messages": [],
-                                }))
-                            else:
-                                hist_msgs = dsh_sync_messages_from_events(hist_sid, dsh_sync_collect_records(hist_page))
-                                print(f"\033[96m[DSH同步] 按需取历史 {hist_sid[:20]}… → {len(hist_msgs)} 条（只回 App，不落中继）\033[0m")
-                                await ws.send(json.dumps({
-                                    "type": "dsh_history_result",
-                                    "taskId": hist_task_id,
-                                    "sessionId": hist_sid,
-                                    "success": True,
-                                    "messages": hist_msgs[-hist_limit:],
-                                }))
+                            # 2026-12-30：冷归档旧会话读取可能耗时十几秒，放到后台任务里跑，
+                            # 不要阻塞整条 WS 指令循环（否则期间新建会话/发消息/停止全被堵住）。
+                            async def _do_dsh_fetch_history(_ws=ws, _msg=dict(msg), _args=args):
+                                hist_task_id = _msg.get("taskId")
+                                hist_sid = str(_msg.get("sessionId") or "").strip()
+                                hist_url = _msg.get("harnessUrl", _args.harness_url)
+                                try:
+                                    hist_limit = max(1, min(200, int(_msg.get("limit") or 60)))
+                                except Exception:
+                                    hist_limit = 60
+                                # 多取一点事件：助手若干步骤会合成一条过程消息，窗口太窄
+                                # 可能从一轮中间截断，看不出插话前后的完整气泡。
+                                hist_fetch_limit = max(200, min(1000, hist_limit * 2))
+                                try:
+                                    hist_page = await dsh_sync_fetch_events(hist_url, hist_sid, hist_fetch_limit) if hist_sid else None
+                                    if hist_page is None:
+                                        await _ws.send(json.dumps({
+                                            "type": "dsh_history_result",
+                                            "taskId": hist_task_id,
+                                            "sessionId": hist_sid,
+                                            "success": False,
+                                            "error": "电脑端读取这条 DSH 会话失败（可能超时或会话暂时不可读）",
+                                            "messages": [],
+                                        }))
+                                    else:
+                                        hist_msgs = dsh_sync_messages_from_events(hist_sid, dsh_sync_collect_records(hist_page))
+                                        print(f"\033[96m[DSH同步] 按需取历史 {hist_sid[:20]}… → {len(hist_msgs)} 条（只回 App，不落中继）\033[0m")
+                                        await _ws.send(json.dumps({
+                                            "type": "dsh_history_result",
+                                            "taskId": hist_task_id,
+                                            "sessionId": hist_sid,
+                                            "success": True,
+                                            "messages": hist_msgs[-hist_limit:],
+                                        }))
+                                except Exception as _hist_err:
+                                    logger.error(f"[DSH同步] 按需取历史异常: {_hist_err}")
+                                    try:
+                                        await _ws.send(json.dumps({
+                                            "type": "dsh_history_result",
+                                            "taskId": hist_task_id,
+                                            "sessionId": hist_sid,
+                                            "success": False,
+                                            "error": f"电脑端读取这条 DSH 会话失败：{_hist_err}",
+                                            "messages": [],
+                                        }))
+                                    except Exception:
+                                        pass
+                            _hist_task = asyncio.create_task(_do_dsh_fetch_history())
+                            RUNNING_WS_TASKS.add(_hist_task)
+                            _hist_task.add_done_callback(RUNNING_WS_TASKS.discard)
                             continue
 
                         if mtype == "dsh_queue_state":
@@ -6757,28 +6778,48 @@ async def run_bridge_client(args):
                             continue
 
                         if mtype == "create_session":
-                            create_task_id = msg.get("taskId")
-                            target_h_url = msg.get("harnessUrl", args.harness_url)
-                            target_workspace = (msg.get("workspace") or "").strip()
-                            title_text = msg.get("title")
-                            model_text = msg.get("model", args.harness_model)
-
-                            ok_create, new_sid, session_obj = await create_dsh_session_explicit(
-                                target_h_url, workspace=target_workspace, title=title_text, model=model_text
-                            )
-                            cur_workspaces, cur_sessions = await query_dsh_workspaces_and_sessions(target_h_url)
-
-                            await ws.send(json.dumps({
-                                "type": "create_session_result",
-                                "taskId": create_task_id,
-                                "token": token,
-                                "success": ok_create,
-                                "sessionId": new_sid,
-                                "session": session_obj,
-                                "error": str(session_obj.get("error") or "") if (not ok_create and isinstance(session_obj, dict)) else "",
-                                "workspaces": cur_workspaces,
-                                "sessions": cur_sessions
-                            }))
+                            # 2026-12-30：放到后台任务里执行，创建会话期间不堵 WS 指令循环。
+                            async def _do_create_session(_ws=ws, _msg=dict(msg), _args=args, _token=token):
+                                create_task_id = _msg.get("taskId")
+                                target_h_url = _msg.get("harnessUrl", _args.harness_url)
+                                target_workspace = (_msg.get("workspace") or "").strip()
+                                title_text = _msg.get("title")
+                                model_text = _msg.get("model", _args.harness_model)
+                                try:
+                                    ok_create, new_sid, session_obj = await create_dsh_session_explicit(
+                                        target_h_url, workspace=target_workspace, title=title_text, model=model_text
+                                    )
+                                    # 2026-12-30：不再在新建回包前同步跑旧版目录探测。
+                                    # DSH 0.3 的 session/list + 事件流会自动把新会话带进目录；
+                                    # 旧探测在 0.3 上白耗约 7 秒，会把中继超时顶爆，
+                                    # 还阻塞整条桥接 WS 指令循环。这里立刻回包，后台唤醒目录同步即可。
+                                    dsh_sync_request_wake()
+                                    await _ws.send(json.dumps({
+                                        "type": "create_session_result",
+                                        "taskId": create_task_id,
+                                        "token": _token,
+                                        "success": ok_create,
+                                        "sessionId": new_sid,
+                                        "session": session_obj,
+                                        "error": str(session_obj.get("error") or "") if (not ok_create and isinstance(session_obj, dict)) else "",
+                                    }))
+                                except Exception as _create_err:
+                                    logger.error(f"[create_session] 后台创建会话异常: {_create_err}")
+                                    try:
+                                        await _ws.send(json.dumps({
+                                            "type": "create_session_result",
+                                            "taskId": create_task_id,
+                                            "token": _token,
+                                            "success": False,
+                                            "sessionId": "",
+                                            "session": None,
+                                            "error": f"电脑端创建会话失败：{_create_err}",
+                                        }))
+                                    except Exception:
+                                        pass
+                            _create_ws_task = asyncio.create_task(_do_create_session())
+                            RUNNING_WS_TASKS.add(_create_ws_task)
+                            _create_ws_task.add_done_callback(RUNNING_WS_TASKS.discard)
                             continue
 
                         if mtype == "apply_session_permission":

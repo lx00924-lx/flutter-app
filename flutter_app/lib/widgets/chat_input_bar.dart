@@ -351,13 +351,11 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
         _slashToast('✅ 目标会话已切换');
         return;
       case 'new':
-        if (s.isHarnessOnline != true) {
-          _slashToast('电脑端桥接未在线，无法新建会话');
-          return;
-        }
-        final newId = await sp.createAgentSessionOnPc(workspace: s.targetWorkspace, title: arg);
+        // 2026-12-30：不靠可能滞后的本地在线标记拦截，直接请求并展示真实失败原因。
+        final result = await sp.createAgentSessionOnPcDetailed(workspace: s.targetWorkspace, title: arg);
+        final newId = result.sessionId;
         if (newId == null) {
-          _slashToast('新建会话失败：请确认电脑端 LxAI 在运行');
+          _slashToast('新建会话失败：${result.error ?? '未知原因'}');
           return;
         }
         s.targetSessionId = newId;

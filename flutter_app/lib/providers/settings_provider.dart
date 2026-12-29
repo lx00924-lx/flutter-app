@@ -1410,21 +1410,24 @@ class SettingsProvider extends ChangeNotifier {
           .toList() ??
       <Map<String, dynamic>>[];
 
-  /// 在电脑端新建一个会话，成功后刷新目录并返回新会话 id（失败返回 null）。
-  Future<String?> createAgentSessionOnPc({
+  /// 2026-12-30：新建会话的详细结果（成功带 sessionId，失败带真实原因）。
+  Future<({String? sessionId, String? error})> createAgentSessionOnPcDetailed({
     String workspace = '',
     String title = '',
     String model = '',
     bool refreshCatalog = true,
   }) async {
-    final sessionId = await SyncService.instance.createAgentSession(
+    final result = await SyncService.instance.createAgentSessionDetailed(
       token: _settings.harnessToken,
       userId: _settings.loginAccount,
       workspace: workspace.trim(),
       title: title.trim(),
       model: model.trim(),
     );
-    if (sessionId == null || sessionId.isEmpty) return null;
+    final sessionId = result.sessionId;
+    if (sessionId == null || sessionId.isEmpty) {
+      return (sessionId: null, error: result.error ?? '新建会话失败');
+    }
     if (refreshCatalog) {
       await refreshAgentCatalog();
     } else {
@@ -1432,7 +1435,23 @@ class SettingsProvider extends ChangeNotifier {
       // 后台刷即可，避免点「＋」后卡在等待两次网络往返上。
       unawaited(refreshAgentCatalog());
     }
-    return sessionId;
+    return (sessionId: sessionId, error: null);
+  }
+
+  /// 在电脑端新建一个会话，成功后刷新目录并返回新会话 id（失败返回 null）。
+  Future<String?> createAgentSessionOnPc({
+    String workspace = '',
+    String title = '',
+    String model = '',
+    bool refreshCatalog = true,
+  }) async {
+    final result = await createAgentSessionOnPcDetailed(
+      workspace: workspace,
+      title: title,
+      model: model,
+      refreshCatalog: refreshCatalog,
+    );
+    return result.sessionId;
   }
 
   /// 从云端拉取配置并合并

@@ -2565,7 +2565,8 @@ class SyncService {
   /// 服务端经中继把 create_session 转发给桥接脚本，桥接再调用本地宿主创建；
   /// 失败（电脑端离线、宿主不可达）返回 null —— 调用方据此保留原选择并提示，
   /// 而不是伪造一个本地 id 发出去（那正是"发消息必然失败"的根源之一）。
-  Future<String?> createAgentSession({
+  /// 2026-12-30：把真实失败原因一并返回，界面不再把所有失败都写成“桥接不在线”。
+  Future<({String? sessionId, String? error})> createAgentSessionDetailed({
     required String token,
     String userId = '',
     String workspace = '',
@@ -2573,7 +2574,9 @@ class SyncService {
     String model = '',
   }) async {
     final cleanToken = token.trim();
-    if (cleanToken.isEmpty) return null;
+    if (cleanToken.isEmpty) {
+      return (sessionId: null, error: '还没有配置电脑端桥接 Token');
+    }
     // E2E（§8 #14）：create_session 指令。
     E2eSignedCommand signed;
     try {
@@ -2585,10 +2588,10 @@ class SyncService {
       });
     } on E2eException catch (e) {
       debugPrint('[SyncService] createAgentSession 签名失败: ${e.code} ${e.message}');
-      return null;
+      return (sessionId: null, error: '指令签名失败：${e.message}');
     } catch (e) {
       debugPrint('[SyncService] createAgentSession 签名异常: $e');
-      return null;
+      return (sessionId: null, error: '指令签名失败：$e');
     }
     try {
       final resp = await _dio.post(
@@ -2607,28 +2610,51 @@ class SyncService {
         final outcome = await E2eService.instance.verifyHttpBridgeResult(resp.data, signed.cmdId);
         if (!outcome.verified) {
           debugPrint('[SyncService] createAgentSession 响应验签失败: ${outcome.hasBridgeMsg ? outcome.error : "缺少 bridgeMsg"}');
-          return null;
+          return (
+            sessionId: null,
+            error: outcome.hasBridgeMsg ? outcome.error : '电脑端响应缺少签名，已拒绝采信',
+          );
         }
         final data = outcome.body!;
         if (data['success'] == false) {
           debugPrint('[SyncService] createAgentSession 被服务端拒绝: ${data['error']}');
-          return null;
+          final err = (data['error'] ?? '').toString().trim();
+          return (sessionId: null, error: err.isNotEmpty ? err : '电脑端未能创建会话');
         }
         final sid = data['sessionId']?.toString().trim();
         if (sid != null && sid.isNotEmpty && !sid.startsWith('session_')) {
-          return sid;
+          return (sessionId: sid, error: null);
         }
         // 服务端在桥接离线时会回退造一个 session_xxx 假 id，这里拒绝它
         debugPrint('[SyncService] createAgentSession：服务端未返回真实会话 id（$sid）');
-        return null;
+        return (sessionId: null, error: '服务端未返回真实会话 id');
       }
+      return (sessionId: null, error: '新建会话失败（HTTP ${resp.statusCode}）');
     } on DioException catch (e) {
       final msg = await _e2eErrorText(e.response?.data, signed.cmdId, fallback: '新建会话失败');
       debugPrint('[SyncService] createAgentSession 被拒绝: $msg (status=${e.response?.statusCode})');
+      return (sessionId: null, error: msg);
     } catch (e) {
       debugPrint('[SyncService] createAgentSession error: $e');
+      return (sessionId: null, error: '新建会话失败：$e');
     }
-    return null;
+  }
+
+  Future<String?> createAgentSession({
+    required String token,
+    String userId = '',
+    String workspace = '',
+    String title = '',
+    String model = '',
+  }) async {
+    final res = await createAgentSessionDetailed(
+      token: token,
+      userId: userId,
+      workspace: workspace,
+      title: title,
+      model: model,
+    );
+    return res.sessionId;
   }
 
   // ==================== DSH 镜像会话：按需取历史 / 归档（2026-12-23） ====================

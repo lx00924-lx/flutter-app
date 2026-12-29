@@ -234,21 +234,20 @@ class _AgentQuickBarState extends State<AgentQuickBar> {
   /// 「新建会话」：先问名字，再在电脑端建一个并选中，之后消息都发进它。
   Future<void> _createSession() async {
     final sp = context.read<SettingsProvider>();
-    if (sp.settings.isHarnessOnline != true) {
-      _toast('电脑端桥接未在线，无法新建会话', isError: true);
-      return;
-    }
+    // 2026-12-30：不再用本地缓存的 isHarnessOnline 硬拦（可能滞后），
+    // 直接请求中继，真连不上时用服务端返回的真实原因提示。
     final title = await _promptSessionName();
     if (title == null || !mounted) return; // 用户取消
     setState(() => _isCreatingSession = true);
     try {
-      final newId = await sp.createAgentSessionOnPc(
+      final result = await sp.createAgentSessionOnPcDetailed(
         workspace: sp.settings.targetWorkspace,
         title: title,
       );
+      final newId = result.sessionId;
       if (!mounted) return;
       if (newId == null) {
-        _toast('新建会话失败：请确认电脑端 LxAI 在运行', isError: true);
+        _toast('新建会话失败：${result.error ?? '未知原因'}', isError: true);
         return;
       }
       sp.settings.targetSessionId = newId;

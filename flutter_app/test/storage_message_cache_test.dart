@@ -76,9 +76,10 @@ void main() {
     expect(storage.getMessagesForSession('s2').map((m) => m.id), ['c']);
   });
 
-  test('LRU 淘汰：超过 4 个会话后最久未读的重新从磁盘解析', () async {
+  test('LRU 淘汰：超过 24 个会话后最久未读的重新从磁盘解析', () async {
     final base = DateTime(2026, 12, 28, 11);
-    for (final sid in ['a', 'b', 'c', 'd', 'e']) {
+    final ids = List<String>.generate(25, (i) => 's$i');
+    for (final sid in ids) {
       await storage.saveMessage(ChatMessage(
         id: 'm_$sid',
         sessionId: sid,
@@ -88,18 +89,18 @@ void main() {
       ));
     }
 
-    final aFirst = storage.getMessagesForSession('a').single;
-    for (final sid in ['b', 'c', 'd', 'e']) {
+    final aFirst = storage.getMessagesForSession(ids.first).single;
+    for (final sid in ids.skip(1)) {
       storage.getMessagesForSession(sid);
     }
-    // a 是最久未读，读 e 时已被淘汰：再读 a 必须重新 fromMap（新对象）
-    final aSecond = storage.getMessagesForSession('a').single;
+    // s0 是最久未读，读最后一个会话时已被淘汰：再读必须重新 fromMap（新对象）
+    final aSecond = storage.getMessagesForSession(ids.first).single;
     expect(identical(aFirst, aSecond), isFalse);
-    // 刚读过的 a 在缓存里：再读命中同一对象
-    final aThird = storage.getMessagesForSession('a').single;
+    // 刚读过的 s0 在缓存里：再读命中同一对象
+    final aThird = storage.getMessagesForSession(ids.first).single;
     expect(identical(aSecond, aThird), isTrue);
 
     // 计数优先走缓存
-    expect(storage.getMessageCountForSession('a'), 1);
+    expect(storage.getMessageCountForSession(ids.first), 1);
   });
 }

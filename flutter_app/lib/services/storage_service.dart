@@ -22,14 +22,20 @@ class StorageService {
   /// `ChatMessage.fromMap`（DSH 过程消息的 timeline 很大）。切会话、新建会话、
   /// 定时同步会连续读同一个会话好几次，在 UI isolate 上重复解析就是用户看到的卡顿。
   /// 写入 / 删除路径同步维护缓存，保证读到的与落盘一致。
-  static const int _messageCacheLimit = 4;
+  // 2026-12-30：4 个名额太少，来回切几个会话就会退化成全表解析；扩到 24 个。
+  static const int _messageCacheLimit = 24;
   final Map<String, List<ChatMessage>> _messageCache = <String, List<ChatMessage>>{};
 
   void _cacheSessionMessages(String sessionId, List<ChatMessage> messages) {
     _messageCache.remove(sessionId);
     _messageCache[sessionId] = messages;
     while (_messageCache.length > _messageCacheLimit) {
-      _messageCache.remove(_messageCache.keys.first);
+      // 文件互传会话每次开抽屉都会被读一次，不能让它把正常聊天会话的缓存挤掉。
+      final evictKey = _messageCache.keys.firstWhere(
+        (id) => id != kFileTransferSessionId,
+        orElse: () => _messageCache.keys.first,
+      );
+      _messageCache.remove(evictKey);
     }
   }
 
@@ -267,6 +273,24 @@ class StorageService {
       await box.put(message.id, map);
     } catch (_) {
       // 写盘失败：缓存里先反映出来的“成功”状态不能留着，清掉让下次读取回源
+      _messageCache.clear();
+      rethrow;
+    }
+  }
+
+  /// 批量保存消息：一次 Hive putAll + 逐个维护内存缓存，失败同样清缓存回源。
+  Future<void> saveMessagesBatch(List<ChatMessage> messages) async {
+    if (messages.isEmpty) return;
+    final box = _messagesBox;
+    if (box == null) return;
+    final batch = <String, dynamic>{};
+    for (final message in messages) {
+      batch[message.id] = message.toMap();
+      _applyMessageToCache(message);
+    }
+    try {
+      await box.putAll(batch);
+    } catch (_) {
       _messageCache.clear();
       rethrow;
     }

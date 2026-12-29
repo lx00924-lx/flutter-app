@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:provider/provider.dart';
 import '../models/agent_backend.dart';
+import '../models/app_settings.dart';
 import '../models/chat_message.dart';
 import '../models/chat_session.dart';
 import '../providers/chat_provider.dart';
@@ -50,6 +51,8 @@ class _ChatScreenState extends State<ChatScreen> {
   String? _lastSessionId;
   bool _userScrolledUp = false;
   bool _isUserInteracting = false;
+  /// 程序化跳底/校正期间为 true：滚动监听不要把它误判成「用户上滑」再 setState。
+  bool _isProgrammaticScroll = false;
 
   /// QQ 式消息分页：进入会话先只渲染最近这么多条消息，滑到顶后继续下拉
   /// （或点顶部提示）再按页把更早的历史放进渲染窗口。
@@ -139,6 +142,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _onScroll() {
+    if (_isProgrammaticScroll) return;
     if (!_scrollController.hasClients) return;
     final maxScroll = _scrollController.position.maxScrollExtent;
     final currentScroll = _scrollController.offset;
@@ -207,7 +211,14 @@ class _ChatScreenState extends State<ChatScreen> {
           curve: Curves.easeOut,
         );
       } else {
-        _scrollController.jumpTo(maxScroll);
+        // jumpTo 会同步触发滚动监听：期间用标记屏蔽 _onScroll 的 setState，
+        // 避免换会话校正时一秒内反复重建整个聊天页。
+        _isProgrammaticScroll = true;
+        try {
+          _scrollController.jumpTo(maxScroll);
+        } finally {
+          _isProgrammaticScroll = false;
+        }
       }
     });
   }
@@ -232,7 +243,7 @@ class _ChatScreenState extends State<ChatScreen> {
       void settle(int attempt) {
         // 被更新的一轮顶掉了 / 页面没了 → 静默退出
         if (!mounted || generation != _settleGeneration) return;
-        if (attempt > 8) {
+        if (attempt > 3) {
           // 收尾：确实已经在底部了，把假的上翻状态清掉
           if (_userScrolledUp) {
             setState(() => _userScrolledUp = false);
@@ -824,9 +835,9 @@ class _ChatScreenState extends State<ChatScreen> {
                         FocusManager.instance.primaryFocus?.unfocus();
                         Navigator.pop(context);
                         final created = await chat.createDshSessionInWorkspace(wsKey);
-                        if (created == null) {
+                        if (created.session == null) {
                           messenger.showSnackBar(
-                            const SnackBar(content: Text('新建会话失败：电脑端桥接可能不在线')),
+                            SnackBar(content: Text('新建会话失败：${created.error ?? '未知原因'}')),
                           );
                         }
                       }),
@@ -918,6 +929,135 @@ class _ChatScreenState extends State<ChatScreen> {
       // 面板关掉了：原来键盘开着就还给它，原来没开就什么都不做
       _restoreImeState();
     });
+  }
+
+  /// 消息为空时的占位：普通会话显示欢迎页；DSH 镜像会话区分
+  /// 「正在从电脑端读取 / 读取失败可重试 / 确实没有消息」，不再把失败静默画成空白欢迎页。
+  Widget _buildEmptyChatView(
+    BuildContext context,
+    ChatProvider chat,
+    AppSettings settings,
+    bool isDark,
+  ) {
+    final sid = chat.currentSession?.id;
+    if (AgentBackends.isAgentSession(sid ?? '')) {
+      final loading = chat.isDshHistoryLoading(sid);
+      final error = chat.dshHistoryErrorFor(sid);
+      final loaded = chat.isDshHistoryLoaded(sid);
+      final muted = isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
+      if (error != null && !loading) {
+        return Center(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 32),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.cloud_off_outlined, size: 42, color: muted),
+                const SizedBox(height: 12),
+                const Text('读取聊天记录失败', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 8),
+                Text(
+                  error,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 13, color: muted, height: 1.4),
+                ),
+                const SizedBox(height: 16),
+                OutlinedButton.icon(
+                  onPressed: () => chat.retryCurrentDshMirrorHistory(),
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: const Text('重试'),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+      if (loading) {
+        return Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const SizedBox(
+                width: 28,
+                height: 28,
+                child: CircularProgressIndicator(strokeWidth: 2.6),
+              ),
+              const SizedBox(height: 14),
+              Text('正在从电脑端读取聊天记录…', style: TextStyle(fontSize: 14, color: muted)),
+            ],
+          ),
+        );
+      }
+      if (!loaded) {
+        // 例如另一条会话正在生成时，历史拉取会被暂缓；不能一直转圈假装在加载。
+        return Center(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 32),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.history_toggle_off, size: 40, color: muted),
+                const SizedBox(height: 12),
+                Text('暂时没有读取到聊天记录', style: TextStyle(fontSize: 15, color: muted)),
+                const SizedBox(height: 6),
+                Text(
+                  '生成任务进行中或电脑端暂时忙碌时会先跳过，稍后会自动重试。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12.5, color: muted, height: 1.4),
+                ),
+                const SizedBox(height: 14),
+                OutlinedButton.icon(
+                  onPressed: () => chat.retryCurrentDshMirrorHistory(),
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: const Text('重试'),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+      return Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(Icons.chat_bubble_outline, size: 40, color: muted),
+            const SizedBox(height: 12),
+            Text('这条会话还没有消息', style: TextStyle(fontSize: 15, color: muted)),
+          ],
+        ),
+      );
+    }
+    return Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Container(
+            width: 64,
+            height: 64,
+            decoration: BoxDecoration(
+              gradient: const LinearGradient(
+                colors: [Color(0xFF0284C7), Color(0xFF2563EB)],
+              ),
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: const Icon(Icons.auto_awesome, color: Colors.white, size: 36),
+          ),
+          const SizedBox(height: 16),
+          Text(
+            '随时向 ${settings.aiName.isNotEmpty ? settings.aiName : 'AI'} 提问',
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '原生 Flutter 驱动 · 支持超长思考链 · 毫秒级流式响应',
+            style: TextStyle(
+              color: isDark ? const Color(0xFF64748B) : const Color(0xFF94A3B8),
+              fontSize: 13,
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -1149,37 +1289,7 @@ class _ChatScreenState extends State<ChatScreen> {
               children: [
                 Expanded(
                   child: chat.messages.isEmpty
-                      ? Center(
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Container(
-                                width: 64,
-                                height: 64,
-                                decoration: BoxDecoration(
-                                  gradient: const LinearGradient(
-                                    colors: [Color(0xFF0284C7), Color(0xFF2563EB)],
-                                  ),
-                                  borderRadius: BorderRadius.circular(20),
-                                ),
-                                child: const Icon(Icons.auto_awesome, color: Colors.white, size: 36),
-                              ),
-                              const SizedBox(height: 16),
-                              Text(
-                                '随时向 ${settings.aiName.isNotEmpty ? settings.aiName : 'AI'} 提问',
-                                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                '原生 Flutter 驱动 · 支持超长思考链 · 毫秒级流式响应',
-                                style: TextStyle(
-                                  color: isDark ? const Color(0xFF64748B) : const Color(0xFF94A3B8),
-                                  fontSize: 13,
-                                ),
-                              ),
-                            ],
-                          ),
-                        )
+                      ? _buildEmptyChatView(context, chat, settings, isDark)
                       : NotificationListener<ScrollNotification>(
                           onNotification: (notification) {
                             if (notification is ScrollStartNotification) {
@@ -1208,20 +1318,8 @@ class _ChatScreenState extends State<ChatScreen> {
                               }
                             } else if (notification is ScrollUpdateNotification) {
                               final metrics = notification.metrics;
-                              final distFromBottom = metrics.maxScrollExtent - metrics.pixels;
-                              if (distFromBottom > 30) {
-                                if (!_userScrolledUp) {
-                                  setState(() {
-                                    _userScrolledUp = true;
-                                  });
-                                }
-                              } else if (distFromBottom <= 10) {
-                                if (_userScrolledUp) {
-                                  setState(() {
-                                    _userScrolledUp = false;
-                                  });
-                                }
-                              }
+                              // 2026-12-30：滚动位置→_userScrolledUp 只由 _onScroll 一处维护，
+                              // 这里不再重复 setState（两套监听互相打架会把整页反复重建）。
                               // iOS 回弹把 pixels 拉成负数时同样按阈值提示，
                               // 松手后加载（Android 的 clamping 走上面的 OverscrollNotification）。
                               if (hasOlderMessages &&
@@ -1232,13 +1330,6 @@ class _ChatScreenState extends State<ChatScreen> {
                               }
                             } else if (notification is ScrollEndNotification) {
                               _isUserInteracting = false;
-                              final metrics = notification.metrics;
-                              final distFromBottom = metrics.maxScrollExtent - metrics.pixels;
-                              if (distFromBottom <= 15 && _userScrolledUp) {
-                                setState(() {
-                                  _userScrolledUp = false;
-                                });
-                              }
                               final shouldLoadOlder = _releaseToLoadOlder;
                               _releaseToLoadOlder = false;
                               _topPullDistance = 0;

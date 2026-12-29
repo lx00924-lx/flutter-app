@@ -9847,10 +9847,14 @@ if %errorlevel% neq 0 (
         const createPromise = new Promise<any>((resolve) => {
           // 超时不再伪造会话 id：假 id 拿回去发消息必然失败，
           // 不如如实告诉用户"创建没成功，请稍后再试"。
+          // 2026-12-30：桥接创建时还要做 workspace/create + session/create 两次本地 RPC，
+          // 旧版 8 秒在慢机器上会被误判成「桥接不在线」；放宽到 20 秒。
           const timeout = setTimeout(() => {
             agent.ws?.off("message", listener);
-            resolve({ type: "create_session_result", success: false, error: "电脑端创建会话超时（8 秒）" });
-          }, 8000);
+            // ⚠️ 中继自己合成的超时占位不要带 type：e2eBridgeError 见到 type 会当成桥接回包，
+            // 因缺少 e2e 签名而误判成 426「桥接版本过旧」。不带 type 才会按普通 502 透出真实超时。
+            resolve({ success: false, error: "电脑端创建会话超时（20 秒）" });
+          }, 20000);
 
           const listener = (raw: any) => {
             try {
@@ -10000,9 +10004,9 @@ if %errorlevel% neq 0 (
         return res.status(403).json({ error: "Token 未绑定任何账号" });
       }
       const incomingSessions: any[] = Array.isArray(req.body?.sessions) ? req.body.sessions : [];
-      // full=true：桥接发来的是电脑端此刻完整的 DSH 会话目录，中继里缺席的 dsh: 会话要一起清掉
-      // （电脑端删掉的会话在 App 里也跟着消失）。目录之外的普通对话一条都不动。
-      const full = req.body?.full === true;
+      // full=true：桥接发来的是电脑端此刻的 DSH 会话目录。2026-12-30 起这里只做新增/更新，
+      // **不再把缺席的 dsh: 会话当成已删除**：DSH 0.3 没有远程删会话的 RPC，旧会话休眠/冷归档
+      // 或某次列表不完整都可能缺席，误删会连带清掉手机本地唯一的历史缓存。目录之外的普通对话不动。
       const DSH_SESSION_PREFIX = "dsh:";
       const toIso = (v: any, fallbackMs: number): string => {
         if (typeof v === "number" && Number.isFinite(v)) return new Date(v).toISOString();
@@ -10042,17 +10046,8 @@ if %errorlevel% neq 0 (
           }
           const inc = incomingById.get(prevId);
           if (!inc) {
-            if (full) {
-              // 刚由 App「在工作区新建会话」推进来的空会话可能赶在桥接下一轮目录之前到达：
-              // 15 秒内的新行先不按「电脑端已删」清掉，给目录同步追上它的时间。
-              const prevMs = Date.parse(String(prev.updatedAt || "")) || 0;
-              if (Date.now() - prevMs < 15000) {
-                next.push(prev);
-                continue;
-              }
-              removedIds.push(prevId);
-              continue;
-            }
+            // 2026-12-30：缺席不等于删除（见上方 full 的说明）。保留本地目录行，
+            // 等它重新出现在 DSH 目录里时再对齐标题/工作区/归档状态。
             next.push(prev);
             continue;
           }
@@ -10100,10 +10095,8 @@ if %errorlevel% neq 0 (
       if (addedSessions || updatedSessions) {
         io.to(`user_${ownerUserId}`).emit("sessions_updated", { userId: ownerUserId });
       }
-      // 电脑端删掉的 DSH 会话：对每一条发明确的删除指令（App 收到后只删本地缓存的那份）。
-      for (const removedId of removedIds) {
-        io.to(`user_${ownerUserId}`).emit("session_deleted", { userId: ownerUserId, sessionId: removedId });
-      }
+      // 2026-12-30：DSH 目录对账不再广播 session_deleted（缺席不当作删除，理由见上方 full 说明）。
+      // removedIds 保留为空数组，只为兼容下面的响应字段和旧调用方。
       res.json({ success: true, addedSessions, updatedSessions, removedSessions: removedIds.length });
     } catch (err: any) {
       console.error("[DSH Import] 失败:", err?.message ?? err);
@@ -10243,8 +10236,9 @@ if %errorlevel% neq 0 (
       const result = await new Promise<any>((resolve) => {
         const timer = setTimeout(() => {
           ws.off("message", listener);
+          // 2026-12-30：冷归档/长历史会话需要从头解压校验，15 秒在双核机器上容易超时；放宽到 30 秒。
           resolve({ success: false, error: "电脑端读取会话超时" });
-        }, 15000);
+        }, 30000);
         const listener = (raw: any) => {
           try {
             const msg = JSON.parse(raw.toString());

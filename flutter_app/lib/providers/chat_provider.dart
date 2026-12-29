@@ -2417,24 +2417,60 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   // · 打开 / 回到前台 / 定时对账时 → refreshCurrentDshMirrorHistory() 向电脑端要最近若干条，合并进本地缓存；
   // · 电脑端有新消息 → 推送事件 dsh_messages 直接带消息体过来，落本地缓存；
   // · 两边重复的同一条：dsh id 相同直接跳过；本机发出去还没带回 dsh id 的那条按「角色 + 时间就近」认领。
-  bool _dshHistoryFetching = false;
-  DateTime _dshHistoryFetchedAt = DateTime.fromMillisecondsSinceEpoch(0);
+  // 2026-12-30：按会话记录拉取状态与时间，避免全局单飞/全局节流在快速切会话时
+  // 把新会话的请求吞掉，也避免每次切回刚拉过的会话都重复打一次电脑端。
+  final Set<String> _dshHistoryLoading = <String>{};
+  final Set<String> _dshHistoryLoaded = <String>{};
+  final Map<String, DateTime> _dshHistoryFetchedAt = <String, DateTime>{};
+  final Map<String, String> _dshHistoryErrors = <String, String>{};
+
+  bool isDshHistoryLoading(String? sessionId) =>
+      sessionId != null && _dshHistoryLoading.contains(sessionId);
+
+  bool isDshHistoryLoaded(String? sessionId) =>
+      sessionId != null && _dshHistoryLoaded.contains(sessionId);
+
+  String? dshHistoryErrorFor(String? sessionId) =>
+      sessionId == null ? null : _dshHistoryErrors[sessionId];
+
+  /// 失败后由界面「重试」按钮调用：清掉该会话的节流/错误再立刻拉一次。
+  Future<void> retryCurrentDshMirrorHistory() async {
+    final sid = _currentSession?.id;
+    if (!_isDshMirrorSession(sid)) return;
+    _dshHistoryFetchedAt.remove(sid);
+    _dshHistoryErrors.remove(sid);
+    await refreshCurrentDshMirrorHistory(force: true);
+  }
 
   /// 向电脑端按需取当前 DSH 镜像会话的最近消息并合并进本地缓存。
   Future<void> refreshCurrentDshMirrorHistory({bool force = false}) async {
     final curId = _currentSession?.id;
     if (!_isDshMirrorSession(curId)) return;
     if (!AgentBackends.supports(curId, (c) => c.history)) return;
-    if (_isGenerating || _dshHistoryFetching) return;
+    if (_isGenerating || _dshHistoryLoading.contains(curId)) return;
     final now = DateTime.now();
-    if (!force && now.difference(_dshHistoryFetchedAt).inSeconds < 5) return;
+    final lastAttempt = _dshHistoryFetchedAt[curId];
+    final hasLocal = _storage.getMessageCountForSession(curId!) > 0;
+    // 普通刷新（切会话 / 定时对账）走节流：有本地缓存时隔 15 秒，本地为空时隔 5 秒。
+    // force=true 表示「刚跑完 / 断流取回 / 回前台 / 手动重试」这类必须立刻取回的时机，真正跳过节流。
+    final minGapSeconds = hasLocal ? 15 : 5;
+    if (!force &&
+        lastAttempt != null &&
+        now.difference(lastAttempt).inSeconds < minGapSeconds) {
+      return;
+    }
     final token = settingsProvider.settings.harnessToken.trim();
-    if (token.isEmpty) return;
-    // 先清掉历史遗留的「本机临时 UUID 消息 + DSH 历史副本」重复用户气泡，
-    // 再向电脑端取最新历史（2026-12-24：V60 上看到同一条用户消息出现两次）。
-    await _dedupeDshMirrorMessages(curId!);
-    _dshHistoryFetching = true;
-    _dshHistoryFetchedAt = now;
+    // 本地已有缓存消息时，加载/失败状态不改变界面展示，不必每次拉取都触发整页重建。
+    final showLoadingState = !hasLocal;
+    if (token.isEmpty) {
+      _dshHistoryErrors[curId] = '还没有配置电脑端桥接 Token';
+      if (showLoadingState && !_isDisposed) notifyListeners();
+      return;
+    }
+    _dshHistoryLoading.add(curId);
+    _dshHistoryErrors.remove(curId);
+    _dshHistoryFetchedAt[curId] = now;
+    if (showLoadingState && !_isDisposed) notifyListeners();
     try {
       final res = await SyncService.instance.fetchDshHistory(
         userId: settingsProvider.syncUserId,
@@ -2444,7 +2480,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
         backend: AgentBackends.backendOf(curId) ?? AgentBackends.dsh,
       );
       if (res['ok'] != true) {
-        debugPrint('[ChatProvider] 按需取 DSH 历史未成功: ${res['error']}');
+        final err = (res['error'] ?? '读取会话历史失败').toString();
+        _dshHistoryErrors[curId] = err;
+        debugPrint('[ChatProvider] 按需取 DSH 历史未成功: $err');
         return;
       }
       final incoming = <ChatMessage>[];
@@ -2461,10 +2499,17 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
           } catch (_) {}
         }
       }
-      if (incoming.isEmpty) return;
-      await _mergeDshHistoryMessages(curId, incoming);
+      _dshHistoryLoaded.add(curId);
+      _dshHistoryErrors.remove(curId);
+      if (incoming.isNotEmpty) {
+        await _mergeDshHistoryMessages(curId, incoming);
+      }
+    } catch (e) {
+      _dshHistoryErrors[curId] = '读取会话历史失败：$e';
+      debugPrint('[ChatProvider] 按需取 DSH 历史异常: $e');
     } finally {
-      _dshHistoryFetching = false;
+      _dshHistoryLoading.remove(curId);
+      if (showLoadingState && !_isDisposed) notifyListeners();
     }
     if (!_isDisposed && _currentSession?.id == curId) {
       unawaited(refreshDshMirrorQueueState());
@@ -2654,9 +2699,9 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
       toSave.add(m);
     }
     if (toSave.isEmpty && !changed) return false;
-    for (final m in toSave) {
-      await _storage.saveMessage(m);
-    }
+    // 2026-12-30：一次历史拉取可能带回上百条消息；逐条 await Hive put 会卡主线程，
+    // 改成一次 putAll 批量落盘，缓存同步维护后再统一通知一次。
+    await _storage.saveMessagesBatch(toSave);
     if (_isDisposed) return false;
     if (_currentSession?.id == sessionId && !_isGenerating) {
       _messages = _storage.getMessagesForSession(sessionId);
@@ -3248,22 +3293,25 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
   /// 再用 workspaceId 调 DSH session/create，这样才会挂进该工作区而不是掉进「未分组」）。
   /// 成功后立刻在本地插一条 `dsh:<新id>` 的镜像会话并选中 —— DSH 把刚建的空会话标成 blank，
   /// 目录同步不会带它，不手动插的话要等发了第一条消息才会冒出来。
-  Future<ChatSession?> createDshSessionInWorkspace(String workspace) async {
+  Future<({ChatSession? session, String? error})> createDshSessionInWorkspace(String workspace) async {
     final ws = workspace.trim();
     // 不在新建时给 DSH 写显式标题：显式 rename 会把标题钉死，DSH 之后就不会按首条消息
     // 自动生成标题了。本地先用 DSH 给空白会话显示的「新会话」，之后以目录同步来的标题为准。
     final title = '新会话';
-    final rawSid = await settingsProvider.createAgentSessionOnPc(
+    final created = await settingsProvider.createAgentSessionOnPcDetailed(
       workspace: ws,
       title: title,
       refreshCatalog: false,
     );
-    if (rawSid == null || rawSid.isEmpty) return null;
+    final rawSid = created.sessionId;
+    if (rawSid == null || rawSid.isEmpty) {
+      return (session: null, error: created.error ?? '新建会话失败');
+    }
     final appId = AgentBackends.sessionIdFor(AgentBackends.dsh, rawSid);
     final existing = _sessions.where((s) => s.id == appId).firstOrNull;
     if (existing != null) {
       selectSession(existing);
-      return existing;
+      return (session: existing, error: null);
     }
     final session = ChatSession(
       id: appId,
@@ -3278,7 +3326,7 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     _freshBlankDshIds.add(session.id);
     _sessions.insert(0, session);
     selectSession(session);
-    return session;
+    return (session: session, error: null);
   }
 
   /// 2026-12-23：App 上点「归档 / 取消归档」—— 经中继转发给电脑端 DSH 执行，成功才改本地。
@@ -3393,7 +3441,8 @@ class ChatProvider extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
     _prefetchMediaForCurrentSession();
     unawaited(refreshDshMirrorQueueState());
-    unawaited(refreshCurrentDshMirrorHistory(force: true));
+    // 切会话走普通节流：刚拉过的会话 15 秒内切回不重复打电脑端；真正跑完/断流补拉仍用 force:true。
+    unawaited(refreshCurrentDshMirrorHistory());
     _silentSyncFromServer();
     // 切回一个还有轮次在跑的会话时，把服务端挂着的选择框/授权重新拉回来
     // （切走时本地清过，不主动拉它不会自己回来，任务会一直卡着等回答）。

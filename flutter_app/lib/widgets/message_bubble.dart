@@ -586,8 +586,18 @@ class MessageBubble extends StatelessWidget {
     final isUser = message.role == MessageRole.user;
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    final settingsProvider = context.watch<SettingsProvider>();
-    final settings = settingsProvider.settings;
+    // 2026-12-30：气泡只订阅真正影响自己外观的字段。以前 watch 整个 SettingsProvider，
+    // 后台刷新在线状态等任何 notify 都会把全部可见气泡重建一遍。
+    final bubbleSettings = context.select<SettingsProvider,
+        ({double fontSize, String userName, String aiName, Uint8List? userAvatar, Uint8List? aiAvatar})>(
+      (sp) => (
+        fontSize: sp.settings.chatFontSize.toDouble(),
+        userName: sp.settings.userName,
+        aiName: sp.settings.aiName,
+        userAvatar: sp.userAvatarBytes,
+        aiAvatar: sp.aiAvatarBytes,
+      ),
+    );
     final chat = context.read<ChatProvider>();
 
     // 执行步骤：已完成的消息用自己那份记录；正在流式的用本轮实时收集的那份
@@ -607,8 +617,8 @@ class MessageBubble extends StatelessWidget {
         ? message.agentExecution!.timeline
         : liveTimeline;
 
-    final userAvatarBytes = settingsProvider.userAvatarBytes;
-    final aiAvatarBytes = settingsProvider.aiAvatarBytes;
+    final userAvatarBytes = bubbleSettings.userAvatar;
+    final aiAvatarBytes = bubbleSettings.aiAvatar;
 
     final hasImagesOnly = (message.attachments != null &&
         message.attachments!.isNotEmpty &&
@@ -651,14 +661,14 @@ class MessageBubble extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: isUser
                     ? [
-                        _buildSenderName(settingsProvider.settings.userName, isDark, isUser: true),
+                        _buildSenderName(bubbleSettings.userName, isDark, isUser: true),
                         const SizedBox(width: 8),
                         _buildAvatar(isUser, userAvatarBytes, aiAvatarBytes, isDark),
                       ]
                     : [
                         _buildAvatar(isUser, userAvatarBytes, aiAvatarBytes, isDark),
                         const SizedBox(width: 8),
-                        _buildSenderName(settingsProvider.settings.aiName, isDark, isUser: false),
+                        _buildSenderName(bubbleSettings.aiName, isDark, isUser: false),
                       ],
               ),
             ),
@@ -909,7 +919,7 @@ class MessageBubble extends StatelessWidget {
                           message.content,
                           style: TextStyle(
                             color: Colors.white,
-                            fontSize: settings.chatFontSize.toDouble(),
+                          fontSize: bubbleSettings.fontSize,
                             height: 1.5,
                           ),
                         )
@@ -934,37 +944,37 @@ class MessageBubble extends StatelessWidget {
                           'pre': _CodeBlockBuilder(isDark: isDark),
                           'table': _ScrollableTableBuilder(
                             isDark: isDark,
-                            fontSize: settings.chatFontSize.toDouble(),
+                            fontSize: bubbleSettings.fontSize,
                           ),
                         },
                         styleSheet: MarkdownStyleSheet(
                           p: TextStyle(
-                            fontSize: settings.chatFontSize.toDouble(),
+                            fontSize: bubbleSettings.fontSize,
                             height: 1.62,
                             color: isDark ? const Color(0xFFF1F5F9) : const Color(0xFF0F172A),
                           ),
                           // 标题层级：以前没配，全靠默认值 —— 手机上行距与正文不一致、
                           // 上下也不留白，长回答读起来"糊成一团"。
                           h1: TextStyle(
-                            fontSize: (settings.chatFontSize + 4).toDouble(),
+                            fontSize: bubbleSettings.fontSize + 4,
                             fontWeight: FontWeight.w700,
                             height: 1.4,
                             color: isDark ? const Color(0xFFF8FAFC) : const Color(0xFF0F172A),
                           ),
                           h2: TextStyle(
-                            fontSize: (settings.chatFontSize + 2).toDouble(),
+                            fontSize: bubbleSettings.fontSize + 2,
                             fontWeight: FontWeight.w700,
                             height: 1.4,
                             color: isDark ? const Color(0xFFF8FAFC) : const Color(0xFF0F172A),
                           ),
                           h3: TextStyle(
-                            fontSize: (settings.chatFontSize + 1).toDouble(),
+                            fontSize: bubbleSettings.fontSize + 1,
                             fontWeight: FontWeight.w600,
                             height: 1.4,
                             color: isDark ? const Color(0xFFF8FAFC) : const Color(0xFF0F172A),
                           ),
                           listBullet: TextStyle(
-                            fontSize: settings.chatFontSize.toDouble(),
+                            fontSize: bubbleSettings.fontSize,
                             height: 1.6,
                             color: isDark ? const Color(0xFFF1F5F9) : const Color(0xFF0F172A),
                           ),
@@ -989,7 +999,7 @@ class MessageBubble extends StatelessWidget {
                           code: TextStyle(
                             backgroundColor: isDark ? const Color(0xFF0F172A) : const Color(0xFFF1F5F9),
                             fontFamily: 'monospace',
-                            fontSize: (settings.chatFontSize - 2).toDouble().clamp(11, 24),
+                            fontSize: (bubbleSettings.fontSize - 2).clamp(11.0, 24.0),
                           ),
                           codeblockPadding: const EdgeInsets.all(10),
                           codeblockDecoration: BoxDecoration(
