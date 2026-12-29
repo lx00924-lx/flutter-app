@@ -429,6 +429,8 @@ class _ChatScreenState extends State<ChatScreen> {
 
   void _selectSessionFromDrawer(BuildContext context, ChatSession session) {
     FocusManager.instance.primaryFocus?.unfocus();
+    // 2026-12-30：切换会话不再自动弹出输入法 —— 抽屉打开时记下的输入框焦点不再恢复。
+    _imeNodeBeforePanel = null;
     if (_fileTransferMode) setState(() => _fileTransferMode = false);
     _pendingSessionSelection = session;
     Navigator.pop(context);
@@ -436,6 +438,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   void _selectFileTransferFromDrawer(BuildContext context) {
     FocusManager.instance.primaryFocus?.unfocus();
+    _imeNodeBeforePanel = null;
     _pendingSessionSelection = null;
     setState(() => _fileTransferMode = true);
     Navigator.pop(context);
@@ -744,8 +747,9 @@ class _ChatScreenState extends State<ChatScreen> {
           trailing: [
             _drawerNewSessionButton('新建会话', () {
               FocusManager.instance.primaryFocus?.unfocus();
+              // 2026-12-30：新建会话后侧边栏保持打开、方便看到新条目；同时不再恢复输入法。
+              _imeNodeBeforePanel = null;
               chat.createNewSession();
-              Navigator.pop(context);
             }),
           ],
         ));
@@ -833,7 +837,8 @@ class _ChatScreenState extends State<ChatScreen> {
                       _drawerNewSessionButton('在这个工作区新建会话', () async {
                         final messenger = ScaffoldMessenger.of(context);
                         FocusManager.instance.primaryFocus?.unfocus();
-                        Navigator.pop(context);
+                        // 2026-12-30：不再自动收起侧边栏和恢复输入法；新会话直接出现在列表里。
+                        _imeNodeBeforePanel = null;
                         final created = await chat.createDshSessionInWorkspace(wsKey);
                         if (created.session == null) {
                           messenger.showSnackBar(
