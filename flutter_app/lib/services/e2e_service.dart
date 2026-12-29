@@ -559,7 +559,7 @@ class E2eService {
     String withDetail(String guidance) => detail.isEmpty ? guidance : '$guidance（$detail）';
     switch (code) {
       case 'CLIENT_TOO_OLD':
-        return '当前 App 版本过旧：已启用端到端签名校验，请升级 App 后重试';
+        return '当前 App 版本过旧，请升级 App 后重试';
       case 'BRIDGE_TOO_OLD':
         return '电脑端 App / 桥接版本过旧：请更新电脑端 App / 桥接脚本后重试';
       case 'BRIDGE_E2E_INVALID':

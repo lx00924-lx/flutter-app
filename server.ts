@@ -6827,7 +6827,7 @@ async function startServer() {
               code: cancelE2eErr === "E2E_REQUIRED" ? "CLIENT_TOO_OLD" : "E2E_INVALID",
               e2e: cancelE2eErr,
               error: cancelE2eErr === "E2E_REQUIRED"
-                ? "当前 App 版本过旧：已启用端到端签名校验，请升级 App 后重试"
+                ? "当前 App 版本过旧，请升级 App 后重试"
                 : `指令签名信封无效（${cancelE2eErr}），请重新配对或升级 App`,
             });
           }
@@ -11674,7 +11674,7 @@ if %errorlevel% neq 0 (
         code: err === "E2E_REQUIRED" ? "CLIENT_TOO_OLD" : "E2E_INVALID",
         e2e: err,
         error: err === "E2E_REQUIRED"
-          ? "当前 App 版本过旧：已启用端到端签名校验，请升级 App 后重试"
+          ? "当前 App 版本过旧，请升级 App 后重试"
           : `指令签名信封无效（${err}），请重新配对或升级 App`,
       });
       return null;
